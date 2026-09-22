@@ -61,6 +61,8 @@ fn main() -> Result<()> {
                 error_shown_at: None,
                 wave: WaveAnimation::new(),
                 meter: LevelMeter::new(),
+                settings_page: SettingsPage::Overview,
+                settings_cache: SettingsCache::default(),
             }))
         }),
     );
@@ -422,6 +424,8 @@ struct MumblApp {
     error_shown_at: Option<Instant>,
     wave: WaveAnimation,
     meter: LevelMeter,
+    settings_page: SettingsPage,
+    settings_cache: SettingsCache,
     input_shape: Option<InputShape>,
     monitor: Option<mumbl_platform::MonitorRect>,
     /// When the window was last asked to return to `OVERLAY_WINDOW_SIZE`.
@@ -489,21 +493,23 @@ impl WaveAnimation {
 /// Envelope follower behind the recording meter.
 ///
 /// The ribbon's shape is a fixed, slowly drifting profile; this only decides
-/// how thick it is. Loudness rises instantly and decays gradually so the
-/// ribbon swells and settles instead of jittering, and the record dot is
-/// tinted while clipping.
+/// how thick it is. Loudness follows a short attack and a longer release so
+/// the ribbon swells and settles like breath instead of snapping like a VU
+/// meter; the ribbon's tips are tinted amber while clipping.
 struct LevelMeter {
     /// Envelope-followed loudness in 0..=1.
     smoothed: f32,
     last_tick: Instant,
-    /// Until when the record dot shows the clipping tint.
+    /// Until when the ribbon shows the clipping tint.
     clipping_until: Option<Instant>,
     active: bool,
 }
 
 impl LevelMeter {
+    /// Time for the displayed level to rise by about two thirds.
+    const ATTACK_SECS: f32 = 0.12;
     /// Time for the displayed level to fall by about two thirds.
-    const RELEASE_SECS: f32 = 0.18;
+    const RELEASE_SECS: f32 = 0.30;
     /// Peak at or above this is treated as clipping.
     const CLIP_PEAK: f32 = 0.95;
     const CLIP_HOLD: Duration = Duration::from_millis(400);
@@ -534,13 +540,14 @@ impl LevelMeter {
         if peak >= Self::CLIP_PEAK {
             self.clipping_until = Some(now + Self::CLIP_HOLD);
         }
-        // Instant attack, exponential release tied to wall time.
-        self.smoothed = if loudness >= self.smoothed {
-            loudness
+        // Exponential attack and release tied to wall time.
+        let tau = if loudness >= self.smoothed {
+            Self::ATTACK_SECS
         } else {
-            let keep = (-dt / Self::RELEASE_SECS).exp();
-            (self.smoothed * keep).max(loudness)
+            Self::RELEASE_SECS
         };
+        let keep = (-dt / tau).exp();
+        self.smoothed = loudness + (self.smoothed - loudness) * keep;
         self.smoothed
     }
 
@@ -578,7 +585,7 @@ impl OverlayMode {
     fn size(self) -> egui::Vec2 {
         match self {
             Self::Idle => egui::vec2(72.0, 22.0),
-            Self::Recording => egui::vec2(136.0, 46.0),
+            Self::Recording => egui::vec2(116.0, 40.0),
             Self::Processing => egui::vec2(112.0, 42.0),
             Self::Error => egui::vec2(148.0, 44.0),
         }
@@ -670,14 +677,13 @@ impl eframe::App for MumblApp {
         if !self.settings_open {
             return;
         }
-        let mut close_settings = false;
         let settings_viewport = egui::ViewportId::from_hash_of("mumbl-settings");
-        ctx.show_viewport_immediate(
+        let close_settings = ctx.show_viewport_immediate(
             settings_viewport,
             egui::ViewportBuilder::default()
                 .with_title("Mumbl Settings")
-                .with_inner_size([680.0, 640.0])
-                .with_min_inner_size([520.0, 460.0])
+                .with_inner_size([780.0, 640.0])
+                .with_min_inner_size([620.0, 480.0])
                 .with_decorations(true)
                 .with_resizable(true)
                 .with_transparent(false)
@@ -685,318 +691,10 @@ impl eframe::App for MumblApp {
                 .with_taskbar(true),
             |ui, _class| {
                 if ui.input(|input| input.viewport().close_requested()) {
-                    ctx.send_viewport_cmd_to(
-                        settings_viewport,
-                        egui::ViewportCommand::CancelClose,
-                    );
-                    close_settings = true;
-                    return;
+                    ctx.send_viewport_cmd_to(settings_viewport, egui::ViewportCommand::CancelClose);
+                    return true;
                 }
-                ui.painter()
-                    .rect_filled(ui.max_rect(), 0.0, ui.visuals().panel_fill);
-                egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("Mumbl settings");
-                if ui.button("Close settings").clicked() {
-                    close_settings = true;
-                }
-                if ui.button("Quit").clicked() {
-                    ctx.send_viewport_cmd_to(
-                        egui::ViewportId::ROOT,
-                        egui::ViewportCommand::Close,
-                    );
-                }
-            });
-            ui.label("Offline voice dictation for GNOME and KDE");
-            ui.collapsing("How to use", |ui| {
-                ui.label("1. Select a microphone and make sure the local model is installed.");
-                ui.label("2. Focus a text field, then hold the Windows-logo key + Ctrl while speaking.");
-                ui.label("3. Release either key to transcribe and paste into the original field.");
-                ui.label("4. Use Copy last if the target application blocks automatic paste.");
-                ui.label("5. Automatic paste never presses Enter or submits the text.");
-            });
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.strong(format!("State: {phase:?}"));
-                ui.label(self.shared.status.lock().unwrap().clone());
-            });
-            if let Some(error) = self.shared.error.lock().unwrap().clone() {
-                ui.colored_label(egui::Color32::from_rgb(190, 55, 55), error);
-                if ui.button("Dismiss error").clicked() {
-                    *self.shared.error.lock().unwrap() = None;
-                }
-            }
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                let label = if phase == SessionPhase::Recording {
-                    "Stop and transcribe"
-                } else {
-                    "Start recording"
-                };
-                if ui
-                    .add_enabled(
-                        !matches!(
-                            phase,
-                            SessionPhase::Finalizing
-                                | SessionPhase::Transcribing
-                                | SessionPhase::Transforming
-                        ),
-                        egui::Button::new(label),
-                    )
-                    .clicked()
-                    && let Err(error) = self.shared.toggle()
-                {
-                    self.shared.set_error(format!("{error:#}"));
-                }
-                if ui.button("Cancel").clicked() {
-                    self.shared.cancel();
-                }
-                if ui.button("Copy last").clicked()
-                    && let Err(error) = self.shared.copy_last()
-                {
-                    self.shared.set_error(format!("{error:#}"));
-                }
-            });
-            if phase == SessionPhase::Recording {
-                let recorder = self.shared.recorder.lock().unwrap();
-                let level = recorder.as_ref().map(Recorder::level).unwrap_or(0.0);
-                let elapsed = recorder
-                    .as_ref()
-                    .map(|recording| recording.elapsed().as_secs_f32())
-                    .unwrap_or(0.0);
-                ui.add(
-                    egui::ProgressBar::new(level)
-                        .text(format!("Microphone level · {elapsed:.1}s")),
-                );
-            }
-            ui.separator();
-            ui.heading("Microphone");
-            let sources: Vec<_> = mumbl_platform::list_audio_sources()
-                .into_iter()
-                .filter(|source| !source.monitor)
-                .collect();
-            let current_microphone = self.shared.config.lock().unwrap().microphone.clone();
-            let mut next_microphone = current_microphone.clone();
-            let default_source = mumbl_platform::default_audio_source_name();
-            let default_label = default_source
-                .as_deref()
-                .and_then(|name| sources.iter().find(|source| source.name == name))
-                .map(|source| format!("System default — {}", source.description))
-                .unwrap_or_else(|| "System default".to_owned());
-            let selected_microphone = current_microphone
-                .as_deref()
-                .and_then(|name| sources.iter().find(|source| source.name == name))
-                .map(|source| source.description.clone())
-                .unwrap_or_else(|| default_label.clone());
-            egui::ComboBox::from_id_salt("microphone")
-                .selected_text(selected_microphone)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut next_microphone, None, &default_label);
-                    for source in &sources {
-                        ui.selectable_value(
-                            &mut next_microphone,
-                            Some(source.name.clone()),
-                            &source.description,
-                        );
-                    }
-                });
-            if next_microphone != current_microphone {
-                let mut config = self.shared.config.lock().unwrap();
-                config.microphone = next_microphone;
-                if let Err(error) = save_config(&config) {
-                    self.shared.set_error(format!("save settings: {error:#}"));
-                }
-            }
-            ui.separator();
-            ui.heading("Local model");
-            let model = self.shared.config.lock().unwrap().model.clone();
-            let model_installing = self.shared.model_installing.load(Ordering::SeqCst);
-            ui.label("Larger models recognize names, punctuation, and longer phrases more reliably. Both Best profiles use Whisper large-v3-turbo, which is faster and more accurate than Precise.");
-            for profile in mumbl_asr::MODEL_PROFILES {
-                let installed = mumbl_asr::model_path(profile.name).is_file();
-                let requested = ui.horizontal(|ui| {
-                    let radio_clicked = ui
-                        .radio(model == profile.name, profile.label)
-                        .clicked();
-                    ui.label(format!(
-                        "{} · {} · {}",
-                        profile.name, profile.approximate_size, profile.description
-                    ));
-                    let button_text = if model == profile.name {
-                        "Active"
-                    } else if installed {
-                        "Use"
-                    } else if model_installing {
-                        "Waiting…"
-                    } else {
-                        "Download & use"
-                    };
-                    let button_clicked = ui
-                        .add_enabled(
-                            model != profile.name && !model_installing,
-                            egui::Button::new(button_text),
-                        )
-                        .clicked();
-                    (radio_clicked || button_clicked)
-                        && model != profile.name
-                        && !model_installing
-                }).inner;
-                if requested {
-                    let shared = self.shared.clone();
-                    let selected = profile.name.to_owned();
-                    if installed {
-                        if let Err(error) = shared.activate_model(&selected) {
-                            shared.set_error(format!("select model: {error:#}"));
-                        }
-                    } else if !shared.model_installing.swap(true, Ordering::SeqCst) {
-                        shared.set_status(format!(
-                            "Downloading and verifying {selected} ({})…",
-                            profile.approximate_size
-                        ));
-                        thread::spawn(move || {
-                            match mumbl_asr::install_model(&selected)
-                                .and_then(|_| shared.activate_model(&selected))
-                            {
-                                Ok(()) => {
-                                    shared.set_status(format!("{selected} is installed and active."))
-                                }
-                                Err(error) => {
-                                    shared.set_error(format!("{error:#}"));
-                                    shared.set_status("Model download failed.");
-                                }
-                            }
-                            shared.model_installing.store(false, Ordering::SeqCst);
-                            shared.repaint();
-                        });
-                    }
-                }
-            }
-            if model_installing {
-                ui.spinner();
-                ui.label("Downloading and verifying the selected model…");
-            }
-            ui.separator();
-            ui.heading("Delivery and privacy");
-            let mut config = self.shared.config.lock().unwrap().clone();
-            if ui
-                .checkbox(
-                    &mut config.automatic_delivery,
-                    "Automatically paste after transcription",
-                )
-                .changed()
-            {
-                *self.shared.config.lock().unwrap() = config.clone();
-                if let Err(error) = save_config(&config) {
-                    self.shared.set_error(format!("save settings: {error:#}"));
-                }
-            }
-            ui.label("Automatic mode attempts a clipboard paste into the currently focused app. Mumbl never presses Enter. Manual mode copies the result and keeps it available here.");
-            ui.separator();
-            ui.heading("Speed");
-            let mut config = self.shared.config.lock().unwrap().clone();
-            if ui
-                .checkbox(
-                    &mut config.streaming,
-                    "Transcribe while recording",
-                )
-                .changed()
-            {
-                *self.shared.config.lock().unwrap() = config.clone();
-                if let Err(error) = save_config(&config) {
-                    self.shared.set_error(format!("save settings: {error:#}"));
-                }
-            }
-            ui.label("Finished phrases are recognised during pauses while you are still speaking, so only the last phrase remains after you release. Turn off to transcribe the whole recording at once.");
-            let vad = mumbl_asr::installed_vad_model().is_some();
-            ui.label(if vad {
-                "Voice activity detection: Silero model installed; silence is trimmed before recognition."
-            } else {
-                "Voice activity detection: not installed. Run `mumblctl install-model silero-vad` to trim silence and reduce false phrases."
-            });
-            ui.separator();
-            ui.heading("Phrase replacements");
-            ui.label("Literal replacements run in order. The raw transcript remains available.");
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.replacement_from)
-                        .hint_text("heard phrase")
-                        .desired_width(180.0),
-                );
-                ui.label("to");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.replacement_to)
-                        .hint_text("replacement")
-                        .desired_width(180.0),
-                );
-                if ui
-                    .add_enabled(
-                        !self.replacement_from.trim().is_empty(),
-                        egui::Button::new("Add"),
-                    )
-                    .clicked()
-                {
-                    let mut config = self.shared.config.lock().unwrap();
-                    config.replacements.push(mumbl_core::Replacement {
-                        from: self.replacement_from.clone(),
-                        to: self.replacement_to.clone(),
-                    });
-                    if let Err(error) = save_config(&config) {
-                        self.shared.set_error(format!("save settings: {error:#}"));
-                    }
-                    self.replacement_from.clear();
-                    self.replacement_to.clear();
-                }
-            });
-            let replacements = self.shared.config.lock().unwrap().replacements.clone();
-            let mut remove_index = None;
-            for (index, replacement) in replacements.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.label(format!("{} → {}", replacement.from, replacement.to));
-                    if ui.small_button("Remove").clicked() {
-                        remove_index = Some(index);
-                    }
-                });
-            }
-            if let Some(index) = remove_index {
-                let mut config = self.shared.config.lock().unwrap();
-                config.replacements.remove(index);
-                if let Err(error) = save_config(&config) {
-                    self.shared.set_error(format!("save settings: {error:#}"));
-                }
-            }
-            ui.separator();
-            ui.heading("Last transcript");
-            let transcript = self.shared.machine.lock().unwrap().last().cloned();
-            if let Some(transcript) = transcript {
-                let mut cleaned = transcript.cleaned;
-                ui.add(
-                    egui::TextEdit::multiline(&mut cleaned)
-                        .desired_rows(6)
-                        .interactive(false),
-                );
-                ui.collapsing("Raw transcript", |ui| {
-                    ui.label(transcript.raw);
-                });
-            } else {
-                ui.label("No completed transcript in this session.");
-            }
-            ui.separator();
-            let report = mumbl_platform::doctor();
-            ui.collapsing("Diagnostics", |ui| {
-                ui.label(format!(
-                    "Desktop: {} · Session: {}",
-                    report.desktop, report.session_type
-                ));
-                ui.label(format!(
-                    "Automatic delivery adapter: {}",
-                    report.automatic_delivery.as_deref().unwrap_or("none")
-                ));
-                ui.label(format!(
-                    "Detected microphones: {}",
-                    report.audio_sources.iter().filter(|s| !s.monitor).count()
-                ));
-            });
-                });
+                self.settings_ui(ui, &ctx, phase)
             },
         );
         if close_settings {
@@ -1080,11 +778,13 @@ impl MumblApp {
                     emath::lerp(9.0..=full.height(), t),
                 );
                 let pill = egui::Rect::from_center_size(rect.center(), pill_size);
+                let radius = (pill_size.y / 2.0).min(24.0) as u8;
                 painter.rect_filled(
                     pill,
-                    egui::CornerRadius::same((pill_size.y / 2.0).min(24.0) as u8),
+                    egui::CornerRadius::same(radius),
                     egui::Color32::from_rgba_unmultiplied(23, 24, 29, 248).gamma_multiply(t),
                 );
+                Self::paint_pill_border(painter, pill, radius, t);
                 let recorder = self.shared.recorder.lock().unwrap();
                 let level = recorder.as_ref().map(Recorder::level).unwrap_or(0.0);
                 let loudness = recorder.as_ref().map(Recorder::loudness).unwrap_or(0.0);
@@ -1103,6 +803,7 @@ impl MumblApp {
                     egui::CornerRadius::same(20),
                     egui::Color32::from_rgba_unmultiplied(23, 24, 29, 248),
                 );
+                Self::paint_pill_border(painter, visual.shrink(2.0), 20, 1.0);
                 let time = ui.input(|input| input.time) as f32;
                 for index in 0..3 {
                     let pulse =
@@ -1122,6 +823,7 @@ impl MumblApp {
                     egui::CornerRadius::same(20),
                     egui::Color32::from_rgba_unmultiplied(47, 25, 29, 248),
                 );
+                Self::paint_pill_border(painter, visual.shrink(2.0), 20, 1.0);
                 painter.text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
@@ -1134,8 +836,8 @@ impl MumblApp {
     }
 
     /// `t` is the morph progress: at 0 the ribbon is the idle dash (36×5,
-    /// idle grey); at 1 it spans the pill in green with the record dot to its
-    /// left. `energy` is the smoothed loudness in 0..=1 and sets how far the
+    /// idle grey); at 1 it spans the pill in green.
+    /// `energy` is the smoothed loudness in 0..=1 and sets how far the
     /// ribbon swells; its shape is a fixed profile that drifts slowly so it
     /// stays alive without scrolling.
     fn paint_waveform(
@@ -1147,44 +849,42 @@ impl MumblApp {
         elapsed: f32,
         t: f32,
     ) {
-        let dot_radius = 4.0;
-        let dot_gap = 10.0;
+        // The ribbon is the only recording indicator: no record dot, so red
+        // never competes with the green and the pill can hug the content.
         let margin = 12.0;
-        // Full-size band: from just right of the dot to the right margin. It
-        // grows out of the 36-point idle dash, which stays centred until the
-        // dot appears.
-        let full_left = pill.left() + margin + 2.0 * dot_radius + dot_gap;
-        let full_right = pill.right() - margin;
-        let full_width = (full_right - full_left).max(36.0);
-        let full_center = (full_left + full_right) / 2.0;
+        // Full-size band spans the pill between the margins; it grows out of
+        // the 36-point idle dash, staying centred throughout.
+        let full_width = (pill.width() - 2.0 * margin).max(36.0);
         let band_width = emath::lerp(36.0..=full_width, t);
-        let band_center = emath::lerp(rect.center().x..=full_center, t);
-        let left = band_center - band_width / 2.0;
+        let left = rect.center().x - band_width / 2.0;
         let center_y = rect.center().y;
         // Maximum half-thickness, leaving a little breathing room inside the pill.
         let amplitude = (pill.height() / 2.0 - 5.0).max(2.5) * t;
-        // Idle dash half-thickness; the ribbon never gets thinner than this so
-        // silence still shows a live, gently breathing line.
-        let floor = 2.5;
-
         let steps = (band_width / 1.5).ceil().max(8.0) as usize;
         let mut top = Vec::with_capacity(steps + 1);
         let mut bottom = Vec::with_capacity(steps + 1);
         for step in 0..=steps {
             let u = step as f32 / steps as f32;
             let x = left + u * band_width;
-            // Soft ends so the ribbon tapers into the pill instead of stopping.
-            let taper = (u * std::f32::consts::PI).sin().powf(0.45);
+            // Taper the entire cross-section to a point. Applying this only to
+            // the audio swell leaves the silence floor with vertical cuts at
+            // both ends, which makes the ribbon look like a cropped pipe.
+            let end_distance = u.min(1.0 - u);
+            let taper_progress = (end_distance / 0.09).clamp(0.0, 1.0);
+            let taper = taper_progress * taper_progress * (3.0 - 2.0 * taper_progress);
             // Stationary organic profile: two slow waves of different pitch
             // drifting in opposite directions, normalised to 0.25..=1.
             let tau = std::f32::consts::TAU;
             let profile = 0.625
                 + 0.25 * (u * tau * 1.5 + elapsed * 2.2).sin()
                 + 0.125 * (u * tau * 3.1 - elapsed * 3.4).sin();
-            // Silence breathes slowly so the ribbon still reads as listening.
-            let breath = 0.05 + 0.035 * (elapsed * 1.6 + u * 3.0).sin();
-            let swell = (energy * profile).max(breath);
-            let half = (floor + swell * amplitude * taper).max(floor * t.max(0.3));
+            // At silence the filled lens breathes between 2 and 6 points thick.
+            // During the opening morph it starts at the idle dash's 5 points.
+            let breath = ((elapsed * 1.6 + u * 3.0).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+            let silence_half = emath::lerp(1.0..=3.0, breath);
+            let base_half = emath::lerp(2.5..=silence_half, t);
+            let swell = energy * profile;
+            let half = (base_half + swell * amplitude) * taper;
             top.push(egui::pos2(x, center_y - half));
             bottom.push(egui::pos2(x, center_y + half));
         }
@@ -1194,12 +894,24 @@ impl MumblApp {
         // keeps its silhouette. The colour lerps from the idle dash grey to green.
         let idle_color = egui::Color32::from_rgba_unmultiplied(196, 201, 210, 210);
         let fill_color = idle_color.lerp_to_gamma(egui::Color32::from_rgb(103, 232, 170), t);
+        // While the input clips, the tips of the ribbon warm to amber. The tint
+        // is strongest at the ends and fades to nothing at the centre, so the
+        // ribbon itself carries the warning instead of a second shape.
+        let clip_color = egui::Color32::from_rgb(255, 176, 46);
+        let clipping = self.meter.clipping();
 
         // Filled ribbon: one quad per step between the top and bottom edges.
         let mut mesh = egui::Mesh::default();
-        for (a, b) in top.iter().zip(&bottom) {
-            mesh.colored_vertex(*a, fill_color);
-            mesh.colored_vertex(*b, fill_color);
+        for (index, (a, b)) in top.iter().zip(&bottom).enumerate() {
+            let color = if clipping {
+                let u = index as f32 / steps as f32;
+                let toward_tip = ((u - 0.5).abs() * 2.0).powi(2);
+                fill_color.lerp_to_gamma(clip_color, toward_tip * t)
+            } else {
+                fill_color
+            };
+            mesh.colored_vertex(*a, color);
+            mesh.colored_vertex(*b, color);
         }
         for index in 0..steps as u32 {
             let base = index * 2;
@@ -1219,29 +931,21 @@ impl MumblApp {
                 .collect();
             painter.add(egui::Shape::line(
                 highlight,
-                egui::Stroke::new(
-                    1.0,
-                    egui::Color32::WHITE.gamma_multiply(highlight_alpha),
-                ),
+                egui::Stroke::new(1.0, egui::Color32::WHITE.gamma_multiply(highlight_alpha)),
             ));
         }
+    }
 
-        // Record dot fades in once the pill is mostly open, just left of the
-        // ribbon. It turns amber while the input is clipping.
-        let dot_alpha = ((t - 0.5) * 2.0).clamp(0.0, 1.0);
-        if dot_alpha > 0.0 {
-            let dot_x = pill.left() + margin + dot_radius;
-            let dot_color = if self.meter.clipping() {
-                egui::Color32::from_rgb(255, 176, 46)
-            } else {
-                egui::Color32::from_rgb(245, 83, 83)
-            };
-            painter.circle_filled(
-                egui::pos2(dot_x, pill.center().y),
-                dot_radius * dot_alpha,
-                dot_color.gamma_multiply(dot_alpha),
-            );
-        }
+    /// Hairline inside the pill edge so the capsule reads on both dark
+    /// wallpapers (where the fill nearly vanishes) and light ones (where it
+    /// would otherwise be a hard black slab).
+    fn paint_pill_border(painter: &egui::Painter, pill: egui::Rect, radius: u8, alpha: f32) {
+        painter.rect_stroke(
+            pill,
+            egui::CornerRadius::same(radius),
+            egui::Stroke::new(1.0, egui::Color32::WHITE.gamma_multiply(0.08 * alpha)),
+            egui::StrokeKind::Inside,
+        );
     }
 
     fn open_settings(&mut self, ctx: &egui::Context) {
@@ -1595,4 +1299,928 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Result<()> {
     serde_json::to_writer(&mut stream, &response)?;
     stream.write_all(b"\n")?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Settings window
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsPage {
+    Overview,
+    Audio,
+    Model,
+    Text,
+    Diagnostics,
+}
+
+impl SettingsPage {
+    const ALL: [Self; 5] = [
+        Self::Overview,
+        Self::Audio,
+        Self::Model,
+        Self::Text,
+        Self::Diagnostics,
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Audio => "Audio",
+            Self::Model => "Model",
+            Self::Text => "Text",
+            Self::Diagnostics => "Diagnostics",
+        }
+    }
+
+    fn subtitle(self) -> &'static str {
+        match self {
+            Self::Overview => "Dictation state, controls, and your last transcript.",
+            Self::Audio => "Which microphone Mumbl listens to and how it segments speech.",
+            Self::Model => "The local Whisper model used for recognition.",
+            Self::Text => "How the transcript is delivered and cleaned up.",
+            Self::Diagnostics => "What this desktop session supports.",
+        }
+    }
+}
+
+/// System queries shown in Settings are refreshed on a timer rather than every
+/// frame; each one spawns a process.
+#[derive(Default)]
+struct SettingsCache {
+    sources: Vec<mumbl_platform::AudioSource>,
+    default_source: Option<String>,
+    report: Option<mumbl_platform::CapabilityReport>,
+    refreshed: Option<Instant>,
+}
+
+impl SettingsCache {
+    const TTL: Duration = Duration::from_secs(4);
+
+    fn refresh_if_stale(&mut self) {
+        if self.refreshed.is_none_or(|at| at.elapsed() > Self::TTL) {
+            self.refresh();
+        }
+    }
+
+    fn refresh(&mut self) {
+        let report = mumbl_platform::doctor();
+        self.sources = report
+            .audio_sources
+            .iter()
+            .filter(|source| !source.monitor)
+            .cloned()
+            .collect();
+        self.default_source = mumbl_platform::default_audio_source_name();
+        self.report = Some(report);
+        self.refreshed = Some(Instant::now());
+    }
+}
+
+mod theme {
+    use eframe::egui::Color32;
+
+    pub const WINDOW: Color32 = Color32::from_rgb(17, 18, 22);
+    pub const SIDEBAR: Color32 = Color32::from_rgb(22, 23, 28);
+    pub const CARD: Color32 = Color32::from_rgb(29, 31, 37);
+    pub const CARD_STROKE: Color32 = Color32::from_rgb(44, 47, 56);
+    pub const FIELD: Color32 = Color32::from_rgb(38, 41, 49);
+    pub const FIELD_HOVER: Color32 = Color32::from_rgb(48, 52, 62);
+    pub const TEXT: Color32 = Color32::from_rgb(230, 233, 238);
+    pub const MUTED: Color32 = Color32::from_rgb(146, 152, 165);
+    pub const ACCENT: Color32 = Color32::from_rgb(103, 232, 170);
+    pub const ACCENT_INK: Color32 = Color32::from_rgb(12, 34, 26);
+    pub const DANGER: Color32 = Color32::from_rgb(245, 83, 83);
+    pub const INFO: Color32 = Color32::from_rgb(126, 145, 255);
+    pub const WARN: Color32 = Color32::from_rgb(255, 176, 46);
+}
+
+fn apply_settings_style(style: &mut egui::Style) {
+    use egui::{FontFamily, FontId, TextStyle};
+    let visuals = &mut style.visuals;
+    visuals.dark_mode = true;
+    visuals.panel_fill = theme::WINDOW;
+    visuals.window_fill = theme::WINDOW;
+    visuals.extreme_bg_color = theme::FIELD;
+    visuals.faint_bg_color = theme::CARD;
+    visuals.override_text_color = Some(theme::TEXT);
+    visuals.selection.bg_fill = theme::ACCENT.gamma_multiply(0.35);
+    visuals.selection.stroke = egui::Stroke::new(1.0, theme::ACCENT);
+    visuals.hyperlink_color = theme::ACCENT;
+    let radius = egui::CornerRadius::same(8);
+    for widget in [
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+        &mut visuals.widgets.noninteractive,
+    ] {
+        widget.corner_radius = radius;
+        widget.bg_stroke = egui::Stroke::new(1.0, theme::CARD_STROKE);
+        widget.fg_stroke.color = theme::TEXT;
+        widget.expansion = 0.0;
+    }
+    visuals.widgets.noninteractive.bg_fill = theme::CARD;
+    visuals.widgets.noninteractive.weak_bg_fill = theme::CARD;
+    visuals.widgets.noninteractive.fg_stroke.color = theme::TEXT;
+    visuals.widgets.inactive.bg_fill = theme::FIELD;
+    visuals.widgets.inactive.weak_bg_fill = theme::FIELD;
+    visuals.widgets.hovered.bg_fill = theme::FIELD_HOVER;
+    visuals.widgets.hovered.weak_bg_fill = theme::FIELD_HOVER;
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, theme::MUTED.gamma_multiply(0.6));
+    visuals.widgets.active.bg_fill = theme::FIELD_HOVER;
+    visuals.widgets.active.weak_bg_fill = theme::FIELD_HOVER;
+    visuals.widgets.open.bg_fill = theme::FIELD_HOVER;
+    visuals.widgets.open.weak_bg_fill = theme::FIELD_HOVER;
+
+    style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+    style.spacing.button_padding = egui::vec2(14.0, 7.0);
+    style.spacing.interact_size.y = 32.0;
+    style.spacing.combo_width = 280.0;
+    style.spacing.icon_width = 18.0;
+    style.spacing.icon_width_inner = 10.0;
+    style.text_styles.insert(
+        TextStyle::Heading,
+        FontId::new(24.0, FontFamily::Proportional),
+    );
+    style
+        .text_styles
+        .insert(TextStyle::Body, FontId::new(14.5, FontFamily::Proportional));
+    style.text_styles.insert(
+        TextStyle::Button,
+        FontId::new(14.5, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        TextStyle::Small,
+        FontId::new(12.5, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        TextStyle::Monospace,
+        FontId::new(13.5, FontFamily::Monospace),
+    );
+}
+
+fn card<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::new()
+        .fill(theme::CARD)
+        .stroke(egui::Stroke::new(1.0, theme::CARD_STROKE))
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(egui::Margin::symmetric(18, 16))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui)
+        })
+        .inner
+}
+
+fn card_title(ui: &mut egui::Ui, title: &str) {
+    ui.label(egui::RichText::new(title).size(16.5).strong());
+    ui.add_space(4.0);
+}
+
+fn muted(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text.into()).color(theme::MUTED)
+}
+
+fn hairline(ui: &mut egui::Ui) {
+    ui.add_space(6.0);
+    let rect = ui.available_rect_before_wrap();
+    let y = rect.top();
+    ui.painter().hline(
+        rect.x_range(),
+        y,
+        egui::Stroke::new(1.0, theme::CARD_STROKE),
+    );
+    ui.add_space(8.0);
+}
+
+/// A settings row: title and description on the left, a control on the right.
+fn setting_row<R>(
+    ui: &mut egui::Ui,
+    title: &str,
+    description: &str,
+    control: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    ui.horizontal(|ui| {
+        let control_width = 300.0_f32.min(ui.available_width() * 0.42);
+        let text_width = (ui.available_width() - control_width - 16.0).max(160.0);
+        ui.vertical(|ui| {
+            ui.set_width(text_width);
+            ui.label(egui::RichText::new(title).size(14.5));
+            if !description.is_empty() {
+                ui.add(egui::Label::new(muted(description).size(13.0)).wrap());
+            }
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control)
+            .inner
+    })
+    .inner
+}
+
+/// A small tinted pill with fixed size; safe inside any layout.
+fn chip(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), egui::FontId::proportional(12.0), color);
+    let padding = egui::vec2(9.0, 3.5);
+    let (rect, _) = ui.allocate_exact_size(galley.size() + padding * 2.0, egui::Sense::hover());
+    ui.painter().rect(
+        rect,
+        egui::CornerRadius::same(255),
+        color.gamma_multiply(0.16),
+        egui::Stroke::new(1.0, color.gamma_multiply(0.55)),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(rect.min + padding, galley, color);
+}
+
+/// A keyboard-key style badge.
+fn key_cap(ui: &mut egui::Ui, text: &str) {
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), egui::FontId::monospace(12.5), theme::TEXT);
+    let padding = egui::vec2(7.0, 3.0);
+    let (rect, _) = ui.allocate_exact_size(galley.size() + padding * 2.0, egui::Sense::hover());
+    ui.painter().rect(
+        rect,
+        egui::CornerRadius::same(6),
+        theme::FIELD,
+        egui::Stroke::new(1.0, theme::CARD_STROKE),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(rect.min + padding, galley, theme::TEXT);
+}
+
+/// An animated on/off switch. Returns true when toggled this frame.
+fn toggle(ui: &mut egui::Ui, on: &mut bool) -> bool {
+    let size = egui::vec2(42.0, 24.0);
+    let (rect, mut response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let mut changed = false;
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+        changed = true;
+    }
+    let t = ui.ctx().animate_bool(response.id, *on);
+    let track = theme::FIELD_HOVER.lerp_to_gamma(theme::ACCENT, t);
+    ui.painter().rect(
+        rect,
+        egui::CornerRadius::same(255),
+        track,
+        egui::Stroke::new(1.0, theme::CARD_STROKE.gamma_multiply(1.0 - t)),
+        egui::StrokeKind::Inside,
+    );
+    let radius = rect.height() / 2.0 - 3.0;
+    let x = emath::lerp(
+        (rect.left() + radius + 3.0)..=(rect.right() - radius - 3.0),
+        t,
+    );
+    let knob = theme::TEXT.lerp_to_gamma(theme::ACCENT_INK, t);
+    ui.painter()
+        .circle_filled(egui::pos2(x, rect.center().y), radius, knob);
+    changed
+}
+
+fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
+    let fill = if enabled {
+        theme::ACCENT
+    } else {
+        theme::ACCENT.gamma_multiply(0.35)
+    };
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(egui::RichText::new(text).color(theme::ACCENT_INK).strong())
+            .fill(fill)
+            .stroke(egui::Stroke::NONE)
+            .corner_radius(egui::CornerRadius::same(8))
+            .min_size(egui::vec2(0.0, 34.0)),
+    )
+}
+
+fn quiet_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(text)
+            .min_size(egui::vec2(0.0, 34.0))
+            .corner_radius(egui::CornerRadius::same(8)),
+    )
+}
+
+fn danger_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(egui::RichText::new(text).color(theme::DANGER))
+            .fill(theme::DANGER.gamma_multiply(0.10))
+            .stroke(egui::Stroke::new(1.0, theme::DANGER.gamma_multiply(0.45)))
+            .min_size(egui::vec2(0.0, 34.0))
+            .corner_radius(egui::CornerRadius::same(8)),
+    )
+}
+
+fn phase_presentation(phase: SessionPhase) -> (&'static str, egui::Color32) {
+    match phase {
+        SessionPhase::Recording => ("Recording", theme::DANGER),
+        SessionPhase::Finalizing | SessionPhase::Transcribing | SessionPhase::Transforming => {
+            ("Processing", theme::INFO)
+        }
+        SessionPhase::Ready | SessionPhase::DeliveryAttempted => ("Delivered", theme::ACCENT),
+        SessionPhase::Error => ("Failed", theme::WARN),
+        SessionPhase::Cancelled => ("Cancelled", theme::MUTED),
+        SessionPhase::Idle => ("Idle", theme::MUTED),
+    }
+}
+
+impl MumblApp {
+    /// Draws the whole Settings window. Returns true when it should close.
+    fn settings_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, phase: SessionPhase) -> bool {
+        apply_settings_style(ui.style_mut());
+        ui.painter().rect_filled(ui.max_rect(), 0.0, theme::WINDOW);
+        self.settings_cache.refresh_if_stale();
+        let mut close = false;
+
+        egui::Panel::left("mumbl-settings-nav")
+            .exact_size(196.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::SIDEBAR)
+                    .inner_margin(egui::Margin::symmetric(14, 18)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("Mumbl").size(22.0).strong());
+                    ui.add_space(4.0);
+                    ui.label(muted(format!("v{}", env!("CARGO_PKG_VERSION"))).size(12.0));
+                });
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    ui.label(muted("Offline dictation").size(12.5));
+                });
+                ui.add_space(18.0);
+                for page in SettingsPage::ALL {
+                    let selected = self.settings_page == page;
+                    let text = egui::RichText::new(page.title())
+                        .size(14.5)
+                        .color(if selected { theme::TEXT } else { theme::MUTED });
+                    let button = egui::Button::new(if selected { text.strong() } else { text })
+                        .fill(if selected {
+                            theme::ACCENT.gamma_multiply(0.14)
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        })
+                        .stroke(egui::Stroke::NONE)
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .min_size(egui::vec2(ui.available_width(), 34.0));
+                    let response = ui.add(button);
+                    if selected {
+                        let bar = egui::Rect::from_min_size(
+                            response.rect.left_top() + egui::vec2(0.0, 9.0),
+                            egui::vec2(3.0, response.rect.height() - 18.0),
+                        );
+                        ui.painter()
+                            .rect_filled(bar, egui::CornerRadius::same(2), theme::ACCENT);
+                    }
+                    if response.clicked() {
+                        self.settings_page = page;
+                    }
+                }
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    ui.add_space(2.0);
+                    if danger_button(ui, "Quit Mumbl").clicked() {
+                        ctx.send_viewport_cmd_to(
+                            egui::ViewportId::ROOT,
+                            egui::ViewportCommand::Close,
+                        );
+                    }
+                    if quiet_button(ui, "Close window").clicked() {
+                        close = true;
+                    }
+                });
+            });
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::WINDOW)
+                    .inner_margin(egui::Margin::symmetric(28, 24)),
+            )
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let page = self.settings_page;
+                        ui.label(egui::RichText::new(page.title()).size(24.0).strong());
+                        ui.label(muted(page.subtitle()));
+                        ui.add_space(16.0);
+                        match page {
+                            SettingsPage::Overview => self.settings_overview(ui, phase),
+                            SettingsPage::Audio => self.settings_audio(ui),
+                            SettingsPage::Model => self.settings_model(ui),
+                            SettingsPage::Text => self.settings_text(ui),
+                            SettingsPage::Diagnostics => self.settings_diagnostics(ui),
+                        }
+                        ui.add_space(12.0);
+                    });
+            });
+        close
+    }
+
+    fn save_config_or_report(&self, config: &UserConfig) {
+        if let Err(error) = save_config(config) {
+            self.shared.set_error(format!("save settings: {error:#}"));
+        }
+    }
+
+    fn settings_overview(&mut self, ui: &mut egui::Ui, phase: SessionPhase) {
+        card(ui, |ui| {
+            let (label, color) = phase_presentation(phase);
+            ui.horizontal(|ui| {
+                chip(ui, label, color);
+                ui.add(egui::Label::new(muted(self.shared.status.lock().unwrap().clone())).wrap());
+            });
+            if phase == SessionPhase::Recording {
+                let recorder = self.shared.recorder.lock().unwrap();
+                let loudness = recorder.as_ref().map(Recorder::loudness).unwrap_or(0.0);
+                let elapsed = recorder
+                    .as_ref()
+                    .map(|recording| recording.elapsed().as_secs_f32())
+                    .unwrap_or(0.0);
+                drop(recorder);
+                ui.add_space(8.0);
+                ui.add(
+                    egui::ProgressBar::new(loudness)
+                        .fill(theme::ACCENT)
+                        .desired_height(8.0)
+                        .corner_radius(egui::CornerRadius::same(4)),
+                );
+                ui.label(muted(format!("Microphone level · {elapsed:.1} s")).size(12.5));
+                ui.ctx().request_repaint_after(Duration::from_millis(66));
+            }
+            if let Some(error) = self.shared.error.lock().unwrap().clone() {
+                ui.add_space(10.0);
+                egui::Frame::new()
+                    .fill(theme::DANGER.gamma_multiply(0.10))
+                    .stroke(egui::Stroke::new(1.0, theme::DANGER.gamma_multiply(0.4)))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(error).color(theme::DANGER))
+                                    .wrap(),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("Dismiss").clicked() {
+                                        *self.shared.error.lock().unwrap() = None;
+                                    }
+                                },
+                            );
+                        });
+                    });
+            }
+            hairline(ui);
+            ui.horizontal(|ui| {
+                let busy = matches!(
+                    phase,
+                    SessionPhase::Finalizing
+                        | SessionPhase::Transcribing
+                        | SessionPhase::Transforming
+                );
+                let label = if phase == SessionPhase::Recording {
+                    "Stop and transcribe"
+                } else {
+                    "Start recording"
+                };
+                if primary_button(ui, label, !busy).clicked()
+                    && let Err(error) = self.shared.toggle()
+                {
+                    self.shared.set_error(format!("{error:#}"));
+                }
+                if quiet_button(ui, "Cancel").clicked() {
+                    self.shared.cancel();
+                }
+                if quiet_button(ui, "Copy last transcript").clicked()
+                    && let Err(error) = self.shared.copy_last()
+                {
+                    self.shared.set_error(format!("{error:#}"));
+                }
+            });
+        });
+        ui.add_space(14.0);
+
+        card(ui, |ui| {
+            card_title(ui, "How to dictate");
+            let steps = [
+                "Focus the text field you want to fill.",
+                "Hold the chord below while speaking. Super is the Windows-logo key.",
+                "Release either key. Mumbl transcribes and pastes into the same field.",
+                "Or press and hold the dash at the bottom of the screen while you talk.",
+            ];
+            for (index, text) in steps.iter().enumerate() {
+                ui.horizontal_top(|ui| {
+                    ui.add_sized(
+                        egui::vec2(16.0, 20.0),
+                        egui::Label::new(muted(format!("{}", index + 1)).size(13.0).strong()),
+                    );
+                    ui.add(egui::Label::new(*text).wrap());
+                });
+                if index == 1 {
+                    ui.horizontal(|ui| {
+                        ui.add_space(26.0);
+                        key_cap(ui, "Super");
+                        ui.label(muted("+"));
+                        key_cap(ui, "Ctrl");
+                    });
+                }
+            }
+            ui.add_space(4.0);
+            ui.label(muted("Automatic paste never presses Enter or submits anything.").size(13.0));
+        });
+        ui.add_space(14.0);
+
+        card(ui, |ui| {
+            card_title(ui, "Last transcript");
+            let transcript = self.shared.machine.lock().unwrap().last().cloned();
+            match transcript {
+                Some(transcript) => {
+                    let mut cleaned = transcript.cleaned;
+                    ui.add(
+                        egui::TextEdit::multiline(&mut cleaned)
+                            .desired_rows(5)
+                            .desired_width(f32::INFINITY)
+                            .interactive(false),
+                    );
+                    ui.collapsing(muted("Raw transcript").size(13.0), |ui| {
+                        ui.add(egui::Label::new(muted(transcript.raw)).wrap());
+                    });
+                }
+                None => {
+                    ui.label(muted("Nothing transcribed yet in this session."));
+                }
+            }
+        });
+    }
+
+    fn settings_audio(&mut self, ui: &mut egui::Ui) {
+        card(ui, |ui| {
+            card_title(ui, "Microphone");
+            let sources = self.settings_cache.sources.clone();
+            let current = self.shared.config.lock().unwrap().microphone.clone();
+            let mut next = current.clone();
+            let default_label = self
+                .settings_cache
+                .default_source
+                .as_deref()
+                .and_then(|name| sources.iter().find(|source| source.name == name))
+                .map(|source| format!("Default · {}", source.description))
+                .unwrap_or_else(|| "System default".to_owned());
+            let selected_label = current
+                .as_deref()
+                .and_then(|name| sources.iter().find(|source| source.name == name))
+                .map(|source| source.description.clone())
+                .unwrap_or_else(|| default_label.clone());
+            setting_row(
+                ui,
+                "Input device",
+                "Mumbl records 16 kHz mono through PulseAudio or PipeWire.",
+                |ui| {
+                    egui::ComboBox::from_id_salt("microphone")
+                        .selected_text(selected_label)
+                        .width(ui.available_width().min(300.0))
+                        .truncate()
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut next, None, &default_label);
+                            for source in &sources {
+                                ui.selectable_value(
+                                    &mut next,
+                                    Some(source.name.clone()),
+                                    &source.description,
+                                );
+                            }
+                        });
+                },
+            );
+            if next != current {
+                let mut config = self.shared.config.lock().unwrap();
+                config.microphone = next;
+                let snapshot = config.clone();
+                drop(config);
+                self.save_config_or_report(&snapshot);
+            }
+            ui.add_space(4.0);
+            ui.label(
+                muted(format!(
+                    "{} microphone{} detected.",
+                    sources.len(),
+                    if sources.len() == 1 { "" } else { "s" }
+                ))
+                .size(12.5),
+            );
+        });
+        ui.add_space(14.0);
+
+        card(ui, |ui| {
+            card_title(ui, "Recognition timing");
+            let mut config = self.shared.config.lock().unwrap().clone();
+            let changed = setting_row(
+                ui,
+                "Transcribe while recording",
+                "Finished phrases are recognised during natural pauses, so only the last phrase is left to process when you release.",
+                |ui| toggle(ui, &mut config.streaming),
+            );
+            if changed {
+                *self.shared.config.lock().unwrap() = config.clone();
+                self.save_config_or_report(&config);
+            }
+            hairline(ui);
+            let vad = mumbl_asr::installed_vad_model().is_some();
+            setting_row(
+                ui,
+                "Voice activity detection",
+                if vad {
+                    "The Silero model trims leading and trailing silence and returns nothing for silent recordings."
+                } else {
+                    "Not installed. Install it to trim silence and avoid phantom phrases."
+                },
+                |ui| {
+                    if vad {
+                        chip(ui, "Silero installed", theme::ACCENT);
+                    } else {
+                        chip(ui, "Missing", theme::WARN);
+                    }
+                },
+            );
+            if !vad {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(muted("Run").size(13.0));
+                    key_cap(ui, "mumblctl install-model silero-vad");
+                });
+            }
+        });
+    }
+
+    fn settings_model(&mut self, ui: &mut egui::Ui) {
+        let model = self.shared.config.lock().unwrap().model.clone();
+        let installing = self.shared.model_installing.load(Ordering::SeqCst);
+        card(ui, |ui| {
+            ui.add(
+                egui::Label::new(muted(
+                    "Larger models recognise names, punctuation, and long phrases more reliably. Models download once and stay on this machine.",
+                ))
+                .wrap(),
+            );
+            ui.add_space(6.0);
+            for (index, profile) in mumbl_asr::MODEL_PROFILES.iter().enumerate() {
+                if index > 0 {
+                    hairline(ui);
+                }
+                let installed = mumbl_asr::model_path(profile.name).is_file();
+                let active = model == profile.name;
+                let requested = ui
+                    .horizontal(|ui| {
+                        let control_width = 150.0;
+                        ui.vertical(|ui| {
+                            ui.set_width((ui.available_width() - control_width - 16.0).max(160.0));
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(profile.label).size(15.0).strong());
+                                if active {
+                                    chip(ui, "Active", theme::ACCENT);
+                                } else if installed {
+                                    chip(ui, "Installed", theme::MUTED);
+                                }
+                            });
+                            ui.add(
+                                egui::Label::new(
+                                    muted(format!(
+                                        "{} · {} · {}",
+                                        profile.name, profile.approximate_size, profile.description
+                                    ))
+                                    .size(13.0),
+                                )
+                                .wrap(),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if active {
+                                ui.add_enabled(
+                                    false,
+                                    egui::Button::new("In use").min_size(egui::vec2(0.0, 32.0)),
+                                );
+                                false
+                            } else if installed {
+                                quiet_button(ui, "Use this model").clicked()
+                            } else {
+                                primary_button(
+                                    ui,
+                                    if installing {
+                                        "Waiting…"
+                                    } else {
+                                        "Download & use"
+                                    },
+                                    !installing,
+                                )
+                                .clicked()
+                            }
+                        })
+                        .inner
+                    })
+                    .inner;
+                if requested {
+                    self.request_model(profile, installed);
+                }
+            }
+            if installing {
+                hairline(ui);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(muted("Downloading and verifying the selected model…"));
+                });
+            }
+        });
+    }
+
+    fn request_model(&self, profile: &mumbl_asr::ModelProfile, installed: bool) {
+        let shared = self.shared.clone();
+        let selected = profile.name.to_owned();
+        if installed {
+            if let Err(error) = shared.activate_model(&selected) {
+                shared.set_error(format!("select model: {error:#}"));
+            }
+        } else if !shared.model_installing.swap(true, Ordering::SeqCst) {
+            shared.set_status(format!(
+                "Downloading and verifying {selected} ({})…",
+                profile.approximate_size
+            ));
+            thread::spawn(move || {
+                match mumbl_asr::install_model(&selected)
+                    .and_then(|_| shared.activate_model(&selected))
+                {
+                    Ok(()) => shared.set_status(format!("{selected} is installed and active.")),
+                    Err(error) => {
+                        shared.set_error(format!("{error:#}"));
+                        shared.set_status("Model download failed.");
+                    }
+                }
+                shared.model_installing.store(false, Ordering::SeqCst);
+                shared.repaint();
+            });
+        }
+    }
+
+    fn settings_text(&mut self, ui: &mut egui::Ui) {
+        card(ui, |ui| {
+            card_title(ui, "Delivery");
+            let mut config = self.shared.config.lock().unwrap().clone();
+            let changed = setting_row(
+                ui,
+                "Paste automatically",
+                "Pastes into the field that was focused when you started. Never presses Enter. When off, the transcript is copied to the clipboard instead.",
+                |ui| toggle(ui, &mut config.automatic_delivery),
+            );
+            if changed {
+                *self.shared.config.lock().unwrap() = config.clone();
+                self.save_config_or_report(&config);
+            }
+        });
+        ui.add_space(14.0);
+
+        card(ui, |ui| {
+            card_title(ui, "Phrase replacements");
+            ui.add(
+                egui::Label::new(muted(
+                    "Literal replacements applied in order after recognition. The raw transcript is kept alongside.",
+                ))
+                .wrap(),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let width = ((ui.available_width() - 140.0) / 2.0).max(120.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.replacement_from)
+                        .hint_text("Heard phrase")
+                        .desired_width(width)
+                        .margin(egui::Margin::symmetric(10, 8)),
+                );
+                ui.label(muted("to"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.replacement_to)
+                        .hint_text("Replace with")
+                        .desired_width(width)
+                        .margin(egui::Margin::symmetric(10, 8)),
+                );
+                if primary_button(ui, "Add", !self.replacement_from.trim().is_empty()).clicked() {
+                    let mut config = self.shared.config.lock().unwrap();
+                    config.replacements.push(mumbl_core::Replacement {
+                        from: self.replacement_from.clone(),
+                        to: self.replacement_to.clone(),
+                    });
+                    let snapshot = config.clone();
+                    drop(config);
+                    self.save_config_or_report(&snapshot);
+                    self.replacement_from.clear();
+                    self.replacement_to.clear();
+                }
+            });
+            let replacements = self.shared.config.lock().unwrap().replacements.clone();
+            if replacements.is_empty() {
+                ui.add_space(6.0);
+                ui.label(muted("No replacements yet.").size(13.0));
+            }
+            let mut remove_index = None;
+            for (index, replacement) in replacements.iter().enumerate() {
+                hairline(ui);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(&replacement.from).monospace());
+                    ui.label(muted("to"));
+                    ui.label(egui::RichText::new(&replacement.to).monospace());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Remove").clicked() {
+                            remove_index = Some(index);
+                        }
+                    });
+                });
+            }
+            if let Some(index) = remove_index {
+                let mut config = self.shared.config.lock().unwrap();
+                config.replacements.remove(index);
+                let snapshot = config.clone();
+                drop(config);
+                self.save_config_or_report(&snapshot);
+            }
+        });
+    }
+
+    fn settings_diagnostics(&mut self, ui: &mut egui::Ui) {
+        let Some(report) = self.settings_cache.report.clone() else {
+            return;
+        };
+        card(ui, |ui| {
+            card_title(ui, "Desktop session");
+            let rows = [
+                ("Desktop", report.desktop.clone()),
+                ("Session type", report.session_type.clone()),
+                (
+                    "Automatic paste",
+                    report
+                        .automatic_delivery
+                        .clone()
+                        .unwrap_or_else(|| "unavailable; manual copy is used".to_owned()),
+                ),
+                ("Microphones", self.settings_cache.sources.len().to_string()),
+                (
+                    "Active model",
+                    self.shared.config.lock().unwrap().model.clone(),
+                ),
+                (
+                    "Runtime directory",
+                    report.runtime_dir.display().to_string(),
+                ),
+                ("Models", mumbl_platform::model_dir().display().to_string()),
+                (
+                    "Settings file",
+                    mumbl_platform::config_path().display().to_string(),
+                ),
+            ];
+            for (index, (name, value)) in rows.iter().enumerate() {
+                if index > 0 {
+                    hairline(ui);
+                }
+                ui.horizontal(|ui| {
+                    ui.label(muted(*name));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(egui::RichText::new(value).monospace()).truncate());
+                    });
+                });
+            }
+        });
+        ui.add_space(14.0);
+        card(ui, |ui| {
+            card_title(ui, "Helper commands");
+            ui.horizontal_wrapped(|ui| {
+                for command in &report.commands {
+                    chip(
+                        ui,
+                        &command.name,
+                        if command.available {
+                            theme::ACCENT
+                        } else {
+                            theme::MUTED
+                        },
+                    );
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(muted("Green commands were found on PATH. xclip and xdotool drive paste on X11; wl-copy and wtype on Wayland.").size(12.5));
+            ui.add_space(8.0);
+            if quiet_button(ui, "Refresh").clicked() {
+                self.settings_cache.refresh();
+            }
+        });
+    }
 }
