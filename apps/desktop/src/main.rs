@@ -499,6 +499,9 @@ impl WaveAnimation {
 struct LevelMeter {
     /// Envelope-followed loudness in 0..=1.
     smoothed: f32,
+    /// Accumulated drift phase of the ribbon profile, advanced faster while
+    /// the smoothed loudness is high.
+    phase: f32,
     last_tick: Instant,
     /// Until when the ribbon shows the clipping tint.
     clipping_until: Option<Instant>,
@@ -506,10 +509,16 @@ struct LevelMeter {
 }
 
 impl LevelMeter {
-    /// Time for the displayed level to rise by about two thirds.
-    const ATTACK_SECS: f32 = 0.12;
+    /// Time for the displayed level to rise by about two thirds. Short enough
+    /// that each syllable lands on screen as you say it.
+    const ATTACK_SECS: f32 = 0.05;
     /// Time for the displayed level to fall by about two thirds.
-    const RELEASE_SECS: f32 = 0.30;
+    const RELEASE_SECS: f32 = 0.25;
+    /// Drift speed of the ribbon's profile in radians per second at silence
+    /// and the extra speed added at full loudness, so the shape stirs when
+    /// you speak and settles when you pause.
+    const DRIFT_IDLE: f32 = 1.6;
+    const DRIFT_VOICE: f32 = 9.0;
     /// Peak at or above this is treated as clipping.
     const CLIP_PEAK: f32 = 0.95;
     const CLIP_HOLD: Duration = Duration::from_millis(400);
@@ -517,6 +526,7 @@ impl LevelMeter {
     fn new() -> Self {
         Self {
             smoothed: 0.0,
+            phase: 0.0,
             last_tick: Instant::now(),
             clipping_until: None,
             active: false,
@@ -548,7 +558,12 @@ impl LevelMeter {
         };
         let keep = (-dt / tau).exp();
         self.smoothed = loudness + (self.smoothed - loudness) * keep;
+        self.phase += dt * (Self::DRIFT_IDLE + Self::DRIFT_VOICE * self.smoothed);
         self.smoothed
+    }
+
+    fn phase(&self) -> f32 {
+        self.phase
     }
 
     fn clipping(&self) -> bool {
@@ -793,11 +808,19 @@ impl MumblApp {
                     .map(|recording| recording.elapsed().as_secs_f32())
                     .unwrap_or(0.0);
                 drop(recorder);
-                // `MUMBL_DEBUG_LOUDNESS=0.8` pins the meter for screenshots.
-                let loudness = std::env::var("MUMBL_DEBUG_LOUDNESS")
-                    .ok()
-                    .and_then(|value| value.parse::<f32>().ok())
-                    .map_or(loudness, |value| value.clamp(0.0, 1.0));
+                // `MUMBL_DEBUG_LOUDNESS=0.8` pins the meter for screenshots;
+                // `MUMBL_DEBUG_LOUDNESS=demo` plays speech-like syllables.
+                let loudness = match std::env::var("MUMBL_DEBUG_LOUDNESS").ok().as_deref() {
+                    Some("demo") => {
+                        let syllable = (elapsed * 7.0).sin().max(0.0).powf(0.6);
+                        let phrase = ((elapsed * 0.9).sin() * 0.5 + 0.5).powf(0.4);
+                        (0.15 + 0.75 * syllable * phrase).clamp(0.0, 1.0)
+                    }
+                    Some(value) => value
+                        .parse::<f32>()
+                        .map_or(loudness, |value| value.clamp(0.0, 1.0)),
+                    None => loudness,
+                };
                 let energy = self.meter.feed(loudness, level);
                 self.paint_waveform(painter, rect, pill, energy, elapsed, t);
                 ui.ctx().request_repaint_after(Duration::from_millis(33));
@@ -863,49 +886,68 @@ impl MumblApp {
         let band_width = emath::lerp(36.0..=full_width, t);
         let left = rect.center().x - band_width / 2.0;
         let center_y = rect.center().y;
-        // Maximum half-thickness: loud speech fills about two thirds of the pill
-        // so the swell registers, with a little room left before the border.
-        let amplitude = (pill.height() / 2.0 - 4.0).max(2.5) * t;
-        // Both ends taper to a point over this many points; before that the
+        // Maximum half-thickness: loud speech reaches a little under half the
+        // pill's height. Any more and the ribbon stops being a ribbon and
+        // becomes a slab with wavy edges.
+        let amplitude = (pill.height() * 0.22).max(2.5) * t;
+        // Both ends taper to a point over this distance; before that the
         // ribbon holds at least its minimum thickness, so it reads as an
-        // envelope with two matching ends rather than a comet.
-        let taper_length = 5.0;
+        // envelope with two matching ends rather than a comet. The taper
+        // lengthens as the ribbon thickens so loud frames end in a lens, not
+        // a blunt cut.
+        let taper_length = 5.0 + 10.0 * energy;
         let steps = (band_width / 1.5).ceil().max(8.0) as usize;
-        let mut top = Vec::with_capacity(steps + 1);
-        let mut bottom = Vec::with_capacity(steps + 1);
-        for step in 0..=steps {
-            let u = step as f32 / steps as f32;
-            let x = left + u * band_width;
-            // Taper the entire cross-section to a point, but only over the last
-            // `taper_length` points at each end, measured in points rather than
-            // as a fraction so both ends are the same shape at any band width.
-            let end_distance = u.min(1.0 - u) * band_width;
-            let taper_progress = (end_distance / taper_length).clamp(0.0, 1.0);
-            let taper = taper_progress * taper_progress * (3.0 - 2.0 * taper_progress);
-            // Stationary organic profile: two slow waves of different pitch
-            // drifting in opposite directions, normalised to 0.5..=1 so the
-            // asymmetric bulge reads as drift, not as one end dying away.
-            let tau = std::f32::consts::TAU;
-            let profile = 0.75
-                + (1.0 / 6.0) * (u * tau * 1.5 + elapsed * 2.2).sin()
-                + (1.0 / 12.0) * (u * tau * 3.1 - elapsed * 3.4).sin();
-            // At silence the ribbon is a uniform 2.5 to 3.5 points thick and
-            // breathes as a whole; during the opening morph it starts at the
-            // idle dash's 5 points.
-            let breath = ((elapsed * 1.6).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
-            let silence_half = emath::lerp(1.25..=1.75, breath);
-            let base_half = emath::lerp(2.5..=silence_half, t);
-            let swell = energy * profile;
-            let half = (base_half + swell * amplitude) * taper;
-            top.push(egui::pos2(x, center_y - half));
-            bottom.push(egui::pos2(x, center_y + half));
-        }
+        let phase = self.meter.phase();
+        // Builds the ribbon outline. `phase_offset` shifts the drift so a
+        // second layer moves out of step; `scale` thickens the whole shape.
+        let outline = |phase_offset: f32, scale: f32| {
+            let mut top = Vec::with_capacity(steps + 1);
+            let mut bottom = Vec::with_capacity(steps + 1);
+            for step in 0..=steps {
+                let u = step as f32 / steps as f32;
+                let x = left + u * band_width;
+                // Taper the entire cross-section to a point, but only over the last
+                // `taper_length` points at each end, measured in points rather than
+                // as a fraction so both ends are the same shape at any band width.
+                let end_distance = u.min(1.0 - u) * band_width;
+                let taper_progress = (end_distance / taper_length).clamp(0.0, 1.0);
+                let taper = taper_progress * taper_progress * (3.0 - 2.0 * taper_progress);
+                // Stationary organic profile: two slow waves of different pitch
+                // drifting in opposite directions, normalised to 0.15..=1. The
+                // deep range gives the ribbon real waists between two or three
+                // lobes, so a loud frame still has a silhouette instead of
+                // filling the pill edge to edge.
+                let tau = std::f32::consts::TAU;
+                let drift = phase + phase_offset;
+                let profile = 0.575
+                    + 0.283 * (u * tau * 1.5 + drift).sin()
+                    + 0.142 * (u * tau * 3.1 - drift * 1.5).sin();
+                // At silence the ribbon is a uniform 2.5 to 3.5 points thick and
+                // breathes as a whole; during the opening morph it starts at the
+                // idle dash's 5 points.
+                let breath = ((elapsed * 1.6).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+                let silence_half = emath::lerp(1.25..=1.75, breath);
+                let base_half = emath::lerp(2.5..=silence_half, t);
+                let swell = energy * profile;
+                let half = (base_half + swell * amplitude) * taper * scale;
+                top.push(egui::pos2(x, center_y - half));
+                bottom.push(egui::pos2(x, center_y + half));
+            }
+            (top, bottom)
+        };
 
         // A single solid ribbon, no outline or glow: at the real 40-60 px size a
         // stroked edge and a bloom merge into a fuzzy blob, while a plain fill
         // keeps its silhouette. The colour lerps from the idle dash grey to green.
         let idle_color = egui::Color32::from_rgba_unmultiplied(196, 201, 210, 210);
-        let fill_color = idle_color.lerp_to_gamma(egui::Color32::from_rgb(103, 232, 170), t);
+        let mint = egui::Color32::from_rgb(103, 232, 170);
+        // The ribbon brightens toward a pale mint as you speak, so loudness
+        // shows as light as well as size.
+        let lit = mint.lerp_to_gamma(
+            egui::Color32::from_rgb(190, 255, 224),
+            (energy * 1.2).clamp(0.0, 1.0) * 0.6,
+        );
+        let fill_color = idle_color.lerp_to_gamma(lit, t);
         // While the input clips, the tips of the ribbon warm to amber. The tint
         // is strongest at the ends and fades to nothing at the centre, so the
         // ribbon itself carries the warning instead of a second shape.
@@ -913,24 +955,41 @@ impl MumblApp {
         let clipping = self.meter.clipping();
 
         // Filled ribbon: one quad per step between the top and bottom edges.
-        let mut mesh = egui::Mesh::default();
-        for (index, (a, b)) in top.iter().zip(&bottom).enumerate() {
-            let color = if clipping {
-                let u = index as f32 / steps as f32;
-                let toward_tip = ((u - 0.5).abs() * 2.0).powi(2);
-                fill_color.lerp_to_gamma(clip_color, toward_tip * t)
-            } else {
-                fill_color
-            };
-            mesh.colored_vertex(*a, color);
-            mesh.colored_vertex(*b, color);
+        let fill = |top: &[egui::Pos2], bottom: &[egui::Pos2], base_color: egui::Color32| {
+            let mut mesh = egui::Mesh::default();
+            for (index, (a, b)) in top.iter().zip(bottom).enumerate() {
+                let color = if clipping {
+                    let u = index as f32 / steps as f32;
+                    let toward_tip = ((u - 0.5).abs() * 2.0).powi(2);
+                    base_color.lerp_to_gamma(clip_color, toward_tip * t)
+                } else {
+                    base_color
+                };
+                mesh.colored_vertex(*a, color);
+                mesh.colored_vertex(*b, color);
+            }
+            for index in 0..steps as u32 {
+                let base = index * 2;
+                mesh.add_triangle(base, base + 1, base + 2);
+                mesh.add_triangle(base + 1, base + 3, base + 2);
+            }
+            egui::Shape::mesh(mesh)
+        };
+
+        // A translucent echo behind the ribbon, thicker and drifting out of
+        // step, only while there is voice. It gives the motion depth without a
+        // glow, and it vanishes at silence so the idle lens stays crisp.
+        let echo_alpha = (energy * 1.5).clamp(0.0, 1.0) * 0.3 * t;
+        if echo_alpha > 0.01 {
+            let (echo_top, echo_bottom) = outline(1.9, 1.45);
+            painter.add(fill(
+                &echo_top,
+                &echo_bottom,
+                fill_color.gamma_multiply(echo_alpha),
+            ));
         }
-        for index in 0..steps as u32 {
-            let base = index * 2;
-            mesh.add_triangle(base, base + 1, base + 2);
-            mesh.add_triangle(base + 1, base + 3, base + 2);
-        }
-        painter.add(egui::Shape::mesh(mesh));
+        let (top, bottom) = outline(0.0, 1.0);
+        painter.add(fill(&top, &bottom, fill_color));
 
         // A 1 px inner highlight just below the top edge gives the ribbon a hint
         // of depth without an outer bloom. Only once the pill is mostly open, so
