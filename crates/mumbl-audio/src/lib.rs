@@ -640,7 +640,12 @@ mod tests {
             .flat_map(|i| (((i as f32 * 0.3).sin() * 8_000.0) as i16).to_le_bytes())
             .collect();
         // A 760 Hz tone passes the 80 Hz high-pass nearly untouched.
-        assert!((rms_ac(&tone) - rms(&tone)).abs() < 0.01, "{} vs {}", rms_ac(&tone), rms(&tone));
+        assert!(
+            (rms_ac(&tone) - rms(&tone)).abs() < 0.01,
+            "{} vs {}",
+            rms_ac(&tone),
+            rms(&tone)
+        );
         // A settling step (the waking microphone) is mostly removed.
         let settle: Vec<u8> = (0..1600)
             .flat_map(|i| ((10_000.0 * (-(i as f32) / 600.0).exp()) as i16).to_le_bytes())
