@@ -1,5 +1,5 @@
 [package]
-name = "flow-whisper-worker"
+name = "mumbl-whisper-worker"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,8 +7,8 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 serde_json.workspace = true
-flow-asr = { path = "../../crates/flow-asr" }
-flow-core = { path = "../../crates/flow-core" }
+mumbl-asr = { path = "../../crates/mumbl-asr" }
+mumbl-core = { path = "../../crates/mumbl-core" }
 whisper-rs = "0.16.0"
 
 [features]

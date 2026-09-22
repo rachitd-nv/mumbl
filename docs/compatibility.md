@@ -12,7 +12,7 @@ This file separates observed results from intended support. A blank or proposed 
 - Available delivery path: `xclip` clipboard plus `xdotool` paste
 - Build: workspace compiles on Rust 1.95.0
 - Formatting, Clippy with warnings denied, unit and documentation tests: passed
-- `flowctl doctor`: passed and correctly identified the session, audio sources, helper commands, and X11 adapter
+- `mumblctl doctor`: passed and correctly identified the session, audio sources, helper commands, and X11 adapter
 - Microphone process start, state reporting, cancellation, process termination, and protected raw-file cleanup: passed with the default hardware source
 - Local inference: passed through the real worker IPC protocol with the integrity-checked `small.en` model, five-candidate beam search, and generated English speech containing Kubernetes, PostgreSQL, TypeScript, the number 42, and punctuation
 - Native UI startup, control socket, normal window shutdown, and stale socket cleanup: passed

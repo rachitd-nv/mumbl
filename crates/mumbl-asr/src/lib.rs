@@ -14,7 +14,7 @@ pub const DEFAULT_MODEL: &str = "small.en";
 
 /// Silero voice activity detection model used by the worker to trim silence
 /// and skip hallucination-prone empty audio. Installed on demand with
-/// `flowctl install-model silero-vad`.
+/// `mumblctl install-model silero-vad`.
 pub const VAD_MODEL: &str = "silero-v5.1.2";
 const VAD_MODEL_ALIASES: &[&str] = &["silero-vad", "vad", VAD_MODEL];
 
@@ -57,7 +57,7 @@ pub fn canonical_model_name(name: &str) -> &str {
 }
 
 pub fn model_path(name: &str) -> PathBuf {
-    flow_platform::model_dir().join(format!("ggml-{}.bin", canonical_model_name(name)))
+    mumbl_platform::model_dir().join(format!("ggml-{}.bin", canonical_model_name(name)))
 }
 
 pub fn vad_model_path() -> PathBuf {
@@ -112,7 +112,7 @@ pub fn install_model(name: &str) -> Result<PathBuf> {
         }
         return Ok(destination);
     }
-    fs::create_dir_all(flow_platform::model_dir())?;
+    fs::create_dir_all(mumbl_platform::model_dir())?;
     let partial = destination.with_extension("bin.partial");
     let url = model_url(name)?;
     let expected_digest = remote_sha256(&url)?;
@@ -254,7 +254,7 @@ impl WorkerClient {
         let mut command = Command::new(worker);
         if worker
             .file_name()
-            .is_some_and(|name| name == "flow-whisper-worker-gpu")
+            .is_some_and(|name| name == "mumbl-whisper-worker-gpu")
         {
             let existing = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
             let cuda_paths = [
@@ -368,20 +368,20 @@ pub fn sibling_worker() -> Result<PathBuf> {
     let candidate = exe
         .parent()
         .context("executable has no parent")?
-        .join("flow-whisper-worker");
+        .join("mumbl-whisper-worker");
     if candidate.is_file() {
         Ok(candidate)
     } else {
-        bail!("flow-whisper-worker was not found beside the application")
+        bail!("mumbl-whisper-worker was not found beside the application")
     }
 }
 
 pub fn sibling_workers() -> Result<Vec<PathBuf>> {
     let exe = std::env::current_exe()?;
     let directory = exe.parent().context("executable has no parent")?;
-    let cpu = directory.join("flow-whisper-worker");
-    let gpu = directory.join("flow-whisper-worker-gpu");
-    match std::env::var("FLOW_LINUX_ASR_BACKEND").as_deref() {
+    let cpu = directory.join("mumbl-whisper-worker");
+    let gpu = directory.join("mumbl-whisper-worker-gpu");
+    match std::env::var("MUMBL_ASR_BACKEND").as_deref() {
         Ok("cpu") => Ok(vec![cpu]),
         Ok("gpu") | Ok("cuda") | Ok("vulkan") => Ok(vec![gpu]),
         Ok("auto") | Err(_) => {
@@ -399,9 +399,9 @@ pub fn sibling_workers() -> Result<Vec<PathBuf>> {
             workers.push(cpu);
             Ok(workers)
         }
-        Ok(value) => bail!(
-            "invalid FLOW_LINUX_ASR_BACKEND '{value}'; expected auto, gpu, cuda, vulkan, or cpu"
-        ),
+        Ok(value) => {
+            bail!("invalid MUMBL_ASR_BACKEND '{value}'; expected auto, gpu, cuda, vulkan, or cpu")
+        }
     }
 }
 

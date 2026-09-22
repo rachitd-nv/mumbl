@@ -45,10 +45,8 @@ pub fn command_exists(name: &str) -> bool {
 pub fn runtime_dir() -> PathBuf {
     env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            env::temp_dir().join(format!("flow-linux-{}", unsafe { libc::geteuid() }))
-        })
-        .join("flow-linux")
+        .unwrap_or_else(|| env::temp_dir().join(format!("mumbl-{}", unsafe { libc::geteuid() })))
+        .join("mumbl")
 }
 
 pub fn socket_path() -> PathBuf {
@@ -58,13 +56,13 @@ pub fn socket_path() -> PathBuf {
 pub fn model_dir() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("flow-linux/models")
+        .join("mumbl/models")
 }
 
 pub fn config_path() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("flow-linux/config.json")
+        .join("mumbl/config.json")
 }
 
 pub fn doctor() -> CapabilityReport {
@@ -303,7 +301,7 @@ pub fn position_overlay(monitor: MonitorRect) {
     let pid = std::process::id().to_string();
     for _ in 0..30 {
         let search = Command::new("xdotool")
-            .args(["search", "--pid", &pid, "--name", "^Flow Linux$"])
+            .args(["search", "--pid", &pid, "--name", "^Mumbl$"])
             .output();
         if let Ok(search) = search
             && let Some(window_id) = String::from_utf8_lossy(&search.stdout).lines().next()
@@ -362,7 +360,7 @@ fn parse_monitor_line(line: &str) -> Option<MonitorRect> {
 pub fn notify(summary: &str, body: &str) {
     if command_exists("notify-send") {
         let _ = Command::new("notify-send")
-            .args(["--app-name", "Flow Linux", summary, body])
+            .args(["--app-name", "Mumbl", summary, body])
             .status();
     }
 }

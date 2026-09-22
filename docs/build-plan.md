@@ -1,4 +1,4 @@
-# Flow for Linux — implementation plan
+# Mumbl — implementation plan
 
 Status: ready to begin the feasibility milestone. No application implementation has started.
 
@@ -21,11 +21,11 @@ Build a native Linux application that lets a user invoke a shortcut, speak, stop
 ## 2. Decisions we can build against
 
 - **UI:** Rust + GTK4. Use ordinary GTK widgets initially; add libadwaita only if its interaction patterns justify the extra dependency. Validate keyboard navigation and appearance on KDE as well as GNOME.
-- **Application lifecycle:** one per-user application process owns the GTK shell and session core, with module boundaries between them. Closing settings leaves an active background application only when explicitly enabled. A launcher and `flowctl` always provide a route back to controls. Do not require a tray extension.
+- **Application lifecycle:** one per-user application process owns the GTK shell and session core, with module boundaries between them. Closing settings leaves an active background application only when explicitly enabled. A launcher and `mumblctl` always provide a route back to controls. Do not require a tray extension.
 - **Inference:** a separate, long-lived child worker wraps pinned whisper.cpp. Keep models warm during active use, with configurable idle unload. A worker crash must not terminate controls or lose an already produced transcript.
 - **Audio:** GStreamer through a PulseAudio-compatible source, with conversion into the model's required PCM format. Initially support one microphone and one recording at a time.
 - **Desktop integration:** capability-probed portals first; separate X11 adapter when needed; explicit manual delivery when automatic insertion is unavailable. No root daemon or blanket input-device access in the default install.
-- **IPC:** session D-Bus for `flowctl` and single-instance control; inherited pipes with bounded framed messages between app and worker. No network listener for local operation.
+- **IPC:** session D-Bus for `mumblctl` and single-instance control; inherited pipes with bounded framed messages between app and worker. No network listener for local operation.
 - **State:** small versioned configuration file and model manifest/cache. Keep the last completed transcript in memory until replaced, cleared, or the app exits. Persistent history is deferred and off by default if added.
 - **Text cleanup:** predictable whitespace normalization and explicit replacements. Preserve raw output. No hidden LLM dependency and no promise of Wispr-equivalent rewriting in the offline alpha.
 - **Packaging:** `.deb` first for Ubuntu and Kubuntu. KDE is a desktop, not a reason to require RPM packaging. Add RPM only when a separate RPM-based distribution becomes a supported target. Evaluate Flatpak after sandboxed integration is demonstrated.
@@ -64,7 +64,7 @@ Cancellation invalidates the session and discards late worker results. A microph
 
 ```mermaid
 flowchart LR
-  CLI[flowctl / desktop shortcut] --> APP[Per-user Rust app]
+  CLI[mumblctl / desktop shortcut] --> APP[Per-user Rust app]
   UI[GTK controls] <--> APP
   APP --> AUDIO[GStreamer capture]
   AUDIO --> PCM[Bounded PCM buffer]
@@ -104,9 +104,9 @@ Work proceeds in this order. Estimated durations assume one developer with relev
 
 **F01 — workspace and reproducible lab.** Create the Cargo skeleton, pinned toolchain, local build instructions and CI for formatting, linting and tests. Record exact GNOME/KDE lab versions and distinguish local host, VM and physical laptop results.
 
-**F02 — capability diagnostic.** Implement `flowctl doctor` that reports session type, reachable portal interfaces/versions, audio sources and usable adapter candidates. It must work without recording, network requests or content collection.
+**F02 — capability diagnostic.** Implement `mumblctl doctor` that reports session type, reachable portal interfaces/versions, audio sources and usable adapter candidates. It must work without recording, network requests or content collection.
 
-**F03 — activation prototype.** Exercise portal shortcuts and desktop-configured `flowctl toggle`; measure press/release behavior, conflicts, cancellation and reconnection after restart.
+**F03 — activation prototype.** Exercise portal shortcuts and desktop-configured `mumblctl toggle`; measure press/release behavior, conflicts, cancellation and reconnection after restart.
 
 **F04 — fixed-text insertion harness.** Use explicit test text including punctuation and non-ASCII characters. Compare portal keyboard/clipboard access and any justified alternative. Test focus changes, clipboard ownership, refusal and revocation. Do not spend this milestone on speech models or interface polish.
 
@@ -176,7 +176,7 @@ Work proceeds in this order. Estimated durations assume one developer with relev
 
 ## 6. First sprint: exact order
 
-1. Create a minimal Cargo workspace with `apps/desktop`, `crates/core`, `crates/platform`, and `tools/flowctl`; add audio/ASR crates in M1 when their implementation begins.
+1. Create a minimal Cargo workspace with `apps/desktop`, `crates/core`, `crates/platform`, and `tools/mumblctl`; add audio/ASR crates in M1 when their implementation begins.
 2. Implement a machine-readable diagnostic report with a human-readable CLI view. Save a redacted environment manifest for each test session.
 3. Bind a toggle action and cancellation without microphone access. Verify event delivery while another application is focused.
 4. Implement a fixed-text clipboard/manual-copy test and then the portal-based automatic input experiment.
@@ -226,4 +226,4 @@ Create these records as implementation produces evidence:
 
 The next work can begin without further product clarification. Remaining decisions have explicit deadlines: desktop minimum versions at M0 exit; default model and hardware/resource floor at M1 exit; final alpha support list at M3 exit; first cloud vendor and budget before M5. Additional languages and persistent history require their own scope and validation decisions.
 
-**Immediate build target: M0, starting with `flowctl doctor` and the fixed-text insertion harness.**
+**Immediate build target: M0, starting with `mumblctl doctor` and the fixed-text insertion harness.**

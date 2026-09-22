@@ -4,7 +4,7 @@
 
 - Automatic GPU-worker selection in accelerator builds, with Flash Attention and a CPU fallback. The package contains both workers; this development session currently reports CUDA runtime error 999, so startup correctly selects CPU inference.
 - Worker startup handshake so a failed accelerator transparently falls back before dictation begins.
-- Mouse push-to-talk on the idle dash and a separate opaque Settings window opened from right-click, `flowctl show`, or the application launcher.
+- Mouse push-to-talk on the idle dash and a separate opaque Settings window opened from right-click, `mumblctl show`, or the application launcher.
 
 - Accuracy-focused `small.en` default with beam-search decoding and an eight-thread inference worker.
 - Fast, Balanced, and Accurate model selection with verified background download and worker reload.
@@ -26,7 +26,7 @@
 - Manual copy by default; capability-aware automatic clipboard paste when enabled.
 - Last-result recovery in process memory and no persistent transcript history.
 - Protected per-user runtime directory, control socket, and temporary audio files.
-- `flowctl` diagnostics, recording controls, detached app launch through `flowctl show`, GNOME shortcut installer, and delayed insertion test.
+- `mumblctl` diagnostics, recording controls, detached app launch through `mumblctl show`, GNOME shortcut installer, and delayed insertion test.
 - Native launcher, user-local installer, Debian package builder, icon, CI, and compatibility record.
 
 ## Evidence collected

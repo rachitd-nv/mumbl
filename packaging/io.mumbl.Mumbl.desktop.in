@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=Flow Linux
+Name=Mumbl
 Comment=Offline voice dictation
 Exec=@EXEC@ show
-Icon=io.flowlinux.Flow
+Icon=io.mumbl.Mumbl
 Terminal=false
 Categories=Utility;Accessibility;
 StartupNotify=true

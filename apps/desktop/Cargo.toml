@@ -1,5 +1,5 @@
 [package]
-name = "flow-linux"
+name = "mumbl"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,9 +8,9 @@ license.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
 eframe = { version = "0.36.2", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
-flow-core = { path = "../../crates/flow-core" }
-flow-platform = { path = "../../crates/flow-platform" }
-flow-audio = { path = "../../crates/flow-audio" }
-flow-asr = { path = "../../crates/flow-asr" }
+mumbl-core = { path = "../../crates/mumbl-core" }
+mumbl-platform = { path = "../../crates/mumbl-platform" }
+mumbl-audio = { path = "../../crates/mumbl-audio" }
+mumbl-asr = { path = "../../crates/mumbl-asr" }
 x11rb.workspace = true
 raw-window-handle.workspace = true

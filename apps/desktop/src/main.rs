@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, bail};
 use eframe::{egui, emath};
-use flow_asr::{WorkerClient, WorkerRequest};
-use flow_audio::{Chunk, Recorder, RecordingTooShort, SegmenterConfig};
-use flow_core::{
+use mumbl_asr::{WorkerClient, WorkerRequest};
+use mumbl_audio::{Chunk, Recorder, RecordingTooShort, SegmenterConfig};
+use mumbl_core::{
     ControlCommand, ControlResponse, SessionMachine, SessionPhase, SpokenPiece, UserConfig,
 };
 use std::{
@@ -22,7 +22,7 @@ use std::{
 fn main() -> Result<()> {
     let shared = Arc::new(Shared::new());
     start_control_server(shared.clone())?;
-    let monitor = flow_platform::active_monitor();
+    let monitor = mumbl_platform::active_monitor();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(OVERLAY_WINDOW_SIZE)
@@ -39,16 +39,16 @@ fn main() -> Result<()> {
         ..Default::default()
     };
     let result = eframe::run_native(
-        "Flow Linux",
+        "Mumbl",
         options,
         Box::new(move |cc| {
             shared.set_context(cc.egui_ctx.clone());
             start_push_to_talk(shared.clone());
             shared.prewarm_worker();
             if let Some(monitor) = monitor {
-                thread::spawn(move || flow_platform::position_overlay(monitor));
+                thread::spawn(move || mumbl_platform::position_overlay(monitor));
             }
-            Ok(Box::new(FlowApp {
+            Ok(Box::new(MumblApp {
                 input_shape: InputShape::new(cc),
                 monitor,
                 resize_requested_at: None,
@@ -63,7 +63,7 @@ fn main() -> Result<()> {
             }))
         }),
     );
-    let _ = fs::remove_file(flow_platform::socket_path());
+    let _ = fs::remove_file(mumbl_platform::socket_path());
     result.map_err(|error| anyhow::anyhow!(error.to_string()))
 }
 
@@ -79,7 +79,7 @@ struct Shared {
     status: Mutex<String>,
     error: Mutex<Option<String>>,
     context: Mutex<Option<egui::Context>>,
-    focus_target: Mutex<Option<flow_platform::FocusTarget>>,
+    focus_target: Mutex<Option<mumbl_platform::FocusTarget>>,
     model_installing: AtomicBool,
     push_to_talk_ready: AtomicBool,
     /// A recording was started by holding the dash; the X11 input thread stops
@@ -91,7 +91,7 @@ struct Shared {
 impl Shared {
     fn new() -> Self {
         let config = load_config().unwrap_or_default();
-        let initial_status = if flow_asr::model_path(&config.model).is_file() {
+        let initial_status = if mumbl_asr::model_path(&config.model).is_file() {
             "Ready for offline dictation."
         } else {
             "Ready. Install a model before first dictation."
@@ -130,7 +130,7 @@ impl Shared {
     }
 
     fn start_recording(self: &Arc<Self>) -> Result<()> {
-        *self.focus_target.lock().unwrap() = flow_platform::focused_window();
+        *self.focus_target.lock().unwrap() = mumbl_platform::focused_window();
         let id = self.machine.lock().unwrap().start()?;
         let config = self.config.lock().unwrap().clone();
         match Recorder::start_with(
@@ -144,7 +144,7 @@ impl Shared {
                 let audio_path = recorder.path().context("recording buffer is missing")?;
                 let shared = self.clone();
                 let pump = thread::Builder::new()
-                    .name("flow-chunk-pump".into())
+                    .name("mumbl-chunk-pump".into())
                     .spawn(move || shared.pump_chunks(id, chunks, audio_path, &config))
                     .context("start chunk transcription")?;
                 *self.pump.lock().unwrap() = Some(pump);
@@ -170,7 +170,7 @@ impl Shared {
         audio_path: PathBuf,
         config: &UserConfig,
     ) -> Result<Vec<SpokenPiece>> {
-        let model = flow_asr::model_path(&config.model);
+        let model = mumbl_asr::model_path(&config.model);
         if !model.is_file() {
             bail!("model '{}' is not installed", config.model)
         }
@@ -184,7 +184,7 @@ impl Shared {
             if self.machine.lock().unwrap().id() != id {
                 bail!("session was cancelled")
             }
-            let committed = flow_core::join_pieces(&pieces);
+            let committed = mumbl_core::join_pieces(&pieces);
             let request = WorkerRequest {
                 id,
                 audio_path: audio_path.clone(),
@@ -243,7 +243,7 @@ impl Shared {
         thread::spawn(move || {
             let result = (|| -> Result<()> {
                 let recording = recorder.stop()?;
-                if recording.duration > Duration::from_secs(flow_core::MAX_RECORDING_SECONDS) {
+                if recording.duration > Duration::from_secs(mumbl_core::MAX_RECORDING_SECONDS) {
                     bail!("recording exceeded the 120 second limit")
                 }
                 shared
@@ -261,7 +261,7 @@ impl Shared {
                     .map_err(|_| anyhow::anyhow!("chunk transcription thread panicked"))??;
                 // Keep the capture file alive until every chunk has been read.
                 drop(recording);
-                let raw = flow_core::join_pieces(&pieces);
+                let raw = mumbl_core::join_pieces(&pieces);
                 if raw.trim().is_empty() {
                     return Err(NoSpeechDetected.into());
                 }
@@ -274,8 +274,8 @@ impl Shared {
                 shared.set_status("Transcript ready");
                 if config.automatic_delivery {
                     let target = shared.focus_target.lock().unwrap().take();
-                    match flow_platform::deliver_text_to(&transcript.cleaned, target.as_ref())? {
-                        flow_platform::DeliveryOutcome::Attempted => {
+                    match mumbl_platform::deliver_text_to(&transcript.cleaned, target.as_ref())? {
+                        mumbl_platform::DeliveryOutcome::Attempted => {
                             let mut machine = shared.machine.lock().unwrap();
                             machine.transition(id, SessionPhase::DeliveryAttempted)?;
                             machine.transition(id, SessionPhase::Idle)?;
@@ -283,13 +283,13 @@ impl Shared {
                                 "Paste attempted; the transcript is retained for recovery.",
                             );
                         }
-                        flow_platform::DeliveryOutcome::ManualRequired => shared.set_status(
+                        mumbl_platform::DeliveryOutcome::ManualRequired => shared.set_status(
                             "Automatic delivery unavailable. Copy the transcript manually.",
                         ),
                     }
                 } else {
                     *shared.focus_target.lock().unwrap() = None;
-                    flow_platform::copy_text(&transcript.cleaned)?;
+                    mumbl_platform::copy_text(&transcript.cleaned)?;
                     shared.set_status("Transcript copied. Paste it where you need it.");
                 }
                 Ok(())
@@ -336,7 +336,7 @@ impl Shared {
             .last()
             .map(|t| t.cleaned.clone())
             .context("there is no transcript to copy")?;
-        flow_platform::copy_text(&text)?;
+        mumbl_platform::copy_text(&text)?;
         self.set_status("Last transcript copied.");
         Ok(())
     }
@@ -354,7 +354,7 @@ impl Shared {
         let shared = self.clone();
         thread::spawn(move || {
             let config = shared.config.lock().unwrap().clone();
-            let model = flow_asr::model_path(&config.model);
+            let model = mumbl_asr::model_path(&config.model);
             if !model.is_file() {
                 return;
             }
@@ -374,7 +374,7 @@ impl Shared {
     }
 
     fn activate_model(self: &Arc<Self>, model: &str) -> Result<()> {
-        if !flow_asr::model_path(model).is_file() {
+        if !mumbl_asr::model_path(model).is_file() {
             bail!("model '{model}' is not installed")
         }
         {
@@ -411,7 +411,7 @@ fn is_soft_failure(error: &anyhow::Error) -> bool {
 /// How long a real failure stays on screen before the overlay returns to idle.
 const ERROR_DISPLAY_SECS: f32 = 3.0;
 
-struct FlowApp {
+struct MumblApp {
     shared: Arc<Shared>,
     replacement_from: String,
     replacement_to: String,
@@ -421,7 +421,7 @@ struct FlowApp {
     error_shown_at: Option<Instant>,
     wave: WaveAnimation,
     input_shape: Option<InputShape>,
-    monitor: Option<flow_platform::MonitorRect>,
+    monitor: Option<mumbl_platform::MonitorRect>,
     /// When the window was last asked to return to `OVERLAY_WINDOW_SIZE`.
     resize_requested_at: Option<Instant>,
 }
@@ -519,7 +519,7 @@ impl OverlayMode {
     }
 }
 
-impl eframe::App for FlowApp {
+impl eframe::App for MumblApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self
@@ -547,7 +547,7 @@ impl eframe::App for FlowApp {
                 .unwrap()
                 .as_ref()
                 .is_some_and(|r| {
-                    r.elapsed() >= Duration::from_secs(flow_core::MAX_RECORDING_SECONDS)
+                    r.elapsed() >= Duration::from_secs(mumbl_core::MAX_RECORDING_SECONDS)
                 })
                 && let Err(error) = self.shared.stop_recording()
             {
@@ -579,7 +579,7 @@ impl eframe::App for FlowApp {
         if self.wave.in_progress() {
             ctx.request_repaint();
         }
-        if std::env::var_os("FLOW_DEBUG_ANIM").is_some() {
+        if std::env::var_os("MUMBL_DEBUG_ANIM").is_some() {
             let (time, dt) = ctx.input(|input| (input.time, input.unstable_dt));
             eprintln!(
                 "anim t={time:.3} dt={:.1}ms phase={phase:?} progress={wave_progress:.3}",
@@ -605,11 +605,11 @@ impl eframe::App for FlowApp {
             return;
         }
         let mut close_settings = false;
-        let settings_viewport = egui::ViewportId::from_hash_of("flow-linux-settings");
+        let settings_viewport = egui::ViewportId::from_hash_of("mumbl-settings");
         ctx.show_viewport_immediate(
             settings_viewport,
             egui::ViewportBuilder::default()
-                .with_title("Flow Linux Settings")
+                .with_title("Mumbl Settings")
                 .with_inner_size([680.0, 640.0])
                 .with_min_inner_size([520.0, 460.0])
                 .with_decorations(true)
@@ -630,7 +630,7 @@ impl eframe::App for FlowApp {
                     .rect_filled(ui.max_rect(), 0.0, ui.visuals().panel_fill);
                 egui::ScrollArea::vertical().show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("Flow Linux settings");
+                ui.heading("Mumbl settings");
                 if ui.button("Close settings").clicked() {
                     close_settings = true;
                 }
@@ -705,13 +705,13 @@ impl eframe::App for FlowApp {
             }
             ui.separator();
             ui.heading("Microphone");
-            let sources: Vec<_> = flow_platform::list_audio_sources()
+            let sources: Vec<_> = mumbl_platform::list_audio_sources()
                 .into_iter()
                 .filter(|source| !source.monitor)
                 .collect();
             let current_microphone = self.shared.config.lock().unwrap().microphone.clone();
             let mut next_microphone = current_microphone.clone();
-            let default_source = flow_platform::default_audio_source_name();
+            let default_source = mumbl_platform::default_audio_source_name();
             let default_label = default_source
                 .as_deref()
                 .and_then(|name| sources.iter().find(|source| source.name == name))
@@ -746,8 +746,8 @@ impl eframe::App for FlowApp {
             let model = self.shared.config.lock().unwrap().model.clone();
             let model_installing = self.shared.model_installing.load(Ordering::SeqCst);
             ui.label("Larger models recognize names, punctuation, and longer phrases more reliably.");
-            for profile in flow_asr::MODEL_PROFILES {
-                let installed = flow_asr::model_path(profile.name).is_file();
+            for profile in mumbl_asr::MODEL_PROFILES {
+                let installed = mumbl_asr::model_path(profile.name).is_file();
                 let requested = ui.horizontal(|ui| {
                     let radio_clicked = ui
                         .radio(model == profile.name, profile.label)
@@ -788,7 +788,7 @@ impl eframe::App for FlowApp {
                             profile.approximate_size
                         ));
                         thread::spawn(move || {
-                            match flow_asr::install_model(&selected)
+                            match mumbl_asr::install_model(&selected)
                                 .and_then(|_| shared.activate_model(&selected))
                             {
                                 Ok(()) => {
@@ -824,7 +824,7 @@ impl eframe::App for FlowApp {
                     self.shared.set_error(format!("save settings: {error:#}"));
                 }
             }
-            ui.label("Automatic mode attempts a clipboard paste into the currently focused app. Flow never presses Enter. Manual mode copies the result and keeps it available here.");
+            ui.label("Automatic mode attempts a clipboard paste into the currently focused app. Mumbl never presses Enter. Manual mode copies the result and keeps it available here.");
             ui.separator();
             ui.heading("Speed");
             let mut config = self.shared.config.lock().unwrap().clone();
@@ -841,11 +841,11 @@ impl eframe::App for FlowApp {
                 }
             }
             ui.label("Finished phrases are recognised during pauses while you are still speaking, so only the last phrase remains after you release. Turn off to transcribe the whole recording at once.");
-            let vad = flow_asr::installed_vad_model().is_some();
+            let vad = mumbl_asr::installed_vad_model().is_some();
             ui.label(if vad {
                 "Voice activity detection: Silero model installed; silence is trimmed before recognition."
             } else {
-                "Voice activity detection: not installed. Run `flowctl install-model silero-vad` to trim silence and reduce false phrases."
+                "Voice activity detection: not installed. Run `mumblctl install-model silero-vad` to trim silence and reduce false phrases."
             });
             ui.separator();
             ui.heading("Phrase replacements");
@@ -870,7 +870,7 @@ impl eframe::App for FlowApp {
                     .clicked()
                 {
                     let mut config = self.shared.config.lock().unwrap();
-                    config.replacements.push(flow_core::Replacement {
+                    config.replacements.push(mumbl_core::Replacement {
                         from: self.replacement_from.clone(),
                         to: self.replacement_to.clone(),
                     });
@@ -915,7 +915,7 @@ impl eframe::App for FlowApp {
                 ui.label("No completed transcript in this session.");
             }
             ui.separator();
-            let report = flow_platform::doctor();
+            let report = mumbl_platform::doctor();
             ui.collapsing("Diagnostics", |ui| {
                 ui.label(format!(
                     "Desktop: {} · Session: {}",
@@ -947,7 +947,7 @@ impl eframe::App for FlowApp {
     }
 }
 
-impl FlowApp {
+impl MumblApp {
     fn overlay_ui(&mut self, ui: &mut egui::Ui, wave_progress: f32) {
         let rect = ui.max_rect();
         // Only the visible pill reacts to the pointer; the transparent margin of
@@ -958,7 +958,7 @@ impl FlowApp {
         }
         let response = ui.interact(
             visual,
-            ui.id().with("flow-overlay"),
+            ui.id().with("mumbl-overlay"),
             egui::Sense::click_and_drag(),
         );
         if response.hovered()
@@ -1080,27 +1080,33 @@ impl FlowApp {
         let idle_gap = 36.0 / (bars - 1) as f32;
         let gap = emath::lerp(idle_gap..=7.0, t);
         let energy = level.sqrt().clamp(0.0, 1.0) * t;
+        let bar_width = 3.5;
         let total_width = (bars - 1) as f32 * gap;
+        // The record dot and the bars are centred in the pill as one group. At
+        // t = 0 the bars alone sit at the centre (the idle dash); as the pill
+        // opens they slide right by half the dot's footprint to make room.
+        let dot_radius = 4.0;
+        let dot_gap = 12.0;
+        let bars_center_x = pill.center().x + (dot_radius + dot_gap / 2.0) * t;
         let idle_color = egui::Color32::from_rgba_unmultiplied(196, 201, 210, 210);
         let color = idle_color.lerp_to_gamma(egui::Color32::from_rgb(103, 232, 170), t);
         for index in 0..bars {
             let wave = ((elapsed * 8.0 + index as f32 * 0.72).sin().abs() * 0.7 + 0.3) * energy;
             let height = 5.0 + wave * 31.0;
-            let x = rect.center().x - total_width / 2.0 + index as f32 * gap;
+            let x = bars_center_x - total_width / 2.0 + index as f32 * gap;
             let bar = egui::Rect::from_center_size(
                 egui::pos2(x, rect.center().y),
-                egui::vec2(3.5, height),
+                egui::vec2(bar_width, height),
             );
             painter.rect_filled(bar, egui::CornerRadius::same(2), color);
         }
-        // Record dot fades in once the pill is mostly open. It sits just inside
-        // the pill's left cap, anchored to the pill rather than the window so it
-        // stays attached even if the window is larger than the pill.
+        // Record dot fades in once the pill is mostly open, just left of the bars.
         let dot_alpha = ((t - 0.5) * 2.0).clamp(0.0, 1.0);
         if dot_alpha > 0.0 {
+            let dot_x = bars_center_x - total_width / 2.0 - bar_width / 2.0 - dot_gap - dot_radius;
             painter.circle_filled(
-                egui::pos2(pill.left() + 20.0, pill.center().y),
-                4.0 * dot_alpha,
+                egui::pos2(dot_x, pill.center().y),
+                dot_radius * dot_alpha,
                 egui::Color32::from_rgb(245, 83, 83).gamma_multiply(dot_alpha),
             );
         }
@@ -1142,7 +1148,7 @@ impl FlowApp {
         if let Some(monitor) = self.monitor {
             thread::spawn(move || {
                 thread::sleep(Duration::from_millis(150));
-                flow_platform::position_overlay(monitor);
+                mumbl_platform::position_overlay(monitor);
             });
         }
         ctx.request_repaint_after(Duration::from_millis(200));
@@ -1361,7 +1367,7 @@ fn start_push_to_talk(shared: Arc<Shared>) {
         return;
     }
     thread::Builder::new()
-        .name("flow-x11-input".into())
+        .name("mumbl-x11-input".into())
         .spawn(move || {
             if let Err(error) = run_x11_input_events(shared.clone()) {
                 shared.push_to_talk_ready.store(false, Ordering::SeqCst);
@@ -1373,7 +1379,7 @@ fn start_push_to_talk(shared: Arc<Shared>) {
 }
 
 fn load_config() -> Result<UserConfig> {
-    let path = flow_platform::config_path();
+    let path = mumbl_platform::config_path();
     if !path.is_file() {
         return Ok(UserConfig::default());
     }
@@ -1381,7 +1387,7 @@ fn load_config() -> Result<UserConfig> {
 }
 
 fn save_config(config: &UserConfig) -> Result<()> {
-    let path = flow_platform::config_path();
+    let path = mumbl_platform::config_path();
     fs::create_dir_all(path.parent().context("config path has no parent")?)?;
     let temporary = path.with_extension("json.tmp");
     fs::write(&temporary, serde_json::to_vec_pretty(config)?)?;
@@ -1390,11 +1396,11 @@ fn save_config(config: &UserConfig) -> Result<()> {
 }
 
 fn start_control_server(shared: Arc<Shared>) -> Result<()> {
-    flow_platform::ensure_runtime_dir()?;
-    let socket = flow_platform::socket_path();
+    mumbl_platform::ensure_runtime_dir()?;
+    let socket = mumbl_platform::socket_path();
     if socket.exists() {
         if UnixStream::connect(&socket).is_ok() {
-            bail!("another Flow Linux instance is already running")
+            bail!("another Mumbl instance is already running")
         }
         fs::remove_file(&socket)?;
     }

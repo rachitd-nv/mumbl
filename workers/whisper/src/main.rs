@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
-use flow_asr::{WorkerRequest, WorkerResponse};
-use flow_core::SpokenPiece;
+use mumbl_asr::{WorkerRequest, WorkerResponse};
+use mumbl_core::SpokenPiece;
 use std::{
     fs,
     io::{self, BufRead, Read, Seek, SeekFrom, Write},
@@ -64,7 +64,7 @@ fn speech_envelope(vad: &mut WhisperVadContext, audio: &[f32]) -> Result<Option<
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() != Some(std::ffi::OsStr::new("--model")) {
-        bail!("usage: flow-whisper-worker --model PATH")
+        bail!("usage: mumbl-whisper-worker --model PATH")
     }
     let model = PathBuf::from(args.next().context("model path missing")?);
     verify_cuda_runtime()?;
@@ -80,7 +80,7 @@ fn main() -> Result<()> {
     let threads = std::thread::available_parallelism()
         .map(|count| count.get().clamp(2, 8) as i32)
         .unwrap_or(4);
-    let vad = flow_asr::installed_vad_model().and_then(|path| {
+    let vad = mumbl_asr::installed_vad_model().and_then(|path| {
         let mut vad_params = WhisperVadContextParams::default();
         vad_params.set_n_threads(threads.min(4));
         vad_params.set_use_gpu(false);
@@ -88,7 +88,7 @@ fn main() -> Result<()> {
             Ok(vad) => Some(vad),
             Err(error) => {
                 eprintln!(
-                    "flow-whisper-worker: VAD model failed to load ({error}); continuing without it"
+                    "mumbl-whisper-worker: VAD model failed to load ({error}); continuing without it"
                 );
                 None
             }
@@ -101,11 +101,11 @@ fn main() -> Result<()> {
         threads,
     };
     eprintln!(
-        "flow-whisper-worker: vad {}",
+        "mumbl-whisper-worker: vad {}",
         if engine.vad.is_some() {
             "silero"
         } else {
-            "off (install with `flowctl install-model silero-vad`)"
+            "off (install with `mumblctl install-model silero-vad`)"
         }
     );
     write_response(&WorkerResponse {
@@ -303,7 +303,7 @@ fn transcribe(engine: &mut Engine, request: &WorkerRequest) -> Result<String> {
             text,
         });
     }
-    Ok(flow_core::join_pieces(&pieces))
+    Ok(mumbl_core::join_pieces(&pieces))
 }
 
 fn write_response(response: &WorkerResponse) -> Result<()> {

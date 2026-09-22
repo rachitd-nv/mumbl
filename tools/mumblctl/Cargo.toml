@@ -1,5 +1,5 @@
 [package]
-name = "flowctl"
+name = "mumblctl"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,6 +8,6 @@ license.workspace = true
 anyhow.workspace = true
 libc.workspace = true
 serde_json.workspace = true
-flow-core = { path = "../../crates/flow-core" }
-flow-platform = { path = "../../crates/flow-platform" }
-flow-asr = { path = "../../crates/flow-asr" }
+mumbl-core = { path = "../../crates/mumbl-core" }
+mumbl-platform = { path = "../../crates/mumbl-platform" }
+mumbl-asr = { path = "../../crates/mumbl-asr" }

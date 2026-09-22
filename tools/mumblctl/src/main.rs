@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use flow_core::{ControlCommand, ControlResponse};
+use mumbl_core::{ControlCommand, ControlResponse};
 use std::{
     io::{BufRead, BufReader, Write},
     os::unix::net::UnixStream,
@@ -14,7 +14,7 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("doctor") => {
-            let report = flow_platform::doctor();
+            let report = mumbl_platform::doctor();
             if args.iter().any(|a| a == "--json") {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -25,16 +25,16 @@ fn main() -> Result<()> {
             let name = args
                 .get(2)
                 .map(String::as_str)
-                .unwrap_or(flow_asr::DEFAULT_MODEL);
-            let path = flow_asr::install_model(name)?;
+                .unwrap_or(mumbl_asr::DEFAULT_MODEL);
+            let path = mumbl_asr::install_model(name)?;
             println!("Installed {name} at {}", path.display());
         }
         Some("bind-gnome") => bind_gnome()?,
         Some("test-insert") => {
-            let text = args.get(2).context("usage: flowctl test-insert TEXT")?;
+            let text = args.get(2).context("usage: mumblctl test-insert TEXT")?;
             eprintln!("Focus the intended text field. Inserting in 3 seconds…");
             std::thread::sleep(std::time::Duration::from_secs(3));
-            println!("Delivery result: {:?}", flow_platform::deliver_text(text)?);
+            println!("Delivery result: {:?}", mumbl_platform::deliver_text(text)?);
         }
         Some("toggle") => send(ControlCommand::Toggle)?,
         Some("start") => send(ControlCommand::Start)?,
@@ -45,7 +45,7 @@ fn main() -> Result<()> {
         Some("copy-last") => send(ControlCommand::CopyLast)?,
         _ => {
             println!(
-                "flowctl <doctor [--json]|install-model [NAME|silero-vad]|bind-gnome|test-insert TEXT|toggle|start|stop|cancel|show|status|copy-last>"
+                "mumblctl <doctor [--json]|install-model [NAME|silero-vad]|bind-gnome|test-insert TEXT|toggle|start|stop|cancel|show|status|copy-last>"
             );
         }
     }
@@ -53,7 +53,7 @@ fn main() -> Result<()> {
 }
 
 fn send(command: ControlCommand) -> Result<()> {
-    let socket = flow_platform::socket_path();
+    let socket = mumbl_platform::socket_path();
     if matches!(command, ControlCommand::Show) {
         // A desktop relaunch briefly leaves either a stale socket or a server
         // that accepts a connection just before exiting. Wait for an existing
@@ -64,19 +64,19 @@ fn send(command: ControlCommand) -> Result<()> {
             }
             thread::sleep(Duration::from_millis(75));
         }
-        launch_flow()?;
+        launch_mumbl()?;
         for _ in 0..80 {
             if let Ok(response) = stable_show_exchange(&socket, &command) {
                 return print_response(response);
             }
             thread::sleep(Duration::from_millis(50));
         }
-        bail!("Flow Linux was launched but did not become ready to accept commands")
+        bail!("Mumbl was launched but did not become ready to accept commands")
     }
 
     let response = exchange(&socket, &command).with_context(|| {
         format!(
-            "Flow Linux is not running. Start it from the application menu, run `flow-linux`, or run `flowctl show` (socket: {})",
+            "Mumbl is not running. Start it from the application menu, run `mumbl`, or run `mumblctl show` (socket: {})",
             socket.display()
         )
     })?;
@@ -96,8 +96,7 @@ fn exchange(socket: &Path, command: &ControlCommand) -> Result<ControlResponse> 
     stream.write_all(b"\n")?;
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line)?;
-    serde_json::from_str(&line)
-        .context("Flow Linux closed the control connection without a response")
+    serde_json::from_str(&line).context("Mumbl closed the control connection without a response")
 }
 
 fn print_response(response: ControlResponse) -> Result<()> {
@@ -108,18 +107,18 @@ fn print_response(response: ControlResponse) -> Result<()> {
     Ok(())
 }
 
-fn launch_flow() -> Result<()> {
+fn launch_mumbl() -> Result<()> {
     let current = std::env::current_exe()?;
-    let sibling = current.parent().map(|parent| parent.join("flow-linux"));
+    let sibling = current.parent().map(|parent| parent.join("mumbl"));
     let executable = sibling
         .filter(|path| path.is_file())
-        .unwrap_or_else(|| "flow-linux".into());
+        .unwrap_or_else(|| "mumbl".into());
     let mut command = Command::new(&executable);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // `flowctl show` may itself be run from a short-lived shell or launcher.
+    // `mumblctl show` may itself be run from a short-lived shell or launcher.
     // Give the GUI its own session so closing that parent does not send it SIGHUP.
     unsafe {
         command.pre_exec(|| {
@@ -131,12 +130,12 @@ fn launch_flow() -> Result<()> {
     }
     command
         .spawn()
-        .with_context(|| format!("launch Flow Linux using {}", executable.display()))?;
+        .with_context(|| format!("launch Mumbl using {}", executable.display()))?;
     Ok(())
 }
 
-fn print_doctor(report: &flow_platform::CapabilityReport) {
-    println!("Flow Linux diagnostics");
+fn print_doctor(report: &mumbl_platform::CapabilityReport) {
+    println!("Mumbl diagnostics");
     println!("  Session: {} ({})", report.desktop, report.session_type);
     println!("  Architecture: {}", report.architecture);
     println!(
@@ -148,10 +147,10 @@ fn print_doctor(report: &flow_platform::CapabilityReport) {
     );
     println!(
         "  Voice activity detection: {}",
-        if flow_asr::installed_vad_model().is_some() {
+        if mumbl_asr::installed_vad_model().is_some() {
             "silero installed"
         } else {
-            "missing (flowctl install-model silero-vad)"
+            "missing (mumblctl install-model silero-vad)"
         }
     );
     println!("  Microphones:");
@@ -176,8 +175,8 @@ fn print_doctor(report: &flow_platform::CapabilityReport) {
 }
 
 fn bind_gnome() -> Result<()> {
-    let flowctl = std::env::current_exe()?.canonicalize()?;
-    let path = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/flow-linux/";
+    let mumblctl = std::env::current_exe()?.canonicalize()?;
+    let path = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mumbl/";
     let schema = "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding";
     let prefix = format!("{schema}:{path}");
     let existing = Command::new("gsettings")
@@ -205,12 +204,12 @@ fn bind_gnome() -> Result<()> {
             &new_value,
         ])?;
     }
-    run_gsettings(&["set", &prefix, "name", "Flow Linux: toggle dictation"])?;
+    run_gsettings(&["set", &prefix, "name", "Mumbl: toggle dictation"])?;
     run_gsettings(&[
         "set",
         &prefix,
         "command",
-        &format!("{} toggle", shell_quote(&flowctl)),
+        &format!("{} toggle", shell_quote(&mumblctl)),
     ])?;
     run_gsettings(&["set", &prefix, "binding", "<Super><Shift>space"])?;
     println!("Bound Windows key+Shift+Space to toggle dictation. Use GNOME Settings to change it.");

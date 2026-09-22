@@ -788,85 +788,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "flow-asr"
-version = "0.5.3"
-dependencies = [
- "anyhow",
- "flow-platform",
- "hex",
- "libc",
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "flow-audio"
-version = "0.5.3"
-dependencies = [
- "anyhow",
- "flow-platform",
-]
-
-[[package]]
-name = "flow-core"
-version = "0.5.3"
-dependencies = [
- "serde",
- "thiserror 2.0.20",
-]
-
-[[package]]
-name = "flow-linux"
-version = "0.5.3"
-dependencies = [
- "anyhow",
- "eframe",
- "flow-asr",
- "flow-audio",
- "flow-core",
- "flow-platform",
- "raw-window-handle",
- "serde_json",
- "x11rb",
-]
-
-[[package]]
-name = "flow-platform"
-version = "0.5.3"
-dependencies = [
- "anyhow",
- "dirs",
- "libc",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "flow-whisper-worker"
-version = "0.5.3"
-dependencies = [
- "anyhow",
- "flow-asr",
- "flow-core",
- "serde_json",
- "whisper-rs",
-]
-
-[[package]]
-name = "flowctl"
-version = "0.5.3"
-dependencies = [
- "anyhow",
- "flow-asr",
- "flow-core",
- "flow-platform",
- "libc",
- "serde_json",
-]
-
-[[package]]
 name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1413,6 +1334,85 @@ checksum = "bb85c154ba489f01b25c0d36ae69a87e4a1c73a72631fc6c0eb6dde34a73e44b"
 dependencies = [
  "num-traits",
  "pxfm",
+]
+
+[[package]]
+name = "mumbl"
+version = "0.5.3"
+dependencies = [
+ "anyhow",
+ "eframe",
+ "mumbl-asr",
+ "mumbl-audio",
+ "mumbl-core",
+ "mumbl-platform",
+ "raw-window-handle",
+ "serde_json",
+ "x11rb",
+]
+
+[[package]]
+name = "mumbl-asr"
+version = "0.5.3"
+dependencies = [
+ "anyhow",
+ "hex",
+ "libc",
+ "mumbl-platform",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "mumbl-audio"
+version = "0.5.3"
+dependencies = [
+ "anyhow",
+ "mumbl-platform",
+]
+
+[[package]]
+name = "mumbl-core"
+version = "0.5.3"
+dependencies = [
+ "serde",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "mumbl-platform"
+version = "0.5.3"
+dependencies = [
+ "anyhow",
+ "dirs",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "mumbl-whisper-worker"
+version = "0.5.3"
+dependencies = [
+ "anyhow",
+ "mumbl-asr",
+ "mumbl-core",
+ "serde_json",
+ "whisper-rs",
+]
+
+[[package]]
+name = "mumblctl"
+version = "0.5.3"
+dependencies = [
+ "anyhow",
+ "libc",
+ "mumbl-asr",
+ "mumbl-core",
+ "mumbl-platform",
+ "serde_json",
 ]
 
 [[package]]

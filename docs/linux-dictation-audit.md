@@ -41,7 +41,7 @@ Break the problem into six independently testable responsibilities:
 
 **Speech Note:** an established Linux offline speech application supporting transcription, speech synthesis, and translation. Its dependency list includes Qt and multiple recognition engines. Use it as a reference for model distribution and audio workflows; measure whether its interaction model meets the intended rapid dictation experience. [Speech Note repository](https://github.com/mkiol/dsnote).
 
-**Unofficial Wispr port:** a community project says it repackages proprietary Wispr binaries. It is not official Linux support or a suitable foundation for an independently owned product. Do not reuse proprietary binaries or service interfaces as the architecture. [Community installation documentation](https://github.com/wispr-flow-linux/wispr-flow-linux/blob/main/docs/installation.md).
+**Unofficial Wispr port:** a community project says it repackages proprietary Wispr binaries. It is not official Linux support or a suitable foundation for an independently owned product. Do not reuse proprietary binaries or service interfaces as the architecture. [Community installation documentation](https://github.com/wispr-mumbl/wispr-mumbl/blob/main/docs/installation.md).
 
 **Recommendation:** benchmark existing tools during the feasibility phase. Build a new application only if the desired native UI, privacy behavior, and measured integration improvements justify ownership of another desktop client. Reuse maintained inference engines rather than training a speech model. Review exact source and model licenses before distributing any reused assets.
 
@@ -49,7 +49,7 @@ Break the problem into six independently testable responsibilities:
 
 ### Global shortcuts: high priority
 
-The GlobalShortcuts portal defines session-based binding and activation/deactivation events, which make it a candidate for both toggle and hold-to-talk. Availability and behavior must be probed on the installed backend. The fallback is a desktop-configured shortcut invoking `flowctl toggle`; this does not inherently provide key-release events. Promise toggle first where hold-to-talk cannot be verified. [GlobalShortcuts API](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.GlobalShortcuts.html).
+The GlobalShortcuts portal defines session-based binding and activation/deactivation events, which make it a candidate for both toggle and hold-to-talk. Availability and behavior must be probed on the installed backend. The fallback is a desktop-configured shortcut invoking `mumblctl toggle`; this does not inherently provide key-release events. Promise toggle first where hold-to-talk cannot be verified. [GlobalShortcuts API](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.GlobalShortcuts.html).
 
 ### Text insertion on Wayland: critical feasibility gate
 
@@ -98,7 +98,7 @@ For each, distinguish: shortcut works; hold release works; recording works; clip
 ```mermaid
 flowchart TD
     U[GTK settings and recording status] <-->|Session D-Bus| C[Rust session core]
-    H[Portal shortcut or flowctl] --> C
+    H[Portal shortcut or mumblctl] --> C
     A[Microphone through GStreamer] --> B[Bounded PCM buffer and VAD]
     C --> A
     B --> W[Restartable local ASR worker]
@@ -136,7 +136,7 @@ crates/asr/               provider contract and worker client
 crates/text/              cleanup and vocabulary rules
 crates/storage/           preferences, models, optional history
 workers/whisper/          pinned whisper.cpp integration
-tools/flowctl/            toggle, stop, cancel, diagnostics
+tools/mumblctl/            toggle, stop, cancel, diagnostics
 tests/fixtures/           consented audio and expected text
 tests/desktop/            reproducible manual/automated scenarios
 packaging/               distro packaging

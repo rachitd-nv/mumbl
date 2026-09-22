@@ -98,10 +98,10 @@ impl Recorder {
     }
 
     pub fn start_with(source: Option<&str>, segmenter: SegmenterConfig) -> Result<Self> {
-        if !flow_platform::command_exists("parec") {
+        if !mumbl_platform::command_exists("parec") {
             bail!("parec is required for microphone capture")
         }
-        let dir = flow_platform::ensure_runtime_dir()?;
+        let dir = mumbl_platform::ensure_runtime_dir()?;
         let raw_path = dir.join(format!("recording-{}.raw", std::process::id()));
         let output = fs::File::create(&raw_path).context("create protected recording buffer")?;
         #[cfg(unix)]
@@ -132,7 +132,7 @@ impl Recorder {
         let thread_level = level.clone();
         let thread_stop = stop.clone();
         let handle = thread::Builder::new()
-            .name("flow-segmenter".into())
+            .name("mumbl-segmenter".into())
             .spawn(move || {
                 Segmenter::new(segmenter, sender, thread_level).run(&thread_path, &thread_stop);
             })
@@ -526,11 +526,11 @@ mod tests {
     }
 
     /// Runs the segmenter over a real s16le/16 kHz capture named by
-    /// `FLOW_SEGMENTER_FIXTURE` and prints the chunks. Useful when tuning.
+    /// `MUMBL_SEGMENTER_FIXTURE` and prints the chunks. Useful when tuning.
     #[test]
     #[ignore]
     fn fixture_chunks() {
-        let path = std::env::var("FLOW_SEGMENTER_FIXTURE").expect("set FLOW_SEGMENTER_FIXTURE");
+        let path = std::env::var("MUMBL_SEGMENTER_FIXTURE").expect("set MUMBL_SEGMENTER_FIXTURE");
         let audio = fs::read(path).unwrap();
         let chunks = run_segmenter(&audio, true);
         for chunk in &chunks {

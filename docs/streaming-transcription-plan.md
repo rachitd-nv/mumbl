@@ -49,11 +49,11 @@ Nothing changes for the user except that the processing spinner is shorter.
 - After at least one committed chunk, a silent tail is not sent to the worker.
   The first chunk of a session is always sent so quiet speech that the energy
   detector missed still reaches the neural VAD.
-- Paragraph joining lives in `flow_core::join_pieces` and is shared by the
+- Paragraph joining lives in `mumbl_core::join_pieces` and is shared by the
   worker (between Whisper segments) and the app (between chunks).
 - Worker thread count follows `available_parallelism` clamped to 2..=8.
 
-## Protocol change (flow-asr)
+## Protocol change (mumbl-asr)
 
 `WorkerRequest` gains optional fields; missing fields mean "whole file", so old
 and new binaries interoperate during rollout.
@@ -88,7 +88,7 @@ Worker changes in `workers/whisper/src/main.rs`:
 The worker stays strictly request-then-response over stdin/stdout. The app never
 has more than one request in flight per worker, which sidesteps interleaving.
 
-## Segmenter (new, in flow-audio)
+## Segmenter (new, in mumbl-audio)
 
 `Recorder` grows a `Segmenter` companion running on its own thread:
 
@@ -98,7 +98,7 @@ has more than one request in flight per worker, which sidesteps interleaving.
    instead of the disk.
 2. Feed the new samples to VAD. Preferred: whisper.cpp's Silero VAD through
    `whisper_rs::WhisperVadContext`, which needs the small `ggml-silero-v5.1.2`
-   model added to `flow-asr::install_model` alongside the Whisper models.
+   model added to `mumbl-asr::install_model` alongside the Whisper models.
    Fallback if the VAD model is not installed: an energy threshold with
    hysteresis, which is worse on noisy microphones but keeps the feature working.
 3. When silence of at least 600 ms follows at least 1 s of accumulated speech,
@@ -139,7 +139,7 @@ Text joining reuses the paragraph rule from the worker: a paragraph break needs
 a gap of at least 2.5 s *and* sentence-final punctuation before it; anything
 else is a single space. (Originally 1 s on the gap alone, which turned ordinary
 thinking pauses into paragraph breaks once chunks were committed at pauses.) The worker
-currently applies that rule between Whisper segments; lift it into `flow-core`
+currently applies that rule between Whisper segments; lift it into `mumbl-core`
 so both paths share it and it is unit-testable.
 
 ## Settings and controls
@@ -147,9 +147,9 @@ so both paths share it and it is unit-testable.
 - `UserConfig.streaming: bool`, default on once the VAD model is present, off
   otherwise. Exposed as a checkbox in the settings window with a one-line
   explanation.
-- `flowctl install-model silero-vad` to fetch the VAD model, with the same
+- `mumblctl install-model silero-vad` to fetch the VAD model, with the same
   SHA-256 verification as the Whisper models.
-- `flowctl doctor` reports whether streaming is active and which VAD is in use.
+- `mumblctl doctor` reports whether streaming is active and which VAD is in use.
 
 ## Phases
 
@@ -166,7 +166,7 @@ so both paths share it and it is unit-testable.
 4. **Silero VAD** (small once 1 to 3 are in). Add model download, prefer it over
    energy VAD when present.
 5. **Tuning** (ongoing). Silence threshold, padding, max chunk length. Measure
-   release-to-paste latency with `flowctl` and a fixed clip before and after.
+   release-to-paste latency with `mumblctl` and a fixed clip before and after.
 
 Phases 1 and 2 can be built and merged independently of each other.
 

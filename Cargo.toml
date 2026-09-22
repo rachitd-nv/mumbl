@@ -2,11 +2,11 @@
 resolver = "2"
 members = [
   "apps/desktop",
-  "crates/flow-core",
-  "crates/flow-platform",
-  "crates/flow-audio",
-  "crates/flow-asr",
-  "tools/flowctl",
+  "crates/mumbl-core",
+  "crates/mumbl-platform",
+  "crates/mumbl-audio",
+  "crates/mumbl-asr",
+  "tools/mumblctl",
   "workers/whisper",
 ]
 
