@@ -263,6 +263,12 @@ struct Segmenter {
 
 const FRAME_MS: i64 = 20;
 const FRAME_BYTES: usize = (FRAME_MS as u64 * BYTES_PER_MS) as usize;
+/// The capture stream opens with a burst: the microphone's start-up pop and
+/// whatever the server had buffered arrive as real samples with peaks near
+/// half scale. The on-screen meter ignores this much audio (measured in
+/// captured bytes, so it does not depend on how late the audio arrives) so
+/// the ribbon does not spike on every trigger. Recognition still sees it.
+const METER_WARMUP_BYTES: u64 = 150 * BYTES_PER_MS;
 
 impl Segmenter {
     fn new(
@@ -346,6 +352,11 @@ impl Segmenter {
     }
 
     fn publish_level(&self, bytes: &[u8]) {
+        if self.position + (bytes.len() as u64) < METER_WARMUP_BYTES {
+            self.level.store(0_f32.to_bits(), Ordering::Relaxed);
+            self.loudness.store(0_f32.to_bits(), Ordering::Relaxed);
+            return;
+        }
         let tail = &bytes[bytes.len().saturating_sub(3_200)..];
         let peak = tail
             .chunks_exact(2)
@@ -354,8 +365,11 @@ impl Segmenter {
             .unwrap_or(0);
         let level = (peak as f32 / i16::MAX as f32).clamp(0.0, 1.0);
         self.level.store(level.to_bits(), Ordering::Relaxed);
+        // The meter uses the AC component only. When the audio server resumes
+        // a suspended microphone, the codec wakes with a DC step that settles
+        // over about a second; plain RMS reads that as full-scale sound.
         self.loudness
-            .store(loudness_from_rms(rms(tail)).to_bits(), Ordering::Relaxed);
+            .store(loudness_from_rms(rms_ac(tail)).to_bits(), Ordering::Relaxed);
     }
 
     fn process_frame(&mut self, frame: &[u8]) {
@@ -459,6 +473,35 @@ impl Segmenter {
         self.emit(self.position);
     }
 }
+
+/// RMS after a first-order high-pass at [`METER_HIGHPASS_HZ`], so DC offsets
+/// and the sub-audio settle of a waking microphone do not count, while voice
+/// (fundamentals from about 85 Hz, most energy well above) passes.
+fn rms_ac(frame: &[u8]) -> f32 {
+    let mut samples = frame
+        .chunks_exact(2)
+        .map(|sample| i16::from_le_bytes([sample[0], sample[1]]) as f64 / 32768.0);
+    let Some(first) = samples.next() else {
+        return 0.0;
+    };
+    let alpha = (-std::f64::consts::TAU * METER_HIGHPASS_HZ / SAMPLE_RATE as f64).exp();
+    // Start the filter settled on the first sample so the window's own edge
+    // does not inject a step.
+    let mut previous_in = first;
+    let mut previous_out = 0.0_f64;
+    let mut sum = 0.0_f64;
+    let mut count = 1_u32;
+    for value in samples {
+        previous_out = alpha * (previous_out + value - previous_in);
+        previous_in = value;
+        sum += previous_out * previous_out;
+        count += 1;
+    }
+    (sum / count as f64).sqrt() as f32
+}
+
+/// Cutoff of the meter's high-pass filter.
+const METER_HIGHPASS_HZ: f64 = 80.0;
 
 fn rms(frame: &[u8]) -> f32 {
     let mut sum = 0.0_f64;
@@ -584,6 +627,26 @@ mod tests {
             );
         }
         assert!(!chunks.is_empty());
+    }
+
+    #[test]
+    fn meter_rms_ignores_dc_offset() {
+        let dc: Vec<u8> = std::iter::repeat_n(12_000_i16.to_le_bytes(), 800)
+            .flatten()
+            .collect();
+        assert!(rms(&dc) > 0.3);
+        assert!(rms_ac(&dc) < 1e-6);
+        let tone: Vec<u8> = (0..800)
+            .flat_map(|i| (((i as f32 * 0.3).sin() * 8_000.0) as i16).to_le_bytes())
+            .collect();
+        // A 760 Hz tone passes the 80 Hz high-pass nearly untouched.
+        assert!((rms_ac(&tone) - rms(&tone)).abs() < 0.01, "{} vs {}", rms_ac(&tone), rms(&tone));
+        // A settling step (the waking microphone) is mostly removed.
+        let settle: Vec<u8> = (0..1600)
+            .flat_map(|i| ((10_000.0 * (-(i as f32) / 600.0).exp()) as i16).to_le_bytes())
+            .collect();
+        assert!(rms(&settle) > 0.1);
+        assert!(rms_ac(&settle) < 0.02, "{}", rms_ac(&settle));
     }
 
     #[test]
