@@ -282,18 +282,24 @@ impl Shared {
                             let mut machine = shared.machine.lock().unwrap();
                             machine.transition(id, SessionPhase::DeliveryAttempted)?;
                             machine.transition(id, SessionPhase::Idle)?;
+                            drop(machine);
                             shared.set_status(
-                                "Paste attempted; the transcript is retained for recovery.",
+                                match target.as_ref().and_then(|t| t.app_name.as_deref()) {
+                                    Some(app) => format!("Sent to {app}."),
+                                    None => "Pasted into the focused field.".to_owned(),
+                                },
                             );
+                            shared.mark_dictated();
                         }
                         mumbl_platform::DeliveryOutcome::ManualRequired => shared.set_status(
-                            "Automatic delivery unavailable. Copy the transcript manually.",
+                            "Automatic paste is unavailable here; the transcript is on the clipboard.",
                         ),
                     }
                 } else {
                     *shared.focus_target.lock().unwrap() = None;
                     mumbl_platform::copy_text(&transcript.cleaned)?;
-                    shared.set_status("Transcript copied. Paste it where you need it.");
+                    shared.set_status("Copied to the clipboard.");
+                    shared.mark_dictated();
                 }
                 Ok(())
             })();
@@ -316,6 +322,16 @@ impl Shared {
             }
         });
         Ok(())
+    }
+
+    /// Records the first successful dictation so Settings can stop leading
+    /// with the tutorial.
+    fn mark_dictated(&self) {
+        let mut config = self.config.lock().unwrap();
+        if !config.has_dictated {
+            config.has_dictated = true;
+            let _ = save_config(&config);
+        }
     }
 
     fn cancel(&self) {
@@ -503,8 +519,11 @@ struct LevelMeter {
     /// the smoothed loudness is high.
     phase: f32,
     /// Recent loudness ceiling used to normalise the display, so speech
-    /// reaches the top of the ribbon regardless of microphone gain.
+    /// reaches the top of the ribbon regardless of microphone gain. Kept
+    /// across recordings so a fresh session does not start at the floor.
     ceiling: f32,
+    /// When the current recording started; the first moments are gated.
+    started: Instant,
     last_tick: Instant,
     /// Until when the ribbon shows the clipping tint.
     clipping_until: Option<Instant>,
@@ -524,7 +543,18 @@ impl LevelMeter {
     const DRIFT_VOICE: f32 = 9.0;
     /// The display ceiling never drops below this, so room noise and quiet
     /// hums cannot be stretched to full scale.
-    const CEILING_MIN: f32 = 0.45;
+    const CEILING_MIN: f32 = 0.7;
+    /// The ceiling follows louder passages with this time constant instead of
+    /// jumping, so a key click or a cough does not become the new full scale;
+    /// only sound that lasts does.
+    const CEILING_ATTACK_SECS: f32 = 0.3;
+    /// The audio crate already blanks the meter for the first 150 ms of
+    /// captured audio (the stream's start-up burst). This wall-clock gate
+    /// covers the remaining case: the audible Super+Ctrl key click or mouse
+    /// button, which lands a moment after capture opens. Input is muted for
+    /// `GATE_MUTE_SECS` and then fades in over `GATE_FADE_SECS`.
+    const GATE_MUTE_SECS: f32 = 0.15;
+    const GATE_FADE_SECS: f32 = 0.25;
     /// Time for the ceiling to relax two thirds of the way back toward
     /// `CEILING_MIN` after a loud passage.
     const CEILING_RELEASE_SECS: f32 = 4.0;
@@ -537,6 +567,7 @@ impl LevelMeter {
             smoothed: 0.0,
             phase: 0.0,
             ceiling: Self::CEILING_MIN,
+            started: Instant::now(),
             last_tick: Instant::now(),
             clipping_until: None,
             active: false,
@@ -552,13 +583,23 @@ impl LevelMeter {
     /// 0..=1: the smoothed loudness normalised by a slowly relaxing ceiling
     /// (an automatic gain), then lifted so mid-level speech already shows.
     fn feed(&mut self, loudness: f32, peak: f32) -> f32 {
+        let now = Instant::now();
         if !self.active {
-            *self = Self::new();
+            // New recording: start from silence but keep the learned ceiling
+            // and the drift phase, so the ribbon picks up where it left off.
+            self.smoothed = 0.0;
+            self.clipping_until = None;
+            self.started = now;
+            self.last_tick = now;
             self.active = true;
         }
-        let now = Instant::now();
         let dt = now.duration_since(self.last_tick).as_secs_f32();
         self.last_tick = now;
+        let age = now.duration_since(self.started).as_secs_f32();
+        let gate = ((age - Self::GATE_MUTE_SECS) / Self::GATE_FADE_SECS).clamp(0.0, 1.0);
+        let gate = gate * gate * (3.0 - 2.0 * gate);
+        let loudness = loudness * gate;
+        let peak = peak * gate;
         if peak >= Self::CLIP_PEAK {
             self.clipping_until = Some(now + Self::CLIP_HOLD);
         }
@@ -574,12 +615,13 @@ impl LevelMeter {
         // relaxes slowly, so the ribbon uses its full range for *your* voice
         // at *your* microphone gain rather than an absolute dBFS scale.
         if self.smoothed > self.ceiling {
-            self.ceiling = self.smoothed;
+            let follow = 1.0 - (-dt / Self::CEILING_ATTACK_SECS).exp();
+            self.ceiling += (self.smoothed - self.ceiling) * follow;
         } else {
             let relax = (-dt / Self::CEILING_RELEASE_SECS).exp();
             self.ceiling = Self::CEILING_MIN + (self.ceiling - Self::CEILING_MIN) * relax;
         }
-        let energy = (self.smoothed / self.ceiling).clamp(0.0, 1.0).powf(0.7);
+        let energy = (self.smoothed / self.ceiling).clamp(0.0, 1.0).powf(0.8);
         self.phase += dt * (Self::DRIFT_IDLE + Self::DRIFT_VOICE * energy);
         energy
     }
@@ -1716,14 +1758,29 @@ fn quiet_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     )
 }
 
-fn danger_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(egui::RichText::new(text).color(theme::DANGER))
-            .fill(theme::DANGER.gamma_multiply(0.10))
-            .stroke(egui::Stroke::new(1.0, theme::DANGER.gamma_multiply(0.45)))
-            .min_size(egui::vec2(0.0, 34.0))
-            .corner_radius(egui::CornerRadius::same(8)),
-    )
+/// A painted check mark or exclamation mark; the default font has neither glyph.
+fn status_mark(ui: &mut egui::Ui, ok: bool) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 20.0), egui::Sense::hover());
+    let c = rect.center();
+    if ok {
+        let stroke = egui::Stroke::new(2.0, theme::ACCENT);
+        ui.painter().line_segment(
+            [c + egui::vec2(-5.5, 0.5), c + egui::vec2(-1.5, 4.5)],
+            stroke,
+        );
+        ui.painter().line_segment(
+            [c + egui::vec2(-1.5, 4.5), c + egui::vec2(6.0, -4.5)],
+            stroke,
+        );
+    } else {
+        let stroke = egui::Stroke::new(2.0, theme::WARN);
+        ui.painter().line_segment(
+            [c + egui::vec2(0.0, -6.0), c + egui::vec2(0.0, 1.5)],
+            stroke,
+        );
+        ui.painter()
+            .circle_filled(c + egui::vec2(0.0, 5.5), 1.4, theme::WARN);
+    }
 }
 
 fn phase_presentation(phase: SessionPhase) -> (&'static str, egui::Color32) {
@@ -1745,7 +1802,6 @@ impl MumblApp {
         apply_settings_style(ui.style_mut());
         ui.painter().rect_filled(ui.max_rect(), 0.0, theme::WINDOW);
         self.settings_cache.refresh_if_stale();
-        let mut close = false;
 
         egui::Panel::left("mumbl-settings-nav")
             .exact_size(196.0)
@@ -1798,14 +1854,19 @@ impl MumblApp {
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     ui.add_space(2.0);
-                    if danger_button(ui, "Quit Mumbl").clicked() {
+                    // Quit is deliberately quiet: it is always on screen, so it
+                    // must not shout. The title bar already closes the window.
+                    let quit = ui.add(
+                        egui::Button::new(muted("Quit Mumbl").size(13.5))
+                            .fill(egui::Color32::TRANSPARENT)
+                            .stroke(egui::Stroke::NONE)
+                            .min_size(egui::vec2(0.0, 30.0)),
+                    );
+                    if quit.clicked() {
                         ctx.send_viewport_cmd_to(
                             egui::ViewportId::ROOT,
                             egui::ViewportCommand::Close,
                         );
-                    }
-                    if quiet_button(ui, "Close window").clicked() {
-                        close = true;
                     }
                 });
             });
@@ -1835,7 +1896,7 @@ impl MumblApp {
                         ui.add_space(12.0);
                     });
             });
-        close
+        false
     }
 
     fn save_config_or_report(&self, config: &UserConfig) {
@@ -1845,13 +1906,18 @@ impl MumblApp {
     }
 
     fn settings_overview(&mut self, ui: &mut egui::Ui, phase: SessionPhase) {
+        let recording = phase == SessionPhase::Recording;
+        let processing = matches!(
+            phase,
+            SessionPhase::Finalizing | SessionPhase::Transcribing | SessionPhase::Transforming
+        );
         card(ui, |ui| {
             let (label, color) = phase_presentation(phase);
             ui.horizontal(|ui| {
                 chip(ui, label, color);
                 ui.add(egui::Label::new(muted(self.shared.status.lock().unwrap().clone())).wrap());
             });
-            if phase == SessionPhase::Recording {
+            if recording {
                 let recorder = self.shared.recorder.lock().unwrap();
                 let loudness = recorder.as_ref().map(Recorder::loudness).unwrap_or(0.0);
                 let elapsed = recorder
@@ -1896,27 +1962,24 @@ impl MumblApp {
             }
             hairline(ui);
             ui.horizontal(|ui| {
-                let busy = matches!(
-                    phase,
-                    SessionPhase::Finalizing
-                        | SessionPhase::Transcribing
-                        | SessionPhase::Transforming
-                );
-                let label = if phase == SessionPhase::Recording {
-                    "Stop and transcribe"
-                } else {
-                    "Start recording"
-                };
-                if primary_button(ui, label, !busy).clicked()
-                    && let Err(error) = self.shared.toggle()
-                {
-                    self.shared.set_error(format!("{error:#}"));
-                }
-                if quiet_button(ui, "Cancel").clicked() {
-                    self.shared.cancel();
-                }
-                if quiet_button(ui, "Copy last transcript").clicked()
-                    && let Err(error) = self.shared.copy_last()
+                // One primary action. Cancel only exists while there is
+                // something to cancel.
+                if recording {
+                    if primary_button(ui, "Stop and transcribe", true).clicked()
+                        && let Err(error) = self.shared.stop_recording()
+                    {
+                        self.shared.set_error(format!("{error:#}"));
+                    }
+                    if quiet_button(ui, "Cancel").clicked() {
+                        self.shared.cancel();
+                    }
+                } else if processing {
+                    primary_button(ui, "Transcribing…", false);
+                    if quiet_button(ui, "Cancel").clicked() {
+                        self.shared.cancel();
+                    }
+                } else if primary_button(ui, "Start recording", true).clicked()
+                    && let Err(error) = self.shared.start_recording()
                 {
                     self.shared.set_error(format!("{error:#}"));
                 }
@@ -1925,38 +1988,20 @@ impl MumblApp {
         ui.add_space(14.0);
 
         card(ui, |ui| {
-            card_title(ui, "How to dictate");
-            let steps = [
-                "Focus the text field you want to fill.",
-                "Hold the chord below while speaking. Super is the Windows-logo key.",
-                "Release either key. Mumbl transcribes and pastes into the same field.",
-                "Or press and hold the dash at the bottom of the screen while you talk.",
-            ];
-            for (index, text) in steps.iter().enumerate() {
-                ui.horizontal_top(|ui| {
-                    ui.add_sized(
-                        egui::vec2(16.0, 20.0),
-                        egui::Label::new(muted(format!("{}", index + 1)).size(13.0).strong()),
-                    );
-                    ui.add(egui::Label::new(*text).wrap());
-                });
-                if index == 1 {
-                    ui.horizontal(|ui| {
-                        ui.add_space(26.0);
-                        key_cap(ui, "Super");
-                        ui.label(muted("+"));
-                        key_cap(ui, "Ctrl");
+            let transcript = self.shared.machine.lock().unwrap().last().cloned();
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Last transcript").size(16.5).strong());
+                if transcript.is_some() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if quiet_button(ui, "Copy").clicked()
+                            && let Err(error) = self.shared.copy_last()
+                        {
+                            self.shared.set_error(format!("{error:#}"));
+                        }
                     });
                 }
-            }
+            });
             ui.add_space(4.0);
-            ui.label(muted("Automatic paste never presses Enter or submits anything.").size(13.0));
-        });
-        ui.add_space(14.0);
-
-        card(ui, |ui| {
-            card_title(ui, "Last transcript");
-            let transcript = self.shared.machine.lock().unwrap().last().cloned();
             match transcript {
                 Some(transcript) => {
                     let mut cleaned = transcript.cleaned;
@@ -1975,6 +2020,48 @@ impl MumblApp {
                 }
             }
         });
+        ui.add_space(14.0);
+
+        let has_dictated = self.shared.config.lock().unwrap().has_dictated;
+        card(ui, |ui| {
+            egui::CollapsingHeader::new(egui::RichText::new("How to dictate").size(16.5).strong())
+                .default_open(!has_dictated)
+                .show_unindented(ui, |ui| {
+                    ui.add_space(4.0);
+                    let steps = [
+                        "Focus the text field you want to fill.",
+                        "Hold the chord below while speaking. Super is the Windows-logo key.",
+                        "Release either key. Mumbl transcribes and pastes into the same field.",
+                    ];
+                    for (index, text) in steps.iter().enumerate() {
+                        ui.horizontal_top(|ui| {
+                            ui.add_sized(
+                                egui::vec2(16.0, 20.0),
+                                egui::Label::new(
+                                    muted(format!("{}", index + 1)).size(13.0).strong(),
+                                ),
+                            );
+                            ui.add(egui::Label::new(*text).wrap());
+                        });
+                        if index == 1 {
+                            ui.horizontal(|ui| {
+                                ui.add_space(26.0);
+                                key_cap(ui, "Super");
+                                ui.label(muted("+"));
+                                key_cap(ui, "Ctrl");
+                            });
+                        }
+                    }
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            muted("You can also press and hold the dash at the bottom of the screen while you talk. Automatic paste never presses Enter.")
+                                .size(13.0),
+                        )
+                        .wrap(),
+                    );
+                });
+        });
     }
 
     fn settings_audio(&mut self, ui: &mut egui::Ui) {
@@ -1988,34 +2075,30 @@ impl MumblApp {
                 .default_source
                 .as_deref()
                 .and_then(|name| sources.iter().find(|source| source.name == name))
-                .map(|source| format!("Default · {}", source.description))
+                .map(|source| format!("System default · {}", source.description))
                 .unwrap_or_else(|| "System default".to_owned());
             let selected_label = current
                 .as_deref()
                 .and_then(|name| sources.iter().find(|source| source.name == name))
                 .map(|source| source.description.clone())
                 .unwrap_or_else(|| default_label.clone());
-            setting_row(
-                ui,
-                "Input device",
-                "Mumbl records 16 kHz mono through PulseAudio or PipeWire.",
-                |ui| {
-                    egui::ComboBox::from_id_salt("microphone")
-                        .selected_text(selected_label)
-                        .width(ui.available_width().min(300.0))
-                        .truncate()
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut next, None, &default_label);
-                            for source in &sources {
-                                ui.selectable_value(
-                                    &mut next,
-                                    Some(source.name.clone()),
-                                    &source.description,
-                                );
-                            }
-                        });
-                },
-            );
+            ui.label("Input device");
+            ui.add_space(2.0);
+            // Full width: device names differ only in their tail, so nothing
+            // may be truncated here.
+            egui::ComboBox::from_id_salt("microphone")
+                .selected_text(selected_label)
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut next, None, &default_label);
+                    for source in &sources {
+                        ui.selectable_value(
+                            &mut next,
+                            Some(source.name.clone()),
+                            &source.description,
+                        );
+                    }
+                });
             if next != current {
                 let mut config = self.shared.config.lock().unwrap();
                 config.microphone = next;
@@ -2026,7 +2109,7 @@ impl MumblApp {
             ui.add_space(4.0);
             ui.label(
                 muted(format!(
-                    "{} microphone{} detected.",
+                    "{} microphone{} detected. Following the system default means Mumbl switches when you plug in a headset.",
                     sources.len(),
                     if sources.len() == 1 { "" } else { "s" }
                 ))
@@ -2050,21 +2133,24 @@ impl MumblApp {
             }
             hairline(ui);
             let vad = mumbl_asr::installed_vad_model().is_some();
-            setting_row(
-                ui,
-                "Voice activity detection",
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Voice activity detection").size(14.5));
                 if vad {
-                    "The Silero model trims leading and trailing silence and returns nothing for silent recordings."
+                    chip(ui, "Installed", theme::ACCENT);
                 } else {
-                    "Not installed. Install it to trim silence and avoid phantom phrases."
-                },
-                |ui| {
-                    if vad {
-                        chip(ui, "Silero installed", theme::ACCENT);
+                    chip(ui, "Not installed", theme::WARN);
+                }
+            });
+            ui.add(
+                egui::Label::new(
+                    muted(if vad {
+                        "Silero trims leading and trailing silence and returns nothing for silent recordings."
                     } else {
-                        chip(ui, "Missing", theme::WARN);
-                    }
-                },
+                        "Install Silero to trim silence and avoid phantom phrases."
+                    })
+                    .size(13.0),
+                )
+                .wrap(),
             );
             if !vad {
                 ui.add_space(6.0);
@@ -2086,64 +2172,116 @@ impl MumblApp {
                 ))
                 .wrap(),
             );
-            ui.add_space(6.0);
-            for (index, profile) in mumbl_asr::MODEL_PROFILES.iter().enumerate() {
-                if index > 0 {
-                    hairline(ui);
-                }
+            ui.add_space(8.0);
+            let mut remove: Option<&'static str> = None;
+            for profile in mumbl_asr::MODEL_PROFILES.iter() {
                 let installed = mumbl_asr::model_path(profile.name).is_file();
                 let active = model == profile.name;
-                let requested = ui
-                    .horizontal(|ui| {
-                        let control_width = 150.0;
-                        ui.vertical(|ui| {
-                            ui.set_width((ui.available_width() - control_width - 16.0).max(160.0));
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(profile.label).size(15.0).strong());
-                                if active {
-                                    chip(ui, "Active", theme::ACCENT);
-                                } else if installed {
-                                    chip(ui, "Installed", theme::MUTED);
-                                }
-                            });
-                            ui.add(
-                                egui::Label::new(
-                                    muted(format!(
-                                        "{} · {} · {}",
-                                        profile.name, profile.approximate_size, profile.description
-                                    ))
-                                    .size(13.0),
-                                )
-                                .wrap(),
-                            );
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if active {
-                                ui.add_enabled(
-                                    false,
-                                    egui::Button::new("In use").min_size(egui::vec2(0.0, 32.0)),
+                // The active row carries the accent; everything else stays quiet.
+                let frame = egui::Frame::new()
+                    .fill(if active {
+                        theme::ACCENT.gamma_multiply(0.08)
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    })
+                    .stroke(if active {
+                        egui::Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.35))
+                    } else {
+                        egui::Stroke::NONE
+                    })
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(12, 10));
+                let requested = frame
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let control_width = 210.0;
+                            ui.vertical(|ui| {
+                                ui.set_width(
+                                    (ui.available_width() - control_width - 12.0).max(160.0),
                                 );
-                                false
-                            } else if installed {
-                                quiet_button(ui, "Use this model").clicked()
-                            } else {
-                                primary_button(
-                                    ui,
-                                    if installing {
-                                        "Waiting…"
-                                    } else {
-                                        "Download & use"
-                                    },
-                                    !installing,
-                                )
-                                .clicked()
-                            }
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(profile.label).size(15.0).strong(),
+                                    );
+                                    if active {
+                                        chip(ui, "Active", theme::ACCENT);
+                                    } else if profile.recommended {
+                                        chip(ui, "Recommended", theme::INFO);
+                                    }
+                                    chip(
+                                        ui,
+                                        if profile.multilingual {
+                                            "Any language"
+                                        } else {
+                                            "English only"
+                                        },
+                                        theme::MUTED,
+                                    );
+                                });
+                                ui.add(
+                                    egui::Label::new(
+                                        muted(format!(
+                                            "{} · {} · {}",
+                                            profile.name,
+                                            profile.approximate_size,
+                                            profile.description
+                                        ))
+                                        .size(13.0),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if active {
+                                    chip(ui, "In use", theme::ACCENT);
+                                    false
+                                } else if installed {
+                                    let use_it = quiet_button(ui, "Use").clicked();
+                                    let remove_it = ui
+                                        .add(
+                                            egui::Button::new(muted("Remove").size(13.5))
+                                                .fill(egui::Color32::TRANSPARENT)
+                                                .stroke(egui::Stroke::NONE)
+                                                .min_size(egui::vec2(0.0, 34.0)),
+                                        )
+                                        .on_hover_text(format!(
+                                            "Delete the {} file from this machine",
+                                            profile.approximate_size
+                                        ))
+                                        .clicked();
+                                    if remove_it {
+                                        remove = Some(profile.name);
+                                    }
+                                    use_it
+                                } else {
+                                    ui.add_enabled(
+                                        !installing,
+                                        egui::Button::new(if installing {
+                                            "Waiting…"
+                                        } else {
+                                            "Download"
+                                        })
+                                        .min_size(egui::vec2(0.0, 34.0))
+                                        .corner_radius(egui::CornerRadius::same(8)),
+                                    )
+                                    .clicked()
+                                }
+                            })
+                            .inner
                         })
                         .inner
                     })
                     .inner;
                 if requested {
                     self.request_model(profile, installed);
+                }
+                ui.add_space(2.0);
+            }
+            if let Some(name) = remove {
+                match mumbl_asr::remove_model(name) {
+                    Ok(()) => self.shared.set_status(format!("Removed {name}.")),
+                    Err(error) => self.shared.set_error(format!("remove model: {error:#}")),
                 }
             }
             if installing {
@@ -2152,6 +2290,21 @@ impl MumblApp {
                     ui.spinner();
                     ui.label(muted("Downloading and verifying the selected model…"));
                 });
+            }
+            let reclaimable: u64 = mumbl_asr::MODEL_PROFILES
+                .iter()
+                .filter(|profile| profile.name != model)
+                .filter_map(|profile| mumbl_asr::installed_model_size(profile.name))
+                .sum();
+            if reclaimable > 0 {
+                ui.add_space(6.0);
+                ui.label(
+                    muted(format!(
+                        "{} MB of installed models are not in use.",
+                        reclaimable / 1_000_000
+                    ))
+                    .size(12.5),
+                );
             }
         });
     }
@@ -2271,23 +2424,141 @@ impl MumblApp {
         let Some(report) = self.settings_cache.report.clone() else {
             return;
         };
+        let hold_to_talk = self.shared.push_to_talk_ready.load(Ordering::SeqCst);
+        let vad = mumbl_asr::installed_vad_model().is_some();
+        let model = self.shared.config.lock().unwrap().model.clone();
+        let model_installed = mumbl_asr::model_path(&model).is_file();
+        let microphones = self.settings_cache.sources.len();
+        let status = self.shared.status.lock().unwrap().clone();
+
+        // (ok, name, value, hint on failure)
+        let capabilities: Vec<(bool, &str, String, &str)> = vec![
+            (
+                report.automatic_delivery.is_some(),
+                "Automatic paste",
+                report
+                    .automatic_delivery
+                    .clone()
+                    .unwrap_or_else(|| "unavailable".to_owned()),
+                if report.session_type == "wayland" {
+                    "Install wl-copy and wtype, or use manual copy."
+                } else {
+                    "Install xclip and xdotool."
+                },
+            ),
+            (
+                hold_to_talk,
+                "Hold-to-talk chord",
+                if hold_to_talk {
+                    "Super + Ctrl via XInput2".to_owned()
+                } else if report.session_type == "wayland" {
+                    "needs a desktop shortcut on Wayland".to_owned()
+                } else {
+                    "unavailable".to_owned()
+                },
+                "Bind `mumblctl toggle` to a shortcut in your desktop settings.",
+            ),
+            (
+                model_installed,
+                "Recognition model",
+                if model_installed {
+                    model.clone()
+                } else {
+                    format!("{model} is not installed")
+                },
+                "Download a model on the Model page.",
+            ),
+            (
+                microphones > 0,
+                "Microphone",
+                format!(
+                    "{microphones} device{} · 16 kHz mono via parec",
+                    if microphones == 1 { "" } else { "s" }
+                ),
+                "Check that PulseAudio or PipeWire is running.",
+            ),
+            (
+                vad,
+                "Voice activity detection",
+                if vad {
+                    "Silero installed".to_owned()
+                } else {
+                    "not installed".to_owned()
+                },
+                "Optional. Run `mumblctl install-model silero-vad`.",
+            ),
+        ];
+
         card(ui, |ui| {
-            card_title(ui, "Desktop session");
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Capabilities").size(16.5).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if quiet_button(ui, "Copy diagnostics").clicked() {
+                        let mut text = format!(
+                            "Mumbl v{}\n{} ({})\nstatus: {}\n",
+                            env!("CARGO_PKG_VERSION"),
+                            report.desktop,
+                            report.session_type,
+                            status
+                        );
+                        for (ok, name, value, _) in &capabilities {
+                            text.push_str(&format!(
+                                "{} {}: {}\n",
+                                if *ok { "ok  " } else { "FAIL" },
+                                name,
+                                value
+                            ));
+                        }
+                        for command in &report.commands {
+                            text.push_str(&format!(
+                                "{} {}\n",
+                                if command.available { "ok  " } else { "miss" },
+                                command.name
+                            ));
+                        }
+                        text.push_str(&format!(
+                            "runtime: {}\nmodels: {}\nconfig: {}\n",
+                            report.runtime_dir.display(),
+                            mumbl_platform::model_dir().display(),
+                            mumbl_platform::config_path().display()
+                        ));
+                        match mumbl_platform::copy_text(&text) {
+                            Ok(()) => self.shared.set_status("Diagnostics copied."),
+                            Err(error) => self.shared.set_error(format!("{error:#}")),
+                        }
+                    }
+                    if quiet_button(ui, "Refresh").clicked() {
+                        self.settings_cache.refresh();
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            for (index, (ok, name, value, hint)) in capabilities.iter().enumerate() {
+                if index > 0 {
+                    ui.add_space(6.0);
+                }
+                ui.horizontal(|ui| {
+                    status_mark(ui, *ok);
+                    ui.label(*name);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(muted(value).size(13.0)).truncate());
+                    });
+                });
+                if !ok {
+                    ui.horizontal(|ui| {
+                        ui.add_space(28.0);
+                        ui.add(egui::Label::new(muted(*hint).size(12.5)).wrap());
+                    });
+                }
+            }
+        });
+        ui.add_space(14.0);
+
+        card(ui, |ui| {
+            card_title(ui, "Session");
             let rows = [
                 ("Desktop", report.desktop.clone()),
                 ("Session type", report.session_type.clone()),
-                (
-                    "Automatic paste",
-                    report
-                        .automatic_delivery
-                        .clone()
-                        .unwrap_or_else(|| "unavailable; manual copy is used".to_owned()),
-                ),
-                ("Microphones", self.settings_cache.sources.len().to_string()),
-                (
-                    "Active model",
-                    self.shared.config.lock().unwrap().model.clone(),
-                ),
                 (
                     "Runtime directory",
                     report.runtime_dir.display().to_string(),
@@ -2300,17 +2571,21 @@ impl MumblApp {
             ];
             for (index, (name, value)) in rows.iter().enumerate() {
                 if index > 0 {
-                    hairline(ui);
+                    ui.add_space(4.0);
                 }
                 ui.horizontal(|ui| {
-                    ui.label(muted(*name));
+                    ui.label(muted(*name).size(13.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(egui::RichText::new(value).monospace()).truncate());
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(value).monospace().size(12.5))
+                                .truncate(),
+                        );
                     });
                 });
             }
         });
         ui.add_space(14.0);
+
         card(ui, |ui| {
             card_title(ui, "Helper commands");
             ui.horizontal_wrapped(|ui| {
@@ -2326,12 +2601,8 @@ impl MumblApp {
                     );
                 }
             });
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             ui.label(muted("Green commands were found on PATH. xclip and xdotool drive paste on X11; wl-copy and wtype on Wayland.").size(12.5));
-            ui.add_space(8.0);
-            if quiet_button(ui, "Refresh").clicked() {
-                self.settings_cache.refresh();
-            }
         });
     }
 }
