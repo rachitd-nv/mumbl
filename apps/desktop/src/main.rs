@@ -1161,8 +1161,8 @@ impl MumblApp {
         let band_center = emath::lerp(rect.center().x..=full_center, t);
         let left = band_center - band_width / 2.0;
         let center_y = rect.center().y;
-        // Maximum half-thickness, leaving room for the outline inside the pill.
-        let amplitude = (pill.height() / 2.0 - 7.0).max(2.5) * t;
+        // Maximum half-thickness, leaving a little breathing room inside the pill.
+        let amplitude = (pill.height() / 2.0 - 5.0).max(2.5) * t;
         // Idle dash half-thickness; the ribbon never gets thinner than this so
         // silence still shows a live, gently breathing line.
         let floor = 2.5;
@@ -1189,9 +1189,11 @@ impl MumblApp {
             bottom.push(egui::pos2(x, center_y + half));
         }
 
+        // A single solid ribbon, no outline or glow: at the real 40-60 px size a
+        // stroked edge and a bloom merge into a fuzzy blob, while a plain fill
+        // keeps its silhouette. The colour lerps from the idle dash grey to green.
         let idle_color = egui::Color32::from_rgba_unmultiplied(196, 201, 210, 210);
-        let line_color = idle_color.lerp_to_gamma(egui::Color32::from_rgb(103, 232, 170), t);
-        let fill_color = egui::Color32::from_rgb(103, 232, 170).gamma_multiply(0.28 * t);
+        let fill_color = idle_color.lerp_to_gamma(egui::Color32::from_rgb(103, 232, 170), t);
 
         // Filled ribbon: one quad per step between the top and bottom edges.
         let mut mesh = egui::Mesh::default();
@@ -1206,11 +1208,22 @@ impl MumblApp {
         }
         painter.add(egui::Shape::mesh(mesh));
 
-        // Outline with a soft glow: wider, fainter strokes underneath.
-        for (width, alpha) in [(6.0, 0.10), (3.5, 0.22), (1.6, 1.0)] {
-            let stroke = egui::Stroke::new(width, line_color.gamma_multiply(alpha * t.max(0.4)));
-            painter.add(egui::Shape::line(top.clone(), stroke));
-            painter.add(egui::Shape::line(bottom.clone(), stroke));
+        // A 1 px inner highlight just below the top edge gives the ribbon a hint
+        // of depth without an outer bloom. Only once the pill is mostly open, so
+        // the idle dash stays flat.
+        let highlight_alpha = ((t - 0.6) * 2.5).clamp(0.0, 1.0) * 0.35;
+        if highlight_alpha > 0.0 {
+            let highlight: Vec<egui::Pos2> = top
+                .iter()
+                .map(|point| egui::pos2(point.x, point.y + 1.0))
+                .collect();
+            painter.add(egui::Shape::line(
+                highlight,
+                egui::Stroke::new(
+                    1.0,
+                    egui::Color32::WHITE.gamma_multiply(highlight_alpha),
+                ),
+            ));
         }
 
         // Record dot fades in once the pill is mostly open, just left of the
