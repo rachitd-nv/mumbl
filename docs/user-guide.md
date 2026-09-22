@@ -20,7 +20,7 @@ Optionally install the small voice activity model as well. It trims silence befo
 mumblctl install-model silero-vad
 ```
 
-`small.en` is the default Accurate profile. It is roughly 466 MB and gives materially better English recognition than the Fast `tiny.en` profile. The model download is verified against the checksum supplied by the model host. Mumbl works offline after installation.
+`small.en` is the default Accurate profile. It is roughly 466 MB and gives materially better English recognition than the Fast `tiny.en` profile. If you have a GPU, the Best profile (`large-v3-turbo`, 1.6 GB) gives the highest accuracy and is faster than Precise (`medium.en`, 1.5 GB). Best (compact) (`large-v3-turbo-q5_0`, 574 MB) is the same model quantized, and the most accurate choice that still runs acceptably on a CPU. Both Best profiles detect the spoken language automatically; the other profiles are English-only. Install any of them from Settings or with `mumblctl install-model NAME`. The model download is verified against the checksum supplied by the model host. Mumbl works offline after installation.
 
 ## First run
 

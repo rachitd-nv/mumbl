@@ -87,6 +87,7 @@ pub struct Recorder {
     raw_path: Option<PathBuf>,
     started: Instant,
     level: Arc<AtomicU32>,
+    loudness: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
     segmenter: Option<JoinHandle<()>>,
     chunks: Option<Receiver<Chunk>>,
@@ -126,15 +127,18 @@ impl Recorder {
             .spawn()
             .context("start microphone capture")?;
         let level = Arc::new(AtomicU32::new(0));
+        let loudness = Arc::new(AtomicU32::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = mpsc::channel();
         let thread_path = raw_path.clone();
         let thread_level = level.clone();
+        let thread_loudness = loudness.clone();
         let thread_stop = stop.clone();
         let handle = thread::Builder::new()
             .name("mumbl-segmenter".into())
             .spawn(move || {
-                Segmenter::new(segmenter, sender, thread_level).run(&thread_path, &thread_stop);
+                Segmenter::new(segmenter, sender, thread_level, thread_loudness)
+                    .run(&thread_path, &thread_stop);
             })
             .context("start audio segmenter")?;
         Ok(Self {
@@ -142,6 +146,7 @@ impl Recorder {
             raw_path: Some(raw_path),
             started: Instant::now(),
             level,
+            loudness,
             stop,
             segmenter: Some(handle),
             chunks: Some(receiver),
@@ -160,6 +165,14 @@ impl Recorder {
     /// Latest microphone peak in 0..=1, published by the segmenter thread.
     pub fn level(&self) -> f32 {
         f32::from_bits(self.level.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+    }
+
+    /// Perceptual loudness of the last 100 ms in 0..=1: RMS on a decibel scale
+    /// between [`LOUDNESS_FLOOR_DB`] and [`LOUDNESS_CEILING_DB`]. Unlike the raw
+    /// peak this uses the whole range for ordinary speech, so it is what the
+    /// on-screen meter should draw.
+    pub fn loudness(&self) -> f32 {
+        f32::from_bits(self.loudness.load(Ordering::Relaxed)).clamp(0.0, 1.0)
     }
 
     /// The stream of committed chunks. The channel closes after the final chunk
@@ -213,10 +226,26 @@ impl Recorder {
 /// Tails the capture file, publishes the meter level, and commits chunks at
 /// pauses using an adaptive energy detector. The worker applies a proper
 /// neural VAD inside each chunk; this stage only has to find safe cut points.
+/// RMS level, in dBFS, that the meter shows as silence.
+pub const LOUDNESS_FLOOR_DB: f32 = -50.0;
+/// RMS level, in dBFS, that fills the meter. Speech at a sensible microphone
+/// gain sits around -26 dBFS RMS; shouting reaches this.
+pub const LOUDNESS_CEILING_DB: f32 = -12.0;
+
+/// Maps a linear RMS value (0..=1) onto the meter's 0..=1 decibel scale.
+pub fn loudness_from_rms(rms: f32) -> f32 {
+    if rms <= 0.0 {
+        return 0.0;
+    }
+    let db = 20.0 * rms.log10();
+    ((db - LOUDNESS_FLOOR_DB) / (LOUDNESS_CEILING_DB - LOUDNESS_FLOOR_DB)).clamp(0.0, 1.0)
+}
+
 struct Segmenter {
     config: SegmenterConfig,
     sender: Sender<Chunk>,
     level: Arc<AtomicU32>,
+    loudness: Arc<AtomicU32>,
     /// Bytes consumed from the file so far (always even).
     position: u64,
     carry: Option<u8>,
@@ -236,11 +265,17 @@ const FRAME_MS: i64 = 20;
 const FRAME_BYTES: usize = (FRAME_MS as u64 * BYTES_PER_MS) as usize;
 
 impl Segmenter {
-    fn new(config: SegmenterConfig, sender: Sender<Chunk>, level: Arc<AtomicU32>) -> Self {
+    fn new(
+        config: SegmenterConfig,
+        sender: Sender<Chunk>,
+        level: Arc<AtomicU32>,
+        loudness: Arc<AtomicU32>,
+    ) -> Self {
         Self {
             config,
             sender,
             level,
+            loudness,
             position: 0,
             carry: None,
             committed_end: 0,
@@ -303,6 +338,7 @@ impl Segmenter {
                 }
                 self.emit_tail();
                 self.level.store(0_f32.to_bits(), Ordering::Relaxed);
+                self.loudness.store(0_f32.to_bits(), Ordering::Relaxed);
                 return;
             }
             thread::sleep(Duration::from_millis(50));
@@ -318,6 +354,8 @@ impl Segmenter {
             .unwrap_or(0);
         let level = (peak as f32 / i16::MAX as f32).clamp(0.0, 1.0);
         self.level.store(level.to_bits(), Ordering::Relaxed);
+        self.loudness
+            .store(loudness_from_rms(rms(tail)).to_bits(), Ordering::Relaxed);
     }
 
     fn process_frame(&mut self, frame: &[u8]) {
@@ -481,6 +519,7 @@ mod tests {
             SegmenterConfig::streaming(streaming),
             sender,
             Arc::new(AtomicU32::new(0)),
+            Arc::new(AtomicU32::new(0)),
         );
         for frame in audio.chunks_exact(FRAME_BYTES) {
             segmenter.process_frame(frame);
@@ -545,6 +584,17 @@ mod tests {
             );
         }
         assert!(!chunks.is_empty());
+    }
+
+    #[test]
+    fn loudness_scale_covers_speech_levels() {
+        assert_eq!(loudness_from_rms(0.0), 0.0);
+        // -50 dBFS and below is silence, -12 dBFS and above is full scale.
+        assert!(loudness_from_rms(0.002) < 0.05);
+        assert_eq!(loudness_from_rms(0.5), 1.0);
+        // Ordinary speech around -26 dBFS RMS lands in the upper-middle range.
+        let speech = loudness_from_rms(0.05);
+        assert!((0.55..0.75).contains(&speech), "{speech}");
     }
 
     #[test]

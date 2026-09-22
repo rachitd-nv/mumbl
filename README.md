@@ -54,7 +54,7 @@ The app stores settings under `$XDG_CONFIG_HOME/mumbl`, models under `$XDG_DATA_
 
 - One active recording, with a 120-second limit.
 - Selectable microphone with live recording-level feedback.
-- Three local recognition profiles: Fast (`tiny.en`), Balanced (`base.en`), and Accurate (`small.en`, the default).
+- Six local recognition profiles: Fast (`tiny.en`), Balanced (`base.en`), Accurate (`small.en`, the default), Precise (`medium.en`), Best (compact) (`large-v3-turbo-q5_0`), and Best (`large-v3-turbo`). The two Best profiles recognise any language; the others are English-only.
 - Ordered literal phrase replacements while retaining the raw transcript.
 - Cancellation invalidates the session so late worker results cannot paste.
 - The raw transcript is retained in memory separately from cleaned text.

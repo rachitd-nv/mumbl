@@ -42,8 +42,26 @@ pub const MODEL_PROFILES: &[ModelProfile] = &[
     ModelProfile {
         name: "small.en",
         label: "Accurate",
-        description: "Best supported accuracy, higher CPU use",
+        description: "Good accuracy on any CPU",
         approximate_size: "466 MB",
+    },
+    ModelProfile {
+        name: "medium.en",
+        label: "Precise",
+        description: "Fewer errors; slow without a GPU",
+        approximate_size: "1.5 GB",
+    },
+    ModelProfile {
+        name: "large-v3-turbo-q5_0",
+        label: "Best (compact)",
+        description: "Near-best accuracy, any language, CPU-friendly",
+        approximate_size: "574 MB",
+    },
+    ModelProfile {
+        name: "large-v3-turbo",
+        label: "Best",
+        description: "Highest accuracy, any language; needs a GPU",
+        approximate_size: "1.6 GB",
     },
 ];
 
@@ -80,7 +98,19 @@ fn minimum_model_size(name: &str) -> u64 {
 }
 
 pub fn model_url(name: &str) -> Result<String> {
-    const ALLOWED: &[&str] = &["tiny.en", "base.en", "small.en", "tiny", "base", "small"];
+    const ALLOWED: &[&str] = &[
+        "tiny.en",
+        "base.en",
+        "small.en",
+        "medium.en",
+        "tiny",
+        "base",
+        "small",
+        "medium",
+        "large-v3-turbo",
+        "large-v3-turbo-q5_0",
+        "large-v3",
+    ];
     let name = canonical_model_name(name);
     if name == VAD_MODEL {
         return Ok(format!(
@@ -412,6 +442,10 @@ mod tests {
     #[test]
     fn only_known_model_names_are_allowed() {
         assert!(model_url("tiny.en").is_ok());
+        assert!(model_url("large-v3-turbo").is_ok());
+        assert!(model_url("large-v3-turbo-q5_0").is_ok());
+        assert!(model_url("medium.en").is_ok());
+        assert!(model_url("large-v2").is_err());
         assert!(model_url("silero-vad").unwrap().contains("whisper-vad"));
         assert!(model_url("../../secret").is_err());
     }
