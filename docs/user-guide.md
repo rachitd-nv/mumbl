@@ -11,7 +11,7 @@ sudo apt install ./target/package/mumbl_0.5.3_amd64.deb
 The model is stored in your user account and is not bundled into the package. Install it once:
 
 ```bash
-mumblctl install-model small.en
+mumblctl install-model large-v3-turbo-q5_0
 ```
 
 Optionally install the small voice activity model as well. It trims silence before recognition, speeds up short dictations, and stops silent recordings from producing phantom words:
@@ -20,16 +20,16 @@ Optionally install the small voice activity model as well. It trims silence befo
 mumblctl install-model silero-vad
 ```
 
-`small.en` is the default Accurate profile. It is roughly 466 MB and gives materially better English recognition than the Fast `tiny.en` profile. If you have a GPU, the Best profile (`large-v3-turbo`, 1.6 GB) gives the highest accuracy and is faster than Precise (`medium.en`, 1.5 GB). Best (compact) (`large-v3-turbo-q5_0`, 574 MB) is the same model quantized, and the most accurate choice that still runs acceptably on a CPU. Both Best profiles detect the spoken language automatically; the other profiles are English-only. Install any of them from Settings or with `mumblctl install-model NAME`. The model download is verified against the checksum supplied by the model host. Mumbl works offline after installation.
+`large-v3-turbo-q5_0` is the default, shown as **Best (compact)** with a Recommended badge in Settings. It is roughly 574 MB, recognises any language, and is the most accurate choice that still runs acceptably on a CPU. If you have a GPU, the Best profile (`large-v3-turbo`, 1.6 GB) is the same model unquantised and gives the highest accuracy. The English-only profiles are smaller and faster: Fast (`tiny.en`, 75 MB), Balanced (`base.en`, 142 MB), Accurate (`small.en`, 466 MB), and Precise (`medium.en`, 1.5 GB, slow without a GPU). Each row on the Model page shows whether a profile is English-only or handles any language. Install any of them from Settings or with `mumblctl install-model NAME`. The model download is verified against the checksum supplied by the model host. Mumbl works offline after installation.
 
 ## First run
 
 1. Start **Mumbl** from the application menu, or run `mumblctl show`.
 2. A small dash appears at the bottom of the monitor containing your focused window.
-3. Right-click the dash or open **Mumbl** from the application menu to open Settings. Choose the microphone nearest to you and select the Accurate model for the best recognition. Confirm automatic paste is enabled.
+3. Right-click the dash or open **Mumbl** from the application menu to open Settings. On the Audio page choose the microphone nearest to you. On the Model page keep the recommended Best (compact) model, or pick a smaller English-only one on a slow machine. On the Text page confirm automatic paste is enabled.
 4. Focus a text field. Hold the left mouse button on the dash while speaking, then release it. You can instead hold **Windows-logo key + Ctrl** and release either key. Linux calls the Windows-logo key `Super` internally.
 5. The dash expands into a live volume waveform while recording and a small pulsing indicator while transcribing. It then restores the original target window, pastes the cleaned text, and collapses.
-6. If insertion is unavailable, open settings and use **Copy last** to recover the transcript.
+6. If insertion is unavailable, open Settings and use **Copy** next to the last transcript on the Overview page.
 
 Mumbl never presses Enter. It does not permanently save transcripts or recorded audio.
 
@@ -105,4 +105,4 @@ It waits three seconds before attempting the paste.
 
 `mumblctl show` launches Mumbl if it is not running and brings the existing window back when it is running. The status, recording, cancellation, and transcript commands require the app to be running.
 
-If no text appears, use **Copy last**, return to the destination, and paste manually. For poor recognition, first check that the waveform clearly reacts to speech, choose the microphone physically closest to you, and use the Accurate model. Fast uses less CPU but makes more recognition errors.
+If no text appears, use **Copy** on the Overview page, return to the destination, and paste manually. For poor recognition, first check that the ribbon clearly reacts to speech, choose the microphone physically closest to you, and use the recommended Best (compact) model or, with a GPU, Best. Fast and Balanced use less CPU but make more recognition errors.

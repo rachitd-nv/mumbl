@@ -56,7 +56,7 @@ impl Default for UserConfig {
     fn default() -> Self {
         Self {
             microphone: None,
-            model: "small.en".into(),
+            model: "large-v3-turbo-q5_0".into(),
             automatic_delivery: true,
             streaming: true,
             replacements: Vec::new(),

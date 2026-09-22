@@ -38,5 +38,5 @@ command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$
 
 printf 'Installed Mumbl in %s\n' "$bin_dir"
 printf 'Run: %s/mumblctl doctor\n' "$bin_dir"
-printf 'Then: %s/mumblctl install-model small.en\n' "$bin_dir"
+printf 'Then: %s/mumblctl install-model large-v3-turbo-q5_0\n' "$bin_dir"
 printf 'Mumbl will start automatically at your next sign-in.\n'

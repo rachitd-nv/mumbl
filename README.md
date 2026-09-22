@@ -2,8 +2,6 @@
 
 Mumbl is an offline-first voice dictation application for GNOME and KDE. A tiny dash rests at the bottom of the screen, expands into a live microphone waveform while you hold the **Windows-logo key + Ctrl**, shows a compact processing animation after release, and collapses after pasting into the field that was focused when you started. Linux calls the Windows-logo key `Super`. Speech recognition runs locally with Whisper after the initial model download.
 
-The project is an independent implementation. It does not contain or call proprietary Wispr Flow code or services.
-
 ## Current support
 
 - Linux x86-64
@@ -22,7 +20,7 @@ Prerequisites: Rust 1.85 or newer, C/C++ build tools, CMake, clang/libclang, Pul
 ```bash
 cargo build --release --workspace
 target/release/mumblctl doctor
-target/release/mumblctl install-model small.en
+target/release/mumblctl install-model large-v3-turbo-q5_0
 target/release/mumblctl install-model silero-vad   # optional: trims silence, avoids false phrases
 target/release/mumblctl show
 ```
@@ -43,10 +41,10 @@ For a user-local installation:
 
 ```bash
 ./scripts/install-user.sh
-mumblctl install-model small.en
+mumblctl install-model large-v3-turbo-q5_0
 ```
 
-Finished phrases are recognised during natural pauses while you are still speaking, so after release only the last phrase remains to process. This can be turned off under **Speed** in Settings to transcribe the whole recording at once. With the optional Silero voice activity model installed, the worker also trims leading and trailing silence and returns nothing for silent recordings instead of guessing.
+Finished phrases are recognised during natural pauses while you are still speaking, so after release only the last phrase remains to process. This can be turned off with **Transcribe while recording** on the Audio page of Settings to transcribe the whole recording at once. With the optional Silero voice activity model installed, the worker also trims leading and trailing silence and returns nothing for silent recordings instead of guessing.
 
 The app stores settings under `$XDG_CONFIG_HOME/mumbl`, models under `$XDG_DATA_HOME/mumbl/models`, and its protected control socket/temporary audio under `$XDG_RUNTIME_DIR/mumbl`. Temporary audio is deleted after recognition or cancellation. Transcript history is not persisted.
 
@@ -54,7 +52,7 @@ The app stores settings under `$XDG_CONFIG_HOME/mumbl`, models under `$XDG_DATA_
 
 - One active recording, with a 120-second limit.
 - Selectable microphone with live recording-level feedback.
-- Six local recognition profiles: Fast (`tiny.en`), Balanced (`base.en`), Accurate (`small.en`, the default), Precise (`medium.en`), Best (compact) (`large-v3-turbo-q5_0`), and Best (`large-v3-turbo`). The two Best profiles recognise any language; the others are English-only.
+- Six local recognition profiles: Best (compact) (`large-v3-turbo-q5_0`, the default and recommended profile), Fast (`tiny.en`), Balanced (`base.en`), Accurate (`small.en`), Precise (`medium.en`), and Best (`large-v3-turbo`). The two Best profiles recognise any language; the others are English-only.
 - Ordered literal phrase replacements while retaining the raw transcript.
 - Cancellation invalidates the session so late worker results cannot paste.
 - The raw transcript is retained in memory separately from cleaned text.

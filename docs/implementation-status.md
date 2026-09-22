@@ -6,8 +6,8 @@
 - Worker startup handshake so a failed accelerator transparently falls back before dictation begins.
 - Mouse push-to-talk on the idle dash and a separate opaque Settings window opened from right-click, `mumblctl show`, or the application launcher.
 
-- Accuracy-focused `small.en` default with beam-search decoding and an eight-thread inference worker.
-- Fast, Balanced, and Accurate model selection with verified background download and worker reload.
+- Whisper `large-v3-turbo-q5_0` default (Best (compact), recommended in Settings) with beam-search decoding and an eight-thread inference worker.
+- Six model profiles with verified background download, worker reload, and removal of unused models.
 - Human-readable microphone descriptions and explicit display of the system-default device.
 
 - Native Rust desktop application for X11 and Wayland-capable environments.

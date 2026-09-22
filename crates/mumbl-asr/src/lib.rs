@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-pub const DEFAULT_MODEL: &str = "small.en";
+pub const DEFAULT_MODEL: &str = "large-v3-turbo-q5_0";
 
 /// Silero voice activity detection model used by the worker to trim silence
 /// and skip hallucination-prone empty audio. Installed on demand with
