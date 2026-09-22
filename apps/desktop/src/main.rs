@@ -793,6 +793,11 @@ impl MumblApp {
                     .map(|recording| recording.elapsed().as_secs_f32())
                     .unwrap_or(0.0);
                 drop(recorder);
+                // `MUMBL_DEBUG_LOUDNESS=0.8` pins the meter for screenshots.
+                let loudness = std::env::var("MUMBL_DEBUG_LOUDNESS")
+                    .ok()
+                    .and_then(|value| value.parse::<f32>().ok())
+                    .map_or(loudness, |value| value.clamp(0.0, 1.0));
                 let energy = self.meter.feed(loudness, level);
                 self.paint_waveform(painter, rect, pill, energy, elapsed, t);
                 ui.ctx().request_repaint_after(Duration::from_millis(33));
@@ -858,30 +863,37 @@ impl MumblApp {
         let band_width = emath::lerp(36.0..=full_width, t);
         let left = rect.center().x - band_width / 2.0;
         let center_y = rect.center().y;
-        // Maximum half-thickness, leaving a little breathing room inside the pill.
-        let amplitude = (pill.height() / 2.0 - 5.0).max(2.5) * t;
+        // Maximum half-thickness: loud speech fills about two thirds of the pill
+        // so the swell registers, with a little room left before the border.
+        let amplitude = (pill.height() / 2.0 - 4.0).max(2.5) * t;
+        // Both ends taper to a point over this many points; before that the
+        // ribbon holds at least its minimum thickness, so it reads as an
+        // envelope with two matching ends rather than a comet.
+        let taper_length = 5.0;
         let steps = (band_width / 1.5).ceil().max(8.0) as usize;
         let mut top = Vec::with_capacity(steps + 1);
         let mut bottom = Vec::with_capacity(steps + 1);
         for step in 0..=steps {
             let u = step as f32 / steps as f32;
             let x = left + u * band_width;
-            // Taper the entire cross-section to a point. Applying this only to
-            // the audio swell leaves the silence floor with vertical cuts at
-            // both ends, which makes the ribbon look like a cropped pipe.
-            let end_distance = u.min(1.0 - u);
-            let taper_progress = (end_distance / 0.09).clamp(0.0, 1.0);
+            // Taper the entire cross-section to a point, but only over the last
+            // `taper_length` points at each end, measured in points rather than
+            // as a fraction so both ends are the same shape at any band width.
+            let end_distance = u.min(1.0 - u) * band_width;
+            let taper_progress = (end_distance / taper_length).clamp(0.0, 1.0);
             let taper = taper_progress * taper_progress * (3.0 - 2.0 * taper_progress);
             // Stationary organic profile: two slow waves of different pitch
-            // drifting in opposite directions, normalised to 0.25..=1.
+            // drifting in opposite directions, normalised to 0.5..=1 so the
+            // asymmetric bulge reads as drift, not as one end dying away.
             let tau = std::f32::consts::TAU;
-            let profile = 0.625
-                + 0.25 * (u * tau * 1.5 + elapsed * 2.2).sin()
-                + 0.125 * (u * tau * 3.1 - elapsed * 3.4).sin();
-            // At silence the filled lens breathes between 2 and 6 points thick.
-            // During the opening morph it starts at the idle dash's 5 points.
-            let breath = ((elapsed * 1.6 + u * 3.0).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
-            let silence_half = emath::lerp(1.0..=3.0, breath);
+            let profile = 0.75
+                + (1.0 / 6.0) * (u * tau * 1.5 + elapsed * 2.2).sin()
+                + (1.0 / 12.0) * (u * tau * 3.1 - elapsed * 3.4).sin();
+            // At silence the ribbon is a uniform 2.5 to 3.5 points thick and
+            // breathes as a whole; during the opening morph it starts at the
+            // idle dash's 5 points.
+            let breath = ((elapsed * 1.6).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+            let silence_half = emath::lerp(1.25..=1.75, breath);
             let base_half = emath::lerp(2.5..=silence_half, t);
             let swell = energy * profile;
             let half = (base_half + swell * amplitude) * taper;
@@ -939,12 +951,27 @@ impl MumblApp {
     /// Hairline inside the pill edge so the capsule reads on both dark
     /// wallpapers (where the fill nearly vanishes) and light ones (where it
     /// would otherwise be a hard black slab).
+    ///
+    /// The line is exactly one device pixel wide and centred on pixel centres,
+    /// so on fractional scales (1.25, 1.5) it stays crisp instead of smearing
+    /// across two pixels.
     fn paint_pill_border(painter: &egui::Painter, pill: egui::Rect, radius: u8, alpha: f32) {
+        let px = 1.0 / painter.pixels_per_point();
+        let snapped = egui::Rect::from_min_max(
+            egui::pos2(
+                painter.round_to_pixel_center(pill.min.x),
+                painter.round_to_pixel_center(pill.min.y),
+            ),
+            egui::pos2(
+                painter.round_to_pixel_center(pill.max.x - px),
+                painter.round_to_pixel_center(pill.max.y - px),
+            ),
+        );
         painter.rect_stroke(
-            pill,
+            snapped,
             egui::CornerRadius::same(radius),
-            egui::Stroke::new(1.0, egui::Color32::WHITE.gamma_multiply(0.08 * alpha)),
-            egui::StrokeKind::Inside,
+            egui::Stroke::new(px, egui::Color32::WHITE.gamma_multiply(0.08 * alpha)),
+            egui::StrokeKind::Middle,
         );
     }
 
