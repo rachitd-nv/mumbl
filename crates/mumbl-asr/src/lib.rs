@@ -24,44 +24,62 @@ pub struct ModelProfile {
     pub label: &'static str,
     pub description: &'static str,
     pub approximate_size: &'static str,
+    /// Recognises languages other than English.
+    pub multilingual: bool,
+    /// The profile Mumbl suggests for most machines.
+    pub recommended: bool,
 }
 
+/// Profiles in the order Settings lists them: the recommendation first, then
+/// the rest from lightest to heaviest.
 pub const MODEL_PROFILES: &[ModelProfile] = &[
+    ModelProfile {
+        name: "large-v3-turbo-q5_0",
+        label: "Best (compact)",
+        description: "Near-best accuracy at a CPU-friendly size",
+        approximate_size: "574 MB",
+        multilingual: true,
+        recommended: true,
+    },
     ModelProfile {
         name: "tiny.en",
         label: "Fast",
         description: "Lowest latency, basic accuracy",
         approximate_size: "75 MB",
+        multilingual: false,
+        recommended: false,
     },
     ModelProfile {
         name: "base.en",
         label: "Balanced",
         description: "Better accuracy with moderate CPU use",
         approximate_size: "142 MB",
+        multilingual: false,
+        recommended: false,
     },
     ModelProfile {
         name: "small.en",
         label: "Accurate",
         description: "Good accuracy on any CPU",
         approximate_size: "466 MB",
+        multilingual: false,
+        recommended: false,
     },
     ModelProfile {
         name: "medium.en",
         label: "Precise",
         description: "Fewer errors; slow without a GPU",
         approximate_size: "1.5 GB",
-    },
-    ModelProfile {
-        name: "large-v3-turbo-q5_0",
-        label: "Best (compact)",
-        description: "Near-best accuracy, any language, CPU-friendly",
-        approximate_size: "574 MB",
+        multilingual: false,
+        recommended: false,
     },
     ModelProfile {
         name: "large-v3-turbo",
         label: "Best",
-        description: "Highest accuracy, any language; needs a GPU",
+        description: "Highest accuracy; needs a GPU",
         approximate_size: "1.6 GB",
+        multilingual: true,
+        recommended: false,
     },
 ];
 
@@ -217,6 +235,27 @@ fn remote_sha256(url: &str) -> Result<String> {
         })
         .next()
         .context("model host did not provide a SHA-256 checksum")
+}
+
+/// Deletes an installed model and its checksum file. Refuses names that are
+/// not known profiles so a stray value cannot delete anything else.
+pub fn remove_model(name: &str) -> Result<()> {
+    let name = canonical_model_name(name);
+    if !MODEL_PROFILES.iter().any(|profile| profile.name == name) && name != VAD_MODEL {
+        bail!("unknown model name: {name}")
+    }
+    let path = model_path(name);
+    if !path.is_file() {
+        bail!("model '{name}' is not installed")
+    }
+    fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+    let _ = fs::remove_file(path.with_extension("bin.sha256"));
+    Ok(())
+}
+
+/// Size on disk of an installed model, if present.
+pub fn installed_model_size(name: &str) -> Option<u64> {
+    fs::metadata(model_path(name)).ok().map(|meta| meta.len())
 }
 
 pub fn sha256_file(path: &Path) -> Result<String> {
@@ -448,6 +487,17 @@ mod tests {
         assert!(model_url("large-v2").is_err());
         assert!(model_url("silero-vad").unwrap().contains("whisper-vad"));
         assert!(model_url("../../secret").is_err());
+    }
+
+    #[test]
+    fn exactly_one_profile_is_recommended_and_listed_first() {
+        assert_eq!(MODEL_PROFILES.iter().filter(|p| p.recommended).count(), 1);
+        assert!(MODEL_PROFILES[0].recommended);
+    }
+
+    #[test]
+    fn remove_model_rejects_unknown_names() {
+        assert!(remove_model("../../etc/passwd").is_err());
     }
 
     #[test]

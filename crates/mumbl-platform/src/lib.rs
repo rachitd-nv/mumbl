@@ -182,6 +182,8 @@ pub enum DeliveryOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FocusTarget {
     pub window_id: String,
+    /// Human-readable application name (from the X11 window class), when known.
+    pub app_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -201,7 +203,40 @@ pub fn focused_window() -> Option<FocusTarget> {
         .output()
         .ok()?;
     let window_id = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    (!window_id.is_empty()).then_some(FocusTarget { window_id })
+    if window_id.is_empty() {
+        return None;
+    }
+    let app_name = window_class_name(&window_id);
+    Some(FocusTarget {
+        window_id,
+        app_name,
+    })
+}
+
+/// The window's class name (for example `firefox`, `code`), tidied for display.
+fn window_class_name(window_id: &str) -> Option<String> {
+    let output = Command::new("xdotool")
+        .args(["getwindowclassname", window_id])
+        .output()
+        .ok()?;
+    let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if raw.is_empty() {
+        return None;
+    }
+    // Classes look like "firefox", "Code", "org.gnome.Nautilus", "google-chrome".
+    let last = raw.rsplit('.').next().unwrap_or(&raw);
+    let words: Vec<String> = last
+        .split(['-', '_'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect();
+    (!words.is_empty()).then(|| words.join(" "))
 }
 
 pub fn copy_text(text: &str) -> Result<()> {

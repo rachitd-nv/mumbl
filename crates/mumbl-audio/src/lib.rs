@@ -227,10 +227,10 @@ impl Recorder {
 /// pauses using an adaptive energy detector. The worker applies a proper
 /// neural VAD inside each chunk; this stage only has to find safe cut points.
 /// RMS level, in dBFS, that the meter shows as silence.
-pub const LOUDNESS_FLOOR_DB: f32 = -50.0;
+pub const LOUDNESS_FLOOR_DB: f32 = -46.0;
 /// RMS level, in dBFS, that fills the meter. Speech at a sensible microphone
 /// gain sits around -26 dBFS RMS; shouting reaches this.
-pub const LOUDNESS_CEILING_DB: f32 = -12.0;
+pub const LOUDNESS_CEILING_DB: f32 = -18.0;
 
 /// Maps a linear RMS value (0..=1) onto the meter's 0..=1 decibel scale.
 pub fn loudness_from_rms(rms: f32) -> f32 {
@@ -589,12 +589,13 @@ mod tests {
     #[test]
     fn loudness_scale_covers_speech_levels() {
         assert_eq!(loudness_from_rms(0.0), 0.0);
-        // -50 dBFS and below is silence, -12 dBFS and above is full scale.
+        // -46 dBFS and below is silence, -18 dBFS and above is full scale.
         assert!(loudness_from_rms(0.002) < 0.05);
         assert_eq!(loudness_from_rms(0.5), 1.0);
-        // Ordinary speech around -26 dBFS RMS lands in the upper-middle range.
+        assert_eq!(loudness_from_rms(0.126), 1.0);
+        // Ordinary speech around -26 dBFS RMS lands in the upper range.
         let speech = loudness_from_rms(0.05);
-        assert!((0.55..0.75).contains(&speech), "{speech}");
+        assert!((0.65..0.8).contains(&speech), "{speech}");
     }
 
     #[test]

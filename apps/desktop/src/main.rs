@@ -502,6 +502,9 @@ struct LevelMeter {
     /// Accumulated drift phase of the ribbon profile, advanced faster while
     /// the smoothed loudness is high.
     phase: f32,
+    /// Recent loudness ceiling used to normalise the display, so speech
+    /// reaches the top of the ribbon regardless of microphone gain.
+    ceiling: f32,
     last_tick: Instant,
     /// Until when the ribbon shows the clipping tint.
     clipping_until: Option<Instant>,
@@ -519,6 +522,12 @@ impl LevelMeter {
     /// you speak and settles when you pause.
     const DRIFT_IDLE: f32 = 1.6;
     const DRIFT_VOICE: f32 = 9.0;
+    /// The display ceiling never drops below this, so room noise and quiet
+    /// hums cannot be stretched to full scale.
+    const CEILING_MIN: f32 = 0.45;
+    /// Time for the ceiling to relax two thirds of the way back toward
+    /// `CEILING_MIN` after a loud passage.
+    const CEILING_RELEASE_SECS: f32 = 4.0;
     /// Peak at or above this is treated as clipping.
     const CLIP_PEAK: f32 = 0.95;
     const CLIP_HOLD: Duration = Duration::from_millis(400);
@@ -527,6 +536,7 @@ impl LevelMeter {
         Self {
             smoothed: 0.0,
             phase: 0.0,
+            ceiling: Self::CEILING_MIN,
             last_tick: Instant::now(),
             clipping_until: None,
             active: false,
@@ -538,7 +548,9 @@ impl LevelMeter {
         self.active = false;
     }
 
-    /// Feeds the latest loudness and peak and returns the smoothed loudness.
+    /// Feeds the latest loudness and peak and returns the display energy in
+    /// 0..=1: the smoothed loudness normalised by a slowly relaxing ceiling
+    /// (an automatic gain), then lifted so mid-level speech already shows.
     fn feed(&mut self, loudness: f32, peak: f32) -> f32 {
         if !self.active {
             *self = Self::new();
@@ -558,8 +570,18 @@ impl LevelMeter {
         };
         let keep = (-dt / tau).exp();
         self.smoothed = loudness + (self.smoothed - loudness) * keep;
-        self.phase += dt * (Self::DRIFT_IDLE + Self::DRIFT_VOICE * self.smoothed);
-        self.smoothed
+        // Automatic gain: the ceiling jumps up to any louder passage and then
+        // relaxes slowly, so the ribbon uses its full range for *your* voice
+        // at *your* microphone gain rather than an absolute dBFS scale.
+        if self.smoothed > self.ceiling {
+            self.ceiling = self.smoothed;
+        } else {
+            let relax = (-dt / Self::CEILING_RELEASE_SECS).exp();
+            self.ceiling = Self::CEILING_MIN + (self.ceiling - Self::CEILING_MIN) * relax;
+        }
+        let energy = (self.smoothed / self.ceiling).clamp(0.0, 1.0).powf(0.7);
+        self.phase += dt * (Self::DRIFT_IDLE + Self::DRIFT_VOICE * energy);
+        energy
     }
 
     fn phase(&self) -> f32 {
@@ -822,6 +844,9 @@ impl MumblApp {
                     None => loudness,
                 };
                 let energy = self.meter.feed(loudness, level);
+                if std::env::var_os("MUMBL_DEBUG_ANIM").is_some() {
+                    eprintln!("meter loudness={loudness:.2} peak={level:.2} energy={energy:.2}");
+                }
                 self.paint_waveform(painter, rect, pill, energy, elapsed, t);
                 ui.ctx().request_repaint_after(Duration::from_millis(33));
             }

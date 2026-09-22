@@ -42,6 +42,10 @@ pub struct UserConfig {
     pub streaming: bool,
     #[serde(default)]
     pub replacements: Vec<Replacement>,
+    /// Set after the first successful dictation; Settings then collapses the
+    /// tutorial by default.
+    #[serde(default)]
+    pub has_dictated: bool,
 }
 
 fn default_true() -> bool {
@@ -56,6 +60,7 @@ impl Default for UserConfig {
             automatic_delivery: true,
             streaming: true,
             replacements: Vec::new(),
+            has_dictated: false,
         }
     }
 }
