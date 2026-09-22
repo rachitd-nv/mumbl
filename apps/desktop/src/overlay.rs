@@ -1,0 +1,732 @@
+//! The always-on-top dash: idle line, recording ribbon, processing pulse, and
+//! error pill, plus the morph between them.
+
+use crate::input::InputShape;
+use crate::session::{Shared, lock};
+use crate::settings::{SettingsCache, SettingsPage};
+use eframe::{egui, emath};
+use mumbl_audio::Recorder;
+use mumbl_core::SessionPhase;
+use std::{
+    sync::{Arc, atomic::Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+/// How long a real failure stays on screen before the overlay returns to idle.
+pub(crate) const ERROR_DISPLAY_SECS: f32 = 3.0;
+
+pub(crate) struct MumblApp {
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) replacement_from: String,
+    pub(crate) replacement_to: String,
+    pub(crate) settings_open: bool,
+    pub(crate) mouse_recording: bool,
+    pub(crate) overlay_mode: OverlayMode,
+    pub(crate) error_shown_at: Option<Instant>,
+    pub(crate) wave: WaveAnimation,
+    pub(crate) meter: LevelMeter,
+    pub(crate) settings_page: SettingsPage,
+    pub(crate) settings_cache: SettingsCache,
+    pub(crate) input_shape: Option<InputShape>,
+    pub(crate) monitor: Option<mumbl_platform::MonitorRect>,
+    /// When the window was last asked to return to `OVERLAY_WINDOW_SIZE`.
+    pub(crate) resize_requested_at: Option<Instant>,
+}
+
+/// Duration of the idle ⇄ recording morph.
+pub(crate) const WAVE_TRANSITION_SECS: f32 = 0.22;
+
+/// Drives the idle ⇄ recording morph from a wall clock owned by the app.
+///
+/// egui's `animate_bool` advances by the real frame delta when the previous
+/// frame requested a repaint. After the overlay has sat idle for a while, the
+/// first frame after a hotkey press sees a delta of hundreds of milliseconds
+/// and the whole morph completes in one step. Mouse clicks never hit this
+/// because hovering keeps frames flowing. This clock resets on the toggle
+/// frame and caps each step, so the morph plays the same either way.
+pub(crate) struct WaveAnimation {
+    pub(crate) target: bool,
+    /// Linear progress 0..=1 before easing.
+    pub(crate) value: f32,
+    pub(crate) last_tick: Instant,
+}
+
+impl WaveAnimation {
+    /// Longest single step; frames slower than this animate in slow motion
+    /// instead of skipping ahead.
+    pub(crate) const MAX_STEP_SECS: f32 = 1.0 / 20.0;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            target: false,
+            value: 0.0,
+            last_tick: Instant::now(),
+        }
+    }
+
+    /// Advances towards `target` and returns the eased progress.
+    pub(crate) fn tick(&mut self, target: bool) -> f32 {
+        let now = Instant::now();
+        let mut dt = now.duration_since(self.last_tick).as_secs_f32();
+        self.last_tick = now;
+        if target != self.target {
+            self.target = target;
+            dt = 0.0;
+        }
+        let step = dt.min(Self::MAX_STEP_SECS) / WAVE_TRANSITION_SECS;
+        self.value = if target {
+            (self.value + step).min(1.0)
+        } else {
+            (self.value - step).max(0.0)
+        };
+        if target {
+            emath::easing::cubic_in_out(self.value)
+        } else {
+            1.0 - emath::easing::cubic_in_out(1.0 - self.value)
+        }
+    }
+
+    pub(crate) fn in_progress(&self) -> bool {
+        0.0 < self.value && self.value < 1.0
+    }
+}
+
+/// Envelope follower behind the recording meter.
+///
+/// The ribbon's shape is a fixed, slowly drifting profile; this only decides
+/// how thick it is. Loudness follows a short attack and a longer release so
+/// the ribbon swells and settles like breath instead of snapping like a VU
+/// meter; the ribbon's tips are tinted amber while clipping.
+pub(crate) struct LevelMeter {
+    /// Envelope-followed loudness in 0..=1.
+    pub(crate) smoothed: f32,
+    /// Accumulated drift phase of the ribbon profile, advanced faster while
+    /// the smoothed loudness is high.
+    pub(crate) phase: f32,
+    /// Recent loudness ceiling used to normalise the display, so speech
+    /// reaches the top of the ribbon regardless of microphone gain. Kept
+    /// across recordings so a fresh session does not start at the floor.
+    pub(crate) ceiling: f32,
+    /// When the current recording started; the first moments are gated.
+    pub(crate) started: Instant,
+    pub(crate) last_tick: Instant,
+    /// Until when the ribbon shows the clipping tint.
+    pub(crate) clipping_until: Option<Instant>,
+    pub(crate) active: bool,
+}
+
+impl LevelMeter {
+    /// Time for the displayed level to rise by about two thirds. Short enough
+    /// that each syllable lands on screen as you say it.
+    pub(crate) const ATTACK_SECS: f32 = 0.05;
+    /// Time for the displayed level to fall by about two thirds.
+    pub(crate) const RELEASE_SECS: f32 = 0.25;
+    /// Drift speed of the ribbon's profile in radians per second at silence
+    /// and the extra speed added at full loudness, so the shape stirs when
+    /// you speak and settles when you pause.
+    pub(crate) const DRIFT_IDLE: f32 = 1.6;
+    pub(crate) const DRIFT_VOICE: f32 = 9.0;
+    /// The display ceiling never drops below this, so room noise and quiet
+    /// hums cannot be stretched to full scale.
+    pub(crate) const CEILING_MIN: f32 = 0.7;
+    /// The ceiling follows louder passages with this time constant instead of
+    /// jumping, so a key click or a cough does not become the new full scale;
+    /// only sound that lasts does.
+    pub(crate) const CEILING_ATTACK_SECS: f32 = 0.3;
+    /// The audio crate already blanks the meter for the first 150 ms of
+    /// captured audio (the stream's start-up burst). This wall-clock gate
+    /// covers the remaining case: the audible Super+Ctrl key click or mouse
+    /// button, which lands a moment after capture opens. Input is muted for
+    /// `GATE_MUTE_SECS` and then fades in over `GATE_FADE_SECS`.
+    pub(crate) const GATE_MUTE_SECS: f32 = 0.15;
+    pub(crate) const GATE_FADE_SECS: f32 = 0.25;
+    /// Time for the ceiling to relax two thirds of the way back toward
+    /// `CEILING_MIN` after a loud passage.
+    pub(crate) const CEILING_RELEASE_SECS: f32 = 4.0;
+    /// Peak at or above this is treated as clipping.
+    pub(crate) const CLIP_PEAK: f32 = 0.95;
+    pub(crate) const CLIP_HOLD: Duration = Duration::from_millis(400);
+
+    pub(crate) fn new() -> Self {
+        Self {
+            smoothed: 0.0,
+            phase: 0.0,
+            ceiling: Self::CEILING_MIN,
+            started: Instant::now(),
+            last_tick: Instant::now(),
+            clipping_until: None,
+            active: false,
+        }
+    }
+
+    /// Marks the end of a recording so the next one starts from silence.
+    pub(crate) fn finish(&mut self) {
+        self.active = false;
+    }
+
+    /// Feeds the latest loudness and peak and returns the display energy in
+    /// 0..=1: the smoothed loudness normalised by a slowly relaxing ceiling
+    /// (an automatic gain), then lifted so mid-level speech already shows.
+    pub(crate) fn feed(&mut self, loudness: f32, peak: f32) -> f32 {
+        let now = Instant::now();
+        if !self.active {
+            // New recording: start from silence but keep the learned ceiling
+            // and the drift phase, so the ribbon picks up where it left off.
+            self.smoothed = 0.0;
+            self.clipping_until = None;
+            self.started = now;
+            self.last_tick = now;
+            self.active = true;
+        }
+        let dt = now.duration_since(self.last_tick).as_secs_f32();
+        self.last_tick = now;
+        let age = now.duration_since(self.started).as_secs_f32();
+        let gate = ((age - Self::GATE_MUTE_SECS) / Self::GATE_FADE_SECS).clamp(0.0, 1.0);
+        let gate = gate * gate * (3.0 - 2.0 * gate);
+        let loudness = loudness * gate;
+        let peak = peak * gate;
+        if peak >= Self::CLIP_PEAK {
+            self.clipping_until = Some(now + Self::CLIP_HOLD);
+        }
+        // Exponential attack and release tied to wall time.
+        let tau = if loudness >= self.smoothed {
+            Self::ATTACK_SECS
+        } else {
+            Self::RELEASE_SECS
+        };
+        let keep = (-dt / tau).exp();
+        self.smoothed = loudness + (self.smoothed - loudness) * keep;
+        // Automatic gain: the ceiling jumps up to any louder passage and then
+        // relaxes slowly, so the ribbon uses its full range for *your* voice
+        // at *your* microphone gain rather than an absolute dBFS scale.
+        if self.smoothed > self.ceiling {
+            let follow = 1.0 - (-dt / Self::CEILING_ATTACK_SECS).exp();
+            self.ceiling += (self.smoothed - self.ceiling) * follow;
+        } else {
+            let relax = (-dt / Self::CEILING_RELEASE_SECS).exp();
+            self.ceiling = Self::CEILING_MIN + (self.ceiling - Self::CEILING_MIN) * relax;
+        }
+        let energy = (self.smoothed / self.ceiling).clamp(0.0, 1.0).powf(0.8);
+        self.phase += dt * (Self::DRIFT_IDLE + Self::DRIFT_VOICE * energy);
+        energy
+    }
+
+    pub(crate) fn phase(&self) -> f32 {
+        self.phase
+    }
+
+    pub(crate) fn clipping(&self) -> bool {
+        self.clipping_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+}
+
+/// The window is always this large (the recording pill's footprint). Every state
+/// is drawn inside it, so state changes never resize or move the X11 window,
+/// which is what caused the flicker and clipping at the start of the morph.
+pub(crate) const OVERLAY_WINDOW_SIZE: [f32; 2] = [196.0, 54.0];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OverlayMode {
+    Idle,
+    Recording,
+    Processing,
+    Error,
+}
+
+impl OverlayMode {
+    pub(crate) fn from_phase(phase: SessionPhase) -> Self {
+        match phase {
+            SessionPhase::Recording => Self::Recording,
+            SessionPhase::Finalizing | SessionPhase::Transcribing | SessionPhase::Transforming => {
+                Self::Processing
+            }
+            SessionPhase::Error => Self::Error,
+            _ => Self::Idle,
+        }
+    }
+
+    pub(crate) fn size(self) -> egui::Vec2 {
+        match self {
+            Self::Idle => egui::vec2(72.0, 22.0),
+            Self::Recording => egui::vec2(116.0, 40.0),
+            Self::Processing => egui::vec2(112.0, 42.0),
+            Self::Error => egui::vec2(148.0, 44.0),
+        }
+    }
+}
+
+impl eframe::App for MumblApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if self
+            .shared
+            .show_settings_requested
+            .swap(false, Ordering::SeqCst)
+        {
+            self.settings_open = true;
+        }
+        if self.mouse_recording
+            && ctx.input(|input| input.pointer.button_released(egui::PointerButton::Primary))
+        {
+            self.mouse_recording = false;
+            if lock(&self.shared.machine).phase() == SessionPhase::Recording
+                && let Err(error) = self.shared.stop_recording()
+            {
+                self.shared.set_error(format!("{error:#}"));
+            }
+        }
+        if lock(&self.shared.machine).phase() == SessionPhase::Recording {
+            if lock(&self.shared.recorder).as_ref().is_some_and(|r| {
+                r.elapsed() >= Duration::from_secs(mumbl_core::MAX_RECORDING_SECONDS)
+            }) && let Err(error) = self.shared.stop_recording()
+            {
+                self.shared.set_error(format!("{error:#}"));
+            }
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+        let mut phase = lock(&self.shared.machine).phase();
+        if phase == SessionPhase::Error {
+            // Errors are transient: show the banner briefly, then go back to idle so
+            // the overlay never gets stuck on "Dictation failed".
+            let shown_at = *self.error_shown_at.get_or_insert_with(Instant::now);
+            let remaining =
+                Duration::from_secs_f32(ERROR_DISPLAY_SECS).saturating_sub(shown_at.elapsed());
+            if remaining.is_zero() {
+                let mut machine = lock(&self.shared.machine);
+                machine.dismiss_error();
+                phase = machine.phase();
+                self.error_shown_at = None;
+            } else {
+                ctx.request_repaint_after(remaining);
+            }
+        } else {
+            self.error_shown_at = None;
+        }
+        let target_mode = OverlayMode::from_phase(phase);
+        // 0.0 = idle dash, 1.0 = full waveform pill.
+        let wave_progress = self.wave.tick(target_mode == OverlayMode::Recording);
+        if self.wave.in_progress() {
+            ctx.request_repaint();
+        }
+        if std::env::var_os("MUMBL_DEBUG_ANIM").is_some() {
+            let (time, dt) = ctx.input(|input| (input.time, input.unstable_dt));
+            eprintln!(
+                "anim t={time:.3} dt={:.1}ms phase={phase:?} progress={wave_progress:.3}",
+                dt * 1000.0
+            );
+        }
+        // Keep the larger recording window around until the waveform has fully
+        // collapsed back into the dash, so the exit morph has room to play.
+        let mode = if target_mode == OverlayMode::Idle
+            && self.overlay_mode == OverlayMode::Recording
+            && wave_progress > 0.01
+        {
+            OverlayMode::Recording
+        } else {
+            target_mode
+        };
+        if mode != self.overlay_mode {
+            self.set_overlay_mode(&ctx, mode);
+        }
+        self.enforce_window_size(ui);
+        self.overlay_ui(ui, wave_progress);
+        if !self.settings_open {
+            return;
+        }
+        let settings_viewport = egui::ViewportId::from_hash_of("mumbl-settings");
+        let close_settings = ctx.show_viewport_immediate(
+            settings_viewport,
+            egui::ViewportBuilder::default()
+                .with_title("Mumbl Settings")
+                .with_inner_size([780.0, 640.0])
+                .with_min_inner_size([620.0, 480.0])
+                .with_decorations(true)
+                .with_resizable(true)
+                .with_transparent(false)
+                .with_close_button(false)
+                .with_taskbar(true),
+            |ui, _class| {
+                if ui.input(|input| input.viewport().close_requested()) {
+                    ctx.send_viewport_cmd_to(settings_viewport, egui::ViewportCommand::CancelClose);
+                    return true;
+                }
+                self.settings_ui(ui, &ctx, phase)
+            },
+        );
+        if close_settings {
+            self.settings_open = false;
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shared.cancel();
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+}
+
+impl MumblApp {
+    pub(crate) fn overlay_ui(&mut self, ui: &mut egui::Ui, wave_progress: f32) {
+        let rect = ui.max_rect();
+        // Only the visible pill reacts to the pointer; the transparent margin of
+        // the fixed-size window is inert.
+        let visual = egui::Rect::from_center_size(rect.center(), self.overlay_mode.size());
+        if let Some(shape) = &mut self.input_shape {
+            shape.apply(visual, ui.ctx().pixels_per_point());
+        }
+        let response = ui.interact(
+            visual,
+            ui.id().with("mumbl-overlay"),
+            egui::Sense::click_and_drag(),
+        );
+        if response.hovered()
+            && ui.input(|input| input.pointer.button_pressed(egui::PointerButton::Secondary))
+        {
+            self.open_settings(ui.ctx());
+        }
+        if response.hovered()
+            && ui.input(|input| input.pointer.button_pressed(egui::PointerButton::Primary))
+            && !matches!(self.overlay_mode, OverlayMode::Processing)
+        {
+            match self.shared.start_recording() {
+                Ok(()) => {
+                    // The X11 input thread sees the button release even when the
+                    // pointer has left the dash; otherwise rely on egui's events.
+                    if self.shared.push_to_talk_ready.load(Ordering::SeqCst) {
+                        self.shared
+                            .mouse_release_pending
+                            .store(true, Ordering::SeqCst);
+                    } else {
+                        self.mouse_recording = true;
+                    }
+                }
+                Err(error) => self.shared.set_error(format!("{error:#}")),
+            }
+        }
+        let painter = ui.painter();
+        match self.overlay_mode {
+            OverlayMode::Idle => {
+                let ready = self.shared.push_to_talk_ready.load(Ordering::SeqCst);
+                let color = if ready {
+                    egui::Color32::from_rgba_unmultiplied(196, 201, 210, 210)
+                } else {
+                    egui::Color32::from_rgb(235, 91, 91)
+                };
+                let dash = egui::Rect::from_center_size(rect.center(), egui::vec2(36.0, 5.0));
+                painter.rect_filled(dash, egui::CornerRadius::same(3), color);
+                if response.hovered() {
+                    painter.rect_stroke(
+                        visual.shrink(2.0),
+                        egui::CornerRadius::same(10),
+                        egui::Stroke::new(1.0, egui::Color32::from_gray(80)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+            OverlayMode::Recording => {
+                let t = wave_progress.clamp(0.0, 1.0);
+                // The pill grows out of the idle dash footprint and fades in.
+                let full = visual.shrink(2.0);
+                let pill_size = egui::vec2(
+                    emath::lerp(44.0..=full.width(), t),
+                    emath::lerp(9.0..=full.height(), t),
+                );
+                let pill = egui::Rect::from_center_size(rect.center(), pill_size);
+                let radius = (pill_size.y / 2.0).min(24.0) as u8;
+                painter.rect_filled(
+                    pill,
+                    egui::CornerRadius::same(radius),
+                    egui::Color32::from_rgba_unmultiplied(23, 24, 29, 248).gamma_multiply(t),
+                );
+                Self::paint_pill_border(painter, pill, radius, t);
+                let recorder = lock(&self.shared.recorder);
+                let level = recorder.as_ref().map(Recorder::level).unwrap_or(0.0);
+                let loudness = recorder.as_ref().map(Recorder::loudness).unwrap_or(0.0);
+                let elapsed = recorder
+                    .as_ref()
+                    .map(|recording| recording.elapsed().as_secs_f32())
+                    .unwrap_or(0.0);
+                drop(recorder);
+                // `MUMBL_DEBUG_LOUDNESS=0.8` pins the meter for screenshots;
+                // `MUMBL_DEBUG_LOUDNESS=demo` plays speech-like syllables.
+                let loudness = match std::env::var("MUMBL_DEBUG_LOUDNESS").ok().as_deref() {
+                    Some("demo") => {
+                        let syllable = (elapsed * 7.0).sin().max(0.0).powf(0.6);
+                        let phrase = ((elapsed * 0.9).sin() * 0.5 + 0.5).powf(0.4);
+                        (0.15 + 0.75 * syllable * phrase).clamp(0.0, 1.0)
+                    }
+                    Some(value) => value
+                        .parse::<f32>()
+                        .map_or(loudness, |value| value.clamp(0.0, 1.0)),
+                    None => loudness,
+                };
+                let energy = self.meter.feed(loudness, level);
+                if std::env::var_os("MUMBL_DEBUG_ANIM").is_some() {
+                    eprintln!("meter loudness={loudness:.2} peak={level:.2} energy={energy:.2}");
+                }
+                self.paint_waveform(painter, rect, pill, energy, elapsed, t);
+                ui.ctx().request_repaint_after(Duration::from_millis(33));
+            }
+            OverlayMode::Processing => {
+                painter.rect_filled(
+                    visual.shrink(2.0),
+                    egui::CornerRadius::same(20),
+                    egui::Color32::from_rgba_unmultiplied(23, 24, 29, 248),
+                );
+                Self::paint_pill_border(painter, visual.shrink(2.0), 20, 1.0);
+                let time = ui.input(|input| input.time) as f32;
+                for index in 0..3 {
+                    let pulse =
+                        ((time * 5.0 - index as f32 * 0.8).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+                    let center = rect.center() + egui::vec2((index as f32 - 1.0) * 16.0, 0.0);
+                    painter.circle_filled(
+                        center,
+                        3.5 + pulse * 2.5,
+                        egui::Color32::from_rgb(126, 145, 255),
+                    );
+                }
+                ui.ctx().request_repaint_after(Duration::from_millis(33));
+            }
+            OverlayMode::Error => {
+                painter.rect_filled(
+                    visual.shrink(2.0),
+                    egui::CornerRadius::same(20),
+                    egui::Color32::from_rgba_unmultiplied(47, 25, 29, 248),
+                );
+                Self::paint_pill_border(painter, visual.shrink(2.0), 20, 1.0);
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "!  Dictation failed",
+                    egui::FontId::proportional(14.0),
+                    egui::Color32::from_rgb(255, 145, 145),
+                );
+            }
+        }
+    }
+
+    /// `t` is the morph progress: at 0 the ribbon is the idle dash (36×5,
+    /// idle grey); at 1 it spans the pill in green.
+    /// `energy` is the smoothed loudness in 0..=1 and sets how far the
+    /// ribbon swells; its shape is a fixed profile that drifts slowly so it
+    /// stays alive without scrolling.
+    pub(crate) fn paint_waveform(
+        &self,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        pill: egui::Rect,
+        energy: f32,
+        elapsed: f32,
+        t: f32,
+    ) {
+        // The ribbon is the only recording indicator: no record dot, so red
+        // never competes with the green and the pill can hug the content.
+        let margin = 12.0;
+        // Full-size band spans the pill between the margins; it grows out of
+        // the 36-point idle dash, staying centred throughout.
+        let full_width = (pill.width() - 2.0 * margin).max(36.0);
+        let band_width = emath::lerp(36.0..=full_width, t);
+        let left = rect.center().x - band_width / 2.0;
+        let center_y = rect.center().y;
+        // Maximum half-thickness: loud speech reaches a little under half the
+        // pill's height. Any more and the ribbon stops being a ribbon and
+        // becomes a slab with wavy edges.
+        let amplitude = (pill.height() * 0.22).max(2.5) * t;
+        // Both ends taper to a point over this distance; before that the
+        // ribbon holds at least its minimum thickness, so it reads as an
+        // envelope with two matching ends rather than a comet. The taper
+        // lengthens as the ribbon thickens so loud frames end in a lens, not
+        // a blunt cut.
+        let taper_length = 5.0 + 10.0 * energy;
+        let steps = (band_width / 1.5).ceil().max(8.0) as usize;
+        let phase = self.meter.phase();
+        // Builds the ribbon outline. `phase_offset` shifts the drift so a
+        // second layer moves out of step; `scale` thickens the whole shape.
+        let outline = |phase_offset: f32, scale: f32| {
+            let mut top = Vec::with_capacity(steps + 1);
+            let mut bottom = Vec::with_capacity(steps + 1);
+            for step in 0..=steps {
+                let u = step as f32 / steps as f32;
+                let x = left + u * band_width;
+                // Taper the entire cross-section to a point, but only over the last
+                // `taper_length` points at each end, measured in points rather than
+                // as a fraction so both ends are the same shape at any band width.
+                let end_distance = u.min(1.0 - u) * band_width;
+                let taper_progress = (end_distance / taper_length).clamp(0.0, 1.0);
+                let taper = taper_progress * taper_progress * (3.0 - 2.0 * taper_progress);
+                // Stationary organic profile: two slow waves of different pitch
+                // drifting in opposite directions, normalised to 0.15..=1. The
+                // deep range gives the ribbon real waists between two or three
+                // lobes, so a loud frame still has a silhouette instead of
+                // filling the pill edge to edge.
+                let tau = std::f32::consts::TAU;
+                let drift = phase + phase_offset;
+                let profile = 0.575
+                    + 0.283 * (u * tau * 1.5 + drift).sin()
+                    + 0.142 * (u * tau * 3.1 - drift * 1.5).sin();
+                // At silence the ribbon is a uniform 2.5 to 3.5 points thick and
+                // breathes as a whole; during the opening morph it starts at the
+                // idle dash's 5 points.
+                let breath = ((elapsed * 1.6).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+                let silence_half = emath::lerp(1.25..=1.75, breath);
+                let base_half = emath::lerp(2.5..=silence_half, t);
+                let swell = energy * profile;
+                let half = (base_half + swell * amplitude) * taper * scale;
+                top.push(egui::pos2(x, center_y - half));
+                bottom.push(egui::pos2(x, center_y + half));
+            }
+            (top, bottom)
+        };
+
+        // A single solid ribbon, no outline or glow: at the real 40-60 px size a
+        // stroked edge and a bloom merge into a fuzzy blob, while a plain fill
+        // keeps its silhouette. The colour lerps from the idle dash grey to green.
+        let idle_color = egui::Color32::from_rgba_unmultiplied(196, 201, 210, 210);
+        let mint = egui::Color32::from_rgb(103, 232, 170);
+        // The ribbon brightens toward a pale mint as you speak, so loudness
+        // shows as light as well as size.
+        let lit = mint.lerp_to_gamma(
+            egui::Color32::from_rgb(190, 255, 224),
+            (energy * 1.2).clamp(0.0, 1.0) * 0.6,
+        );
+        let fill_color = idle_color.lerp_to_gamma(lit, t);
+        // While the input clips, the tips of the ribbon warm to amber. The tint
+        // is strongest at the ends and fades to nothing at the centre, so the
+        // ribbon itself carries the warning instead of a second shape.
+        let clip_color = egui::Color32::from_rgb(255, 176, 46);
+        let clipping = self.meter.clipping();
+
+        // Filled ribbon: one quad per step between the top and bottom edges.
+        let fill = |top: &[egui::Pos2], bottom: &[egui::Pos2], base_color: egui::Color32| {
+            let mut mesh = egui::Mesh::default();
+            for (index, (a, b)) in top.iter().zip(bottom).enumerate() {
+                let color = if clipping {
+                    let u = index as f32 / steps as f32;
+                    let toward_tip = ((u - 0.5).abs() * 2.0).powi(2);
+                    base_color.lerp_to_gamma(clip_color, toward_tip * t)
+                } else {
+                    base_color
+                };
+                mesh.colored_vertex(*a, color);
+                mesh.colored_vertex(*b, color);
+            }
+            for index in 0..steps as u32 {
+                let base = index * 2;
+                mesh.add_triangle(base, base + 1, base + 2);
+                mesh.add_triangle(base + 1, base + 3, base + 2);
+            }
+            egui::Shape::mesh(mesh)
+        };
+
+        // A translucent echo behind the ribbon, thicker and drifting out of
+        // step, only while there is voice. It gives the motion depth without a
+        // glow, and it vanishes at silence so the idle lens stays crisp.
+        let echo_alpha = (energy * 1.5).clamp(0.0, 1.0) * 0.3 * t;
+        if echo_alpha > 0.01 {
+            let (echo_top, echo_bottom) = outline(1.9, 1.45);
+            painter.add(fill(
+                &echo_top,
+                &echo_bottom,
+                fill_color.gamma_multiply(echo_alpha),
+            ));
+        }
+        let (top, bottom) = outline(0.0, 1.0);
+        painter.add(fill(&top, &bottom, fill_color));
+
+        // A 1 px inner highlight just below the top edge gives the ribbon a hint
+        // of depth without an outer bloom. Only once the pill is mostly open, so
+        // the idle dash stays flat.
+        let highlight_alpha = ((t - 0.6) * 2.5).clamp(0.0, 1.0) * 0.35;
+        if highlight_alpha > 0.0 {
+            let highlight: Vec<egui::Pos2> = top
+                .iter()
+                .map(|point| egui::pos2(point.x, point.y + 1.0))
+                .collect();
+            painter.add(egui::Shape::line(
+                highlight,
+                egui::Stroke::new(1.0, egui::Color32::WHITE.gamma_multiply(highlight_alpha)),
+            ));
+        }
+    }
+
+    /// Hairline inside the pill edge so the capsule reads on both dark
+    /// wallpapers (where the fill nearly vanishes) and light ones (where it
+    /// would otherwise be a hard black slab).
+    ///
+    /// The line is exactly one device pixel wide and centred on pixel centres,
+    /// so on fractional scales (1.25, 1.5) it stays crisp instead of smearing
+    /// across two pixels.
+    pub(crate) fn paint_pill_border(
+        painter: &egui::Painter,
+        pill: egui::Rect,
+        radius: u8,
+        alpha: f32,
+    ) {
+        let px = 1.0 / painter.pixels_per_point();
+        let snapped = egui::Rect::from_min_max(
+            egui::pos2(
+                painter.round_to_pixel_center(pill.min.x),
+                painter.round_to_pixel_center(pill.min.y),
+            ),
+            egui::pos2(
+                painter.round_to_pixel_center(pill.max.x - px),
+                painter.round_to_pixel_center(pill.max.y - px),
+            ),
+        );
+        painter.rect_stroke(
+            snapped,
+            egui::CornerRadius::same(radius),
+            egui::Stroke::new(px, egui::Color32::WHITE.gamma_multiply(0.08 * alpha)),
+            egui::StrokeKind::Middle,
+        );
+    }
+
+    pub(crate) fn open_settings(&mut self, ctx: &egui::Context) {
+        self.settings_open = true;
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn set_overlay_mode(&mut self, ctx: &egui::Context, mode: OverlayMode) {
+        if self.overlay_mode == OverlayMode::Recording && mode != OverlayMode::Recording {
+            self.meter.finish();
+        }
+        self.overlay_mode = mode;
+        ctx.request_repaint();
+    }
+
+    /// The window is created at the X11 scale factor winit sees at startup. On
+    /// GNOME that can be the DPI computed from the panel's physical size before
+    /// `Xft.dpi` is published, so the window ends up larger than
+    /// `OVERLAY_WINDOW_SIZE` once egui settles on the real scale. Ask for the
+    /// intended size again (and re-centre) whenever the two disagree.
+    pub(crate) fn enforce_window_size(&mut self, ui: &egui::Ui) {
+        let actual = ui.max_rect().size();
+        let wanted = egui::vec2(OVERLAY_WINDOW_SIZE[0], OVERLAY_WINDOW_SIZE[1]);
+        if (actual - wanted).abs().max_elem() < 1.0 {
+            self.resize_requested_at = None;
+            return;
+        }
+        if self
+            .resize_requested_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.resize_requested_at = Some(Instant::now());
+        let ctx = ui.ctx();
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(wanted));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(wanted));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(wanted));
+        if let Some(monitor) = self.monitor {
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(150));
+                mumbl_platform::position_overlay(monitor);
+            });
+        }
+        ctx.request_repaint_after(Duration::from_millis(200));
+    }
+}
