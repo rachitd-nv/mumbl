@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Flow Linux
+Comment=Offline voice dictation
+Exec=@EXEC@ show
+Icon=io.flowlinux.Flow
+Terminal=false
+Categories=Utility;Accessibility;
+StartupNotify=true

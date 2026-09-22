@@ -1,0 +1,10 @@
+[package]
+name = "flow-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+flow-platform = { path = "../flow-platform" }
+

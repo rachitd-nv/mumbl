@@ -1,0 +1,17 @@
+[package]
+name = "flow-whisper-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+flow-asr = { path = "../../crates/flow-asr" }
+flow-core = { path = "../../crates/flow-core" }
+whisper-rs = "0.16.0"
+
+[features]
+default = []
+cuda = ["whisper-rs/cuda"]
+vulkan = ["whisper-rs/vulkan"]

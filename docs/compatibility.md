@@ -1,0 +1,41 @@
+# Compatibility record
+
+This file separates observed results from intended support. A blank or proposed row is not certification.
+
+## Current development host
+
+- Date: 21 September 2026
+- OS/kernel: Ubuntu 22.04 host, Linux 6.8.0-138-generic, x86-64
+- Desktop/session: Ubuntu GNOME, X11
+- Audio server reported by `pactl`: PulseAudio 15.99.1
+- Detected real microphone sources: 3
+- Available delivery path: `xclip` clipboard plus `xdotool` paste
+- Build: workspace compiles on Rust 1.95.0
+- Formatting, Clippy with warnings denied, unit and documentation tests: passed
+- `flowctl doctor`: passed and correctly identified the session, audio sources, helper commands, and X11 adapter
+- Microphone process start, state reporting, cancellation, process termination, and protected raw-file cleanup: passed with the default hardware source
+- Local inference: passed through the real worker IPC protocol with the integrity-checked `small.en` model, five-candidate beam search, and generated English speech containing Kubernetes, PostgreSQL, TypeScript, the number 42, and punctuation
+- Native UI startup, control socket, normal window shutdown, and stale socket cleanup: passed
+- Bottom-overlay placement on the monitor containing the focused window: passed on the two-monitor X11 host
+- Idle dash, amplitude waveform, processing animation, automatic collapse, and click-to-settings resizing: passed by rendered-state inspection
+- Overlay launch without focus theft: passed; the previously active application remained focused
+- Global Windows-logo key + Ctrl press/release detection: passed with X11 keyboard-state injection after the 0.4.2 shortcut reversion
+- Idle, recording, and processing horizontal centering: passed with a measured 0-pixel center error in every state
+- Press → recording and release → local transcription state transitions: passed
+- Original target-window restoration and automatic paste attempt: passed on X11
+- User-local installation into isolated XDG directories: passed
+- Debian package structure and runtime linked-library resolution: passed
+- Actual spoken microphone-to-text quality: pending a human interactive test
+- Full application paste matrix: pending 200-attempt certification runs
+- GNOME Wayland: untested on this host
+- KDE Plasma Wayland: untested on this host
+
+## Certification matrix
+
+| Environment | Native editor | Browser | Electron editor | Terminal/manual | Permissions restart/reboot |
+|---|---|---|---|---|---|
+| Ubuntu 24.04 GNOME Wayland | Untested | Untested | Untested | Untested | Untested |
+| Kubuntu 24.04 Plasma Wayland | Untested | Untested | Untested | Untested | Untested |
+| Development host GNOME X11 | Pending | Pending | Pending | Pending | Pending |
+
+Record the exact image, desktop, compositor, portal backend, app version, session type, and result for every certification run. Do not convert a pending row to supported from a VM-only result.

@@ -1,0 +1,16 @@
+[package]
+name = "flow-linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+eframe = { version = "0.36.2", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+flow-core = { path = "../../crates/flow-core" }
+flow-platform = { path = "../../crates/flow-platform" }
+flow-audio = { path = "../../crates/flow-audio" }
+flow-asr = { path = "../../crates/flow-asr" }
+x11rb.workspace = true
+raw-window-handle.workspace = true

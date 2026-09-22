@@ -1,0 +1,554 @@
+use anyhow::{Context, Result, bail};
+use std::{
+    fs,
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+pub const SAMPLE_RATE: u32 = 16_000;
+pub const CHANNELS: u16 = 1;
+/// Bytes per millisecond of 16 kHz mono s16le audio.
+pub const BYTES_PER_MS: u64 = 32;
+
+/// A committed span of the capture file that is ready to be transcribed.
+///
+/// Chunks are emitted in order and never overlap. `speech_start_ms` and
+/// `speech_end_ms` bound the detected speech inside the chunk (relative to the
+/// start of the recording) so the caller can decide paragraph breaks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chunk {
+    pub index: u32,
+    pub byte_offset: u64,
+    pub byte_length: u64,
+    pub speech_start_ms: i64,
+    pub speech_end_ms: i64,
+}
+
+impl Chunk {
+    pub fn duration_ms(&self) -> i64 {
+        (self.byte_length / BYTES_PER_MS) as i64
+    }
+}
+
+/// Tuning for the pause-based segmenter.
+#[derive(Debug, Clone, Copy)]
+pub struct SegmenterConfig {
+    /// Emit chunks at pauses while recording. When false only the final chunk
+    /// covering the whole capture is emitted at stop time.
+    pub streaming: bool,
+    /// Silence after speech that closes a chunk.
+    pub pause_ms: i64,
+    /// Minimum speech accumulated before a pause may close a chunk.
+    pub min_speech_ms: i64,
+    /// Padding kept after the last speech frame in a chunk.
+    pub pad_ms: i64,
+    /// Chunks are closed at the next short pause once they hold this much speech.
+    pub soft_max_ms: i64,
+    /// Chunks are closed unconditionally at this length.
+    pub hard_max_ms: i64,
+}
+
+impl SegmenterConfig {
+    pub fn streaming(streaming: bool) -> Self {
+        Self {
+            streaming,
+            pause_ms: 600,
+            min_speech_ms: 1000,
+            pad_ms: 200,
+            soft_max_ms: 15_000,
+            hard_max_ms: 25_000,
+        }
+    }
+}
+
+/// Returned by [`Recorder::stop`] when the capture ended before any meaningful
+/// audio arrived (for example a brief accidental press of the hotkey).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordingTooShort;
+
+impl std::fmt::Display for RecordingTooShort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("recording is too short or contains no captured audio")
+    }
+}
+
+impl std::error::Error for RecordingTooShort {}
+
+pub struct Recorder {
+    child: Option<Child>,
+    raw_path: Option<PathBuf>,
+    started: Instant,
+    level: Arc<AtomicU32>,
+    stop: Arc<AtomicBool>,
+    segmenter: Option<JoinHandle<()>>,
+    chunks: Option<Receiver<Chunk>>,
+}
+
+impl Recorder {
+    pub fn start(source: Option<&str>) -> Result<Self> {
+        Self::start_with(source, SegmenterConfig::streaming(false))
+    }
+
+    pub fn start_with(source: Option<&str>, segmenter: SegmenterConfig) -> Result<Self> {
+        if !flow_platform::command_exists("parec") {
+            bail!("parec is required for microphone capture")
+        }
+        let dir = flow_platform::ensure_runtime_dir()?;
+        let raw_path = dir.join(format!("recording-{}.raw", std::process::id()));
+        let output = fs::File::create(&raw_path).context("create protected recording buffer")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&raw_path, fs::Permissions::from_mode(0o600))?;
+        }
+        let mut command = Command::new("parec");
+        command.args([
+            "--raw",
+            "--format=s16le",
+            "--rate=16000",
+            "--channels=1",
+            "--latency-msec=40",
+        ]);
+        if let Some(source) = source {
+            command.arg(format!("--device={source}"));
+        }
+        let child = command
+            .stdout(Stdio::from(output))
+            .stderr(Stdio::null())
+            .spawn()
+            .context("start microphone capture")?;
+        let level = Arc::new(AtomicU32::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = mpsc::channel();
+        let thread_path = raw_path.clone();
+        let thread_level = level.clone();
+        let thread_stop = stop.clone();
+        let handle = thread::Builder::new()
+            .name("flow-segmenter".into())
+            .spawn(move || {
+                Segmenter::new(segmenter, sender, thread_level).run(&thread_path, &thread_stop);
+            })
+            .context("start audio segmenter")?;
+        Ok(Self {
+            child: Some(child),
+            raw_path: Some(raw_path),
+            started: Instant::now(),
+            level,
+            stop,
+            segmenter: Some(handle),
+            chunks: Some(receiver),
+        })
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    /// Location of the raw capture while the recording is active.
+    pub fn path(&self) -> Option<PathBuf> {
+        self.raw_path.clone()
+    }
+
+    /// Latest microphone peak in 0..=1, published by the segmenter thread.
+    pub fn level(&self) -> f32 {
+        f32::from_bits(self.level.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+    }
+
+    /// The stream of committed chunks. The channel closes after the final chunk
+    /// once the recorder is stopped or cancelled. Can be taken once.
+    pub fn take_chunks(&mut self) -> Option<Receiver<Chunk>> {
+        self.chunks.take()
+    }
+
+    fn finish_segmenter(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.segmenter.take() {
+            let _ = handle.join();
+        }
+    }
+
+    pub fn stop(mut self) -> Result<Recording> {
+        let mut child = self.child.take().context("capture process is missing")?;
+        let raw_path = self.raw_path.take().context("capture buffer is missing")?;
+        let _ = child.kill();
+        child.wait().context("finish microphone capture")?;
+        // The capture is complete on disk; let the segmenter flush its tail chunk.
+        self.finish_segmenter();
+        let bytes = fs::metadata(&raw_path)?.len();
+        if bytes < 3_200 {
+            let _ = fs::remove_file(&raw_path);
+            return Err(RecordingTooShort.into());
+        }
+        Ok(Recording {
+            raw_path,
+            duration: self.started.elapsed(),
+            bytes,
+        })
+    }
+
+    pub fn cancel(mut self) {
+        self.cleanup();
+    }
+
+    fn cleanup(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.finish_segmenter();
+        if let Some(raw_path) = self.raw_path.take() {
+            let _ = fs::remove_file(raw_path);
+        }
+    }
+}
+
+/// Tails the capture file, publishes the meter level, and commits chunks at
+/// pauses using an adaptive energy detector. The worker applies a proper
+/// neural VAD inside each chunk; this stage only has to find safe cut points.
+struct Segmenter {
+    config: SegmenterConfig,
+    sender: Sender<Chunk>,
+    level: Arc<AtomicU32>,
+    /// Bytes consumed from the file so far (always even).
+    position: u64,
+    carry: Option<u8>,
+    /// End of the last committed chunk.
+    committed_end: u64,
+    next_index: u32,
+    noise_floor: f32,
+    frames_seen: u64,
+    in_speech: bool,
+    chunk_speech_start: Option<u64>,
+    last_speech_end: Option<u64>,
+    silence_run_ms: i64,
+    speech_ms: i64,
+}
+
+const FRAME_MS: i64 = 20;
+const FRAME_BYTES: usize = (FRAME_MS as u64 * BYTES_PER_MS) as usize;
+
+impl Segmenter {
+    fn new(config: SegmenterConfig, sender: Sender<Chunk>, level: Arc<AtomicU32>) -> Self {
+        Self {
+            config,
+            sender,
+            level,
+            position: 0,
+            carry: None,
+            committed_end: 0,
+            next_index: 0,
+            noise_floor: 0.004,
+            frames_seen: 0,
+            in_speech: false,
+            chunk_speech_start: None,
+            last_speech_end: None,
+            silence_run_ms: 0,
+            speech_ms: 0,
+        }
+    }
+
+    fn run(mut self, path: &Path, stop: &AtomicBool) {
+        let Ok(mut file) = fs::File::open(path) else {
+            return;
+        };
+        let mut buffer = vec![0_u8; 64 * 1024];
+        let mut pending: Vec<u8> = Vec::with_capacity(2 * FRAME_BYTES);
+        loop {
+            let stopping = stop.load(Ordering::SeqCst);
+            // Drain everything currently in the file.
+            loop {
+                if file
+                    .seek(SeekFrom::Start(self.position + pending.len() as u64))
+                    .is_err()
+                {
+                    break;
+                }
+                let read = match file.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => read,
+                };
+                let mut bytes = &buffer[..read];
+                if let Some(carry) = self.carry.take() {
+                    pending.push(carry);
+                }
+                if (pending.len() + bytes.len()) % 2 == 1 {
+                    self.carry = bytes.last().copied();
+                    bytes = &bytes[..bytes.len() - 1];
+                }
+                pending.extend_from_slice(bytes);
+                self.publish_level(&pending);
+                let whole_frames = pending.len() / FRAME_BYTES * FRAME_BYTES;
+                for frame in pending[..whole_frames].chunks_exact(FRAME_BYTES) {
+                    self.process_frame(frame);
+                }
+                pending.drain(..whole_frames);
+                if read < buffer.len() {
+                    break;
+                }
+            }
+            if stopping {
+                // Account for a trailing partial frame so the tail chunk covers
+                // every captured sample.
+                if !pending.is_empty() {
+                    let len = pending.len() - pending.len() % 2;
+                    self.position += len as u64;
+                }
+                self.emit_tail();
+                self.level.store(0_f32.to_bits(), Ordering::Relaxed);
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn publish_level(&self, bytes: &[u8]) {
+        let tail = &bytes[bytes.len().saturating_sub(3_200)..];
+        let peak = tail
+            .chunks_exact(2)
+            .map(|sample| i16::from_le_bytes([sample[0], sample[1]]).unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        let level = (peak as f32 / i16::MAX as f32).clamp(0.0, 1.0);
+        self.level.store(level.to_bits(), Ordering::Relaxed);
+    }
+
+    fn process_frame(&mut self, frame: &[u8]) {
+        let frame_start = self.position;
+        self.position += frame.len() as u64;
+        let rms = rms(frame);
+        self.frames_seen += 1;
+        // Track the noise floor: follow quiet frames quickly, rise slowly.
+        if self.frames_seen <= 5 {
+            self.noise_floor = if self.frames_seen == 1 {
+                rms.max(0.001)
+            } else {
+                self.noise_floor.min(rms.max(0.001))
+            };
+        } else if rms < self.noise_floor {
+            self.noise_floor = self.noise_floor * 0.7 + rms.max(0.0005) * 0.3;
+        } else {
+            self.noise_floor = (self.noise_floor * 1.005).min(0.05);
+        }
+        let speech_on = (self.noise_floor * 3.5).max(0.012);
+        let speech_off = (self.noise_floor * 2.0).max(0.008);
+        let is_speech = if self.in_speech {
+            rms > speech_off
+        } else {
+            rms > speech_on
+        };
+        if is_speech {
+            self.in_speech = true;
+            self.silence_run_ms = 0;
+            self.speech_ms += FRAME_MS;
+            self.chunk_speech_start.get_or_insert(frame_start);
+            self.last_speech_end = Some(self.position);
+        } else {
+            self.in_speech = false;
+            self.silence_run_ms += FRAME_MS;
+        }
+        if !self.config.streaming {
+            return;
+        }
+        let chunk_ms = ((self.position - self.committed_end) / BYTES_PER_MS) as i64;
+        let has_speech = self.chunk_speech_start.is_some();
+        let pause_closes = has_speech
+            && self.speech_ms >= self.config.min_speech_ms
+            && self.silence_run_ms >= self.config.pause_ms;
+        let soft_closes = has_speech
+            && chunk_ms >= self.config.soft_max_ms
+            && self.silence_run_ms >= FRAME_MS * 5;
+        let hard_closes = chunk_ms >= self.config.hard_max_ms;
+        if pause_closes || soft_closes || hard_closes {
+            let pad = self.config.pad_ms as u64 * BYTES_PER_MS;
+            let cut = match self.last_speech_end {
+                Some(end) if !hard_closes => (end + pad).min(self.position),
+                _ => self.position,
+            };
+            self.emit(cut);
+        }
+    }
+
+    fn emit(&mut self, cut: u64) {
+        let cut = cut - cut % 2;
+        if cut <= self.committed_end {
+            return;
+        }
+        let byte_offset = self.committed_end;
+        let byte_length = cut - byte_offset;
+        let speech_start = self.chunk_speech_start.unwrap_or(byte_offset);
+        let speech_end = self
+            .last_speech_end
+            .unwrap_or(cut)
+            .min(cut)
+            .max(speech_start);
+        let chunk = Chunk {
+            index: self.next_index,
+            byte_offset,
+            byte_length,
+            speech_start_ms: (speech_start / BYTES_PER_MS) as i64,
+            speech_end_ms: (speech_end / BYTES_PER_MS) as i64,
+        };
+        self.next_index += 1;
+        self.committed_end = cut;
+        self.chunk_speech_start = None;
+        self.last_speech_end = None;
+        self.speech_ms = 0;
+        self.silence_run_ms = 0;
+        self.in_speech = false;
+        let _ = self.sender.send(chunk);
+    }
+
+    fn emit_tail(&mut self) {
+        // Skip a tail with less than 100 ms of audio: nothing to transcribe.
+        if self.position - self.committed_end < 100 * BYTES_PER_MS {
+            return;
+        }
+        // After at least one committed chunk, a tail with no detected speech is
+        // just the trailing silence before release; do not spend a worker call
+        // on it. The very first chunk is always emitted so the worker's neural
+        // VAD, not this energy detector, has the final say on quiet speech.
+        if self.config.streaming && self.committed_end > 0 && self.chunk_speech_start.is_none() {
+            return;
+        }
+        self.emit(self.position);
+    }
+}
+
+fn rms(frame: &[u8]) -> f32 {
+    let mut sum = 0.0_f64;
+    let mut count = 0_u32;
+    for sample in frame.chunks_exact(2) {
+        let value = i16::from_le_bytes([sample[0], sample[1]]) as f64 / 32768.0;
+        sum += value * value;
+        count += 1;
+    }
+    if count == 0 {
+        0.0
+    } else {
+        (sum / count as f64).sqrt() as f32
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+pub struct Recording {
+    pub raw_path: PathBuf,
+    pub duration: Duration,
+    pub bytes: u64,
+}
+
+impl Recording {
+    pub fn path(&self) -> &Path {
+        &self.raw_path
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.raw_path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tone(ms: i64, amplitude: f32) -> Vec<u8> {
+        let samples = (ms as u64 * BYTES_PER_MS / 2) as usize;
+        (0..samples)
+            .flat_map(|i| {
+                let value = ((i as f32 * 0.3).sin() * amplitude * i16::MAX as f32) as i16;
+                value.to_le_bytes()
+            })
+            .collect()
+    }
+
+    fn run_segmenter(audio: &[u8], streaming: bool) -> Vec<Chunk> {
+        let (sender, receiver) = mpsc::channel();
+        let mut segmenter = Segmenter::new(
+            SegmenterConfig::streaming(streaming),
+            sender,
+            Arc::new(AtomicU32::new(0)),
+        );
+        for frame in audio.chunks_exact(FRAME_BYTES) {
+            segmenter.process_frame(frame);
+        }
+        segmenter.emit_tail();
+        drop(segmenter);
+        receiver.iter().collect()
+    }
+
+    #[test]
+    fn pauses_commit_chunks_in_order_without_gaps() {
+        let mut audio = Vec::new();
+        audio.extend(tone(300, 0.0)); // lead-in silence
+        audio.extend(tone(1500, 0.4)); // phrase one
+        audio.extend(tone(900, 0.0)); // pause
+        audio.extend(tone(1200, 0.4)); // phrase two
+        audio.extend(tone(200, 0.0));
+        let chunks = run_segmenter(&audio, true);
+        assert_eq!(chunks.len(), 2, "{chunks:?}");
+        assert_eq!(chunks[0].byte_offset, 0);
+        assert_eq!(
+            chunks[0].byte_offset + chunks[0].byte_length,
+            chunks[1].byte_offset
+        );
+        assert_eq!(
+            chunks[1].byte_offset + chunks[1].byte_length,
+            audio.len() as u64
+        );
+        // Chunk one ends 200 ms after speech stopped, i.e. inside the pause.
+        assert_eq!(chunks[0].speech_end_ms + 200, chunks[0].duration_ms());
+        assert!(chunks[0].speech_start_ms >= 280 && chunks[0].speech_start_ms <= 320);
+        assert!(chunks[1].speech_start_ms > chunks[0].speech_end_ms + 600);
+    }
+
+    #[test]
+    fn non_streaming_emits_one_tail_chunk() {
+        let mut audio = tone(1500, 0.4);
+        audio.extend(tone(900, 0.0));
+        audio.extend(tone(1200, 0.4));
+        let chunks = run_segmenter(&audio, false);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].byte_length, audio.len() as u64);
+    }
+
+    /// Runs the segmenter over a real s16le/16 kHz capture named by
+    /// `FLOW_SEGMENTER_FIXTURE` and prints the chunks. Useful when tuning.
+    #[test]
+    #[ignore]
+    fn fixture_chunks() {
+        let path = std::env::var("FLOW_SEGMENTER_FIXTURE").expect("set FLOW_SEGMENTER_FIXTURE");
+        let audio = fs::read(path).unwrap();
+        let chunks = run_segmenter(&audio, true);
+        for chunk in &chunks {
+            eprintln!(
+                "chunk {} bytes {}..{} ({} ms) speech {}..{} ms",
+                chunk.index,
+                chunk.byte_offset,
+                chunk.byte_offset + chunk.byte_length,
+                chunk.duration_ms(),
+                chunk.speech_start_ms,
+                chunk.speech_end_ms
+            );
+        }
+        assert!(!chunks.is_empty());
+    }
+
+    #[test]
+    fn too_short_capture_emits_nothing() {
+        assert!(run_segmenter(&tone(60, 0.4), true).is_empty());
+    }
+}

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Flow Linux
+Comment=Keep offline voice dictation ready
+Exec=@EXEC@
+Icon=io.flowlinux.Flow
+Terminal=false
+NoDisplay=true
+StartupNotify=false
+X-GNOME-Autostart-enabled=true

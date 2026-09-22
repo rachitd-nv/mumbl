@@ -1,0 +1,431 @@
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    os::fd::AsRawFd,
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    time::Duration,
+};
+
+pub const DEFAULT_MODEL: &str = "small.en";
+
+/// Silero voice activity detection model used by the worker to trim silence
+/// and skip hallucination-prone empty audio. Installed on demand with
+/// `flowctl install-model silero-vad`.
+pub const VAD_MODEL: &str = "silero-v5.1.2";
+const VAD_MODEL_ALIASES: &[&str] = &["silero-vad", "vad", VAD_MODEL];
+
+#[derive(Debug, Clone, Copy)]
+pub struct ModelProfile {
+    pub name: &'static str,
+    pub label: &'static str,
+    pub description: &'static str,
+    pub approximate_size: &'static str,
+}
+
+pub const MODEL_PROFILES: &[ModelProfile] = &[
+    ModelProfile {
+        name: "tiny.en",
+        label: "Fast",
+        description: "Lowest latency, basic accuracy",
+        approximate_size: "75 MB",
+    },
+    ModelProfile {
+        name: "base.en",
+        label: "Balanced",
+        description: "Better accuracy with moderate CPU use",
+        approximate_size: "142 MB",
+    },
+    ModelProfile {
+        name: "small.en",
+        label: "Accurate",
+        description: "Best supported accuracy, higher CPU use",
+        approximate_size: "466 MB",
+    },
+];
+
+/// Maps user-facing aliases such as `silero-vad` to the canonical model name.
+pub fn canonical_model_name(name: &str) -> &str {
+    if VAD_MODEL_ALIASES.contains(&name) {
+        VAD_MODEL
+    } else {
+        name
+    }
+}
+
+pub fn model_path(name: &str) -> PathBuf {
+    flow_platform::model_dir().join(format!("ggml-{}.bin", canonical_model_name(name)))
+}
+
+pub fn vad_model_path() -> PathBuf {
+    model_path(VAD_MODEL)
+}
+
+/// Returns the VAD model path when it is installed.
+pub fn installed_vad_model() -> Option<PathBuf> {
+    let path = vad_model_path();
+    path.is_file().then_some(path)
+}
+
+fn minimum_model_size(name: &str) -> u64 {
+    if canonical_model_name(name) == VAD_MODEL {
+        // The Silero model is under 1 MB.
+        500_000
+    } else {
+        1_000_000
+    }
+}
+
+pub fn model_url(name: &str) -> Result<String> {
+    const ALLOWED: &[&str] = &["tiny.en", "base.en", "small.en", "tiny", "base", "small"];
+    let name = canonical_model_name(name);
+    if name == VAD_MODEL {
+        return Ok(format!(
+            "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-{name}.bin"
+        ));
+    }
+    if !ALLOWED.contains(&name) {
+        bail!("unsupported model name: {name}")
+    }
+    Ok(format!(
+        "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-{name}.bin"
+    ))
+}
+
+pub fn install_model(name: &str) -> Result<PathBuf> {
+    let name = canonical_model_name(name);
+    let minimum_size = minimum_model_size(name);
+    let destination = model_path(name);
+    if destination.is_file() && destination.metadata()?.len() > minimum_size {
+        let checksum_path = destination.with_extension("bin.sha256");
+        if checksum_path.is_file() {
+            let expected = fs::read_to_string(&checksum_path)?
+                .trim()
+                .to_ascii_lowercase();
+            let actual = sha256_file(&destination)?;
+            if expected != actual {
+                bail!("installed model checksum mismatch; remove it and install again")
+            }
+        }
+        return Ok(destination);
+    }
+    fs::create_dir_all(flow_platform::model_dir())?;
+    let partial = destination.with_extension("bin.partial");
+    let url = model_url(name)?;
+    let expected_digest = remote_sha256(&url)?;
+    let status = Command::new("curl")
+        .args([
+            "--fail",
+            "--location",
+            "--retry",
+            "4",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "900",
+            "--continue-at",
+            "-",
+            "--output",
+        ])
+        .arg(&partial)
+        .arg(&url)
+        .status()
+        .context("start model download with curl")?;
+    if !status.success() {
+        bail!("model download failed")
+    }
+    if partial.metadata()?.len() < minimum_size {
+        bail!("downloaded model is unexpectedly small")
+    }
+    let digest = sha256_file(&partial)?;
+    if digest != expected_digest {
+        let _ = fs::remove_file(&partial);
+        bail!("model checksum mismatch: expected {expected_digest}, got {digest}")
+    }
+    fs::rename(&partial, &destination).context("atomically install downloaded model")?;
+    fs::write(
+        destination.with_extension("bin.sha256"),
+        format!("{digest}\n"),
+    )?;
+    Ok(destination)
+}
+
+fn remote_sha256(url: &str) -> Result<String> {
+    let output = Command::new("curl")
+        .args([
+            "--silent",
+            "--show-error",
+            "--fail",
+            "--location",
+            "--head",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "60",
+            url,
+        ])
+        .output()
+        .context("request model metadata")?;
+    if !output.status.success() {
+        bail!("could not retrieve model checksum")
+    }
+    let headers = String::from_utf8_lossy(&output.stdout);
+    headers
+        .lines()
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.eq_ignore_ascii_case("x-linked-etag") {
+                let digest = value.trim().trim_matches('"');
+                (digest.len() == 64 && digest.chars().all(|c| c.is_ascii_hexdigit()))
+                    .then(|| digest.to_ascii_lowercase())
+            } else {
+                None
+            }
+        })
+        .next()
+        .context("model host did not provide a SHA-256 checksum")
+}
+
+pub fn sha256_file(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher)?;
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// One transcription request. The optional fields select a byte range of the
+/// capture file; when absent the whole file is transcribed. Absent fields keep
+/// new apps compatible with old workers and vice versa.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerRequest {
+    pub id: u64,
+    pub audio_path: PathBuf,
+    pub language: Option<String>,
+    /// 0-based chunk index within the session, echoed back in the response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk: Option<u32>,
+    /// Byte offset into `audio_path`; must be even (16-bit samples).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_length: Option<u64>,
+    /// Text recognised so far in this session, used to keep casing and
+    /// punctuation consistent across chunk boundaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_prompt: Option<String>,
+}
+
+impl WorkerRequest {
+    pub fn whole_file(id: u64, audio_path: PathBuf, language: Option<String>) -> Self {
+        Self {
+            id,
+            audio_path,
+            language,
+            chunk: None,
+            byte_offset: None,
+            byte_length: None,
+            initial_prompt: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerResponse {
+    pub id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk: Option<u32>,
+    pub ok: bool,
+    pub text: String,
+    pub error: Option<String>,
+}
+
+pub struct WorkerClient {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    backend: String,
+}
+
+impl WorkerClient {
+    pub fn spawn(worker: &Path, model: &Path) -> Result<Self> {
+        let mut command = Command::new(worker);
+        if worker
+            .file_name()
+            .is_some_and(|name| name == "flow-whisper-worker-gpu")
+        {
+            let existing = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+            let cuda_paths = [
+                "/usr/local/cuda/targets/x86_64-linux/lib",
+                "/usr/local/cuda/lib64",
+                "/usr/local/cuda-13.1/targets/x86_64-linux/lib",
+                "/usr/local/cuda-13/targets/x86_64-linux/lib",
+            ];
+            let mut paths = cuda_paths.join(":");
+            if !existing.is_empty() {
+                paths.push(':');
+                paths.push_str(&existing);
+            }
+            command.env("LD_LIBRARY_PATH", paths);
+        }
+        let mut child = command
+            .arg("--model")
+            .arg(model)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .with_context(|| format!("start inference worker at {}", worker.display()))?;
+        let stdin = child.stdin.take().context("worker stdin missing")?;
+        let stdout = BufReader::new(child.stdout.take().context("worker stdout missing")?);
+        let mut client = Self {
+            child,
+            stdin,
+            stdout,
+            backend: String::new(),
+        };
+        let ready = client
+            .read_response(Duration::from_secs(60))
+            .context("wait for inference worker startup")?;
+        if ready.id != 0 || !ready.ok || !ready.text.starts_with("ready:") {
+            bail!("inference worker did not complete its startup handshake")
+        }
+        client.backend = ready.text.trim_start_matches("ready:").to_owned();
+        Ok(client)
+    }
+
+    pub fn backend(&self) -> &str {
+        &self.backend
+    }
+
+    pub fn spawn_preferred(model: &Path) -> Result<Self> {
+        let mut failures = Vec::new();
+        for worker in sibling_workers()? {
+            match Self::spawn(&worker, model) {
+                Ok(client) => return Ok(client),
+                Err(error) => failures.push(format!("{}: {error:#}", worker.display())),
+            }
+        }
+        bail!("no inference backend could start: {}", failures.join("; "))
+    }
+
+    pub fn transcribe(&mut self, request: &WorkerRequest) -> Result<String> {
+        serde_json::to_writer(&mut self.stdin, request)?;
+        self.stdin.write_all(b"\n")?;
+        self.stdin.flush()?;
+        let response = self.read_response(Duration::from_secs(120))?;
+        if response.id != request.id || response.chunk != request.chunk {
+            bail!("inference worker returned a mismatched session")
+        }
+        if response.ok {
+            Ok(response.text)
+        } else {
+            bail!(response.error.unwrap_or_else(|| "inference failed".into()))
+        }
+    }
+
+    fn read_response(&mut self, timeout: Duration) -> Result<WorkerResponse> {
+        let mut descriptor = libc::pollfd {
+            fd: self.stdout.get_ref().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+        let ready = unsafe { libc::poll(&mut descriptor, 1, timeout_ms) };
+        if ready == 0 {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            bail!(
+                "inference worker timed out after {} seconds",
+                timeout.as_secs()
+            )
+        }
+        if ready < 0 {
+            bail!(
+                "wait for inference worker: {}",
+                std::io::Error::last_os_error()
+            )
+        }
+        let mut line = String::new();
+        if self.stdout.read_line(&mut line)? == 0 {
+            bail!("inference worker exited")
+        }
+        serde_json::from_str(&line).context("invalid inference worker response")
+    }
+}
+
+impl Drop for WorkerClient {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub fn sibling_worker() -> Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let candidate = exe
+        .parent()
+        .context("executable has no parent")?
+        .join("flow-whisper-worker");
+    if candidate.is_file() {
+        Ok(candidate)
+    } else {
+        bail!("flow-whisper-worker was not found beside the application")
+    }
+}
+
+pub fn sibling_workers() -> Result<Vec<PathBuf>> {
+    let exe = std::env::current_exe()?;
+    let directory = exe.parent().context("executable has no parent")?;
+    let cpu = directory.join("flow-whisper-worker");
+    let gpu = directory.join("flow-whisper-worker-gpu");
+    match std::env::var("FLOW_LINUX_ASR_BACKEND").as_deref() {
+        Ok("cpu") => Ok(vec![cpu]),
+        Ok("gpu") | Ok("cuda") | Ok("vulkan") => Ok(vec![gpu]),
+        Ok("auto") | Err(_) => {
+            let gpu_available = gpu.is_file()
+                && Command::new("nvidia-smi")
+                    .arg("-L")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|status| status.success());
+            let mut workers = Vec::new();
+            if gpu_available {
+                workers.push(gpu);
+            }
+            workers.push(cpu);
+            Ok(workers)
+        }
+        Ok(value) => bail!(
+            "invalid FLOW_LINUX_ASR_BACKEND '{value}'; expected auto, gpu, cuda, vulkan, or cpu"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_known_model_names_are_allowed() {
+        assert!(model_url("tiny.en").is_ok());
+        assert!(model_url("silero-vad").unwrap().contains("whisper-vad"));
+        assert!(model_url("../../secret").is_err());
+    }
+
+    #[test]
+    fn requests_without_ranges_stay_compatible() {
+        let request = WorkerRequest::whole_file(3, PathBuf::from("/tmp/a.raw"), None);
+        let json = serde_json::to_string(&request).unwrap();
+        assert!(!json.contains("byte_offset"));
+        let legacy: WorkerRequest =
+            serde_json::from_str(r#"{"id":3,"audio_path":"/tmp/a.raw","language":null}"#).unwrap();
+        assert_eq!(legacy.chunk, None);
+        let legacy: WorkerResponse =
+            serde_json::from_str(r#"{"id":3,"ok":true,"text":"hi","error":null}"#).unwrap();
+        assert_eq!(legacy.chunk, None);
+    }
+}

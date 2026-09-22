@@ -1,0 +1,108 @@
+# Flow Linux user guide
+
+## Install or upgrade
+
+From the project directory:
+
+```bash
+sudo apt install ./target/package/flow-linux_0.5.3_amd64.deb
+```
+
+The model is stored in your user account and is not bundled into the package. Install it once:
+
+```bash
+flowctl install-model small.en
+```
+
+Optionally install the small voice activity model as well. It trims silence before recognition, speeds up short dictations, and stops silent recordings from producing phantom words:
+
+```bash
+flowctl install-model silero-vad
+```
+
+`small.en` is the default Accurate profile. It is roughly 466 MB and gives materially better English recognition than the Fast `tiny.en` profile. The model download is verified against the checksum supplied by the model host. Flow works offline after installation.
+
+## First run
+
+1. Start **Flow Linux** from the application menu, or run `flowctl show`.
+2. A small dash appears at the bottom of the monitor containing your focused window.
+3. Right-click the dash or open **Flow Linux** from the application menu to open Settings. Choose the microphone nearest to you and select the Accurate model for the best recognition. Confirm automatic paste is enabled.
+4. Focus a text field. Hold the left mouse button on the dash while speaking, then release it. You can instead hold **Windows-logo key + Ctrl** and release either key. Linux calls the Windows-logo key `Super` internally.
+5. The dash expands into a live volume waveform while recording and a small pulsing indicator while transcribing. It then restores the original target window, pastes the cleaned text, and collapses.
+6. If insertion is unavailable, open settings and use **Copy last** to recover the transcript.
+
+Flow never presses Enter. It does not permanently save transcripts or recorded audio.
+
+The installed app starts automatically when you sign in. Use the **Quit** button in settings to stop it for the current session.
+
+## Add the GNOME shortcut
+
+Run this once after installing the package:
+
+```bash
+flowctl bind-gnome
+```
+
+This optional command adds Windows-logo key + `Shift+Space` as a hands-free toggle shortcut. Normal X11 hold-to-talk uses the **Windows-logo key + Ctrl** and does not require this command. Flow Linux must already be running.
+
+Normal shortcut workflow:
+
+1. Focus the application where the text belongs.
+2. Press Windows-logo key + `Shift+Space` to start recording.
+3. Speak.
+4. Press Windows-logo key + `Shift+Space` again to stop and transcribe.
+5. In manual mode, press `Ctrl+V`. In automatic mode, Flow attempts the paste for you.
+
+Change the key later in **GNOME Settings → Keyboard → Keyboard Shortcuts → Custom Shortcuts**.
+
+## KDE shortcut
+
+Open **System Settings → Shortcuts → Custom Shortcuts**, create a command shortcut, and use:
+
+```bash
+/usr/bin/flowctl toggle
+```
+
+Choose a key combination that is not already assigned. Flow Linux must be running.
+
+## Delivery modes
+
+**Manual mode** copies the completed transcript; you decide when and where to paste it. Enable it by turning off automatic delivery in Settings.
+
+**Automatic mode** copies the transcript and sends a paste shortcut to the application focused at delivery time. Test it in a disposable text editor first. Automatic delivery reports an attempt because arbitrary applications do not acknowledge receipt.
+
+Terminals should use manual mode. Review multiline text before pasting it into a shell.
+
+## Phrase replacements
+
+Enter the phrase Whisper commonly produces on the left and the desired literal text on the right, then press **Add**. Replacements run in order. Flow keeps the unmodified raw transcript for recovery.
+
+## Diagnostics and recovery
+
+Check this machine:
+
+```bash
+flowctl doctor
+```
+
+Useful controls:
+
+```bash
+flowctl status
+flowctl toggle
+flowctl cancel
+flowctl copy-last
+flowctl show
+```
+
+To test insertion without recording, focus a disposable editor and run:
+
+```bash
+flowctl test-insert "Flow Linux insertion test"
+```
+
+It waits three seconds before attempting the paste.
+
+`flowctl show` launches Flow Linux if it is not running and brings the existing window back when it is running. The status, recording, cancellation, and transcript commands require the app to be running.
+
+If no text appears, use **Copy last**, return to the destination, and paste manually. For poor recognition, first check that the waveform clearly reacts to speech, choose the microphone physically closest to you, and use the Accurate model. Fast uses less CPU but makes more recognition errors.
