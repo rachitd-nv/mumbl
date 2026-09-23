@@ -1348,6 +1348,7 @@ dependencies = [
  "mumbl-platform",
  "raw-window-handle",
  "serde_json",
+ "winit",
  "x11rb",
 ]
 
@@ -1362,6 +1363,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
 ]
 
 [[package]]
@@ -1370,6 +1372,7 @@ version = "0.5.3"
 dependencies = [
  "anyhow",
  "mumbl-platform",
+ "tempfile",
 ]
 
 [[package]]
@@ -1377,6 +1380,7 @@ name = "mumbl-core"
 version = "0.5.3"
 dependencies = [
  "serde",
+ "serde_json",
  "thiserror 2.0.20",
 ]
 

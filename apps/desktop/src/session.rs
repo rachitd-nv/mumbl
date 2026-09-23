@@ -26,13 +26,18 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Background transcription of the chunks committed during one recording.
-pub(crate) type ChunkPump = thread::JoinHandle<Result<Vec<SpokenPiece>>>;
+pub(crate) type ChunkPump = thread::JoinHandle<(Result<Vec<SpokenPiece>>, UserConfig)>;
 
 pub(crate) struct Shared {
+    /// Keeps start, stop and cancel from taking each other's recorder state.
+    pub(crate) session_gate: Mutex<()>,
     pub(crate) machine: Mutex<SessionMachine>,
     pub(crate) recorder: Mutex<Option<Recorder>>,
     pub(crate) pump: Mutex<Option<ChunkPump>>,
     pub(crate) worker: Mutex<Option<WorkerClient>>,
+    /// Serializes cancellation with the final clipboard and paste attempt.
+    pub(crate) delivery_gate: Mutex<()>,
+    pub(crate) last_snippet: Mutex<Option<(u64, PathBuf)>>,
     pub(crate) config: Mutex<UserConfig>,
     pub(crate) status: Mutex<String>,
     pub(crate) error: Mutex<Option<String>>,
@@ -55,10 +60,13 @@ impl Shared {
             "Ready. Install a model before first dictation."
         };
         Self {
+            session_gate: Mutex::new(()),
             machine: Mutex::new(SessionMachine::default()),
             recorder: Mutex::new(None),
             pump: Mutex::new(None),
             worker: Mutex::new(None),
+            delivery_gate: Mutex::new(()),
+            last_snippet: Mutex::new(latest_snippet().map(|path| (0, path))),
             config: Mutex::new(config),
             status: Mutex::new(initial_status.into()),
             error: Mutex::new(None),
@@ -88,6 +96,7 @@ impl Shared {
     }
 
     pub(crate) fn start_recording(self: &Arc<Self>) -> Result<()> {
+        let _session = lock(&self.session_gate);
         *lock(&self.focus_target) = mumbl_platform::focused_window();
         let id = lock(&self.machine).start()?;
         let config = lock(&self.config).clone();
@@ -103,7 +112,10 @@ impl Shared {
                 let shared = self.clone();
                 let pump = thread::Builder::new()
                     .name("mumbl-chunk-pump".into())
-                    .spawn(move || shared.pump_chunks(id, chunks, audio_path, &config))
+                    .spawn(move || {
+                        let pieces = shared.pump_chunks(id, chunks, audio_path, &config);
+                        (pieces, config)
+                    })
                     .context("start chunk transcription")?;
                 *lock(&self.pump) = Some(pump);
                 *lock(&self.recorder) = Some(recorder);
@@ -151,6 +163,9 @@ impl Shared {
                 byte_offset: Some(chunk.byte_offset),
                 byte_length: Some(chunk.byte_length),
                 initial_prompt: (!committed.is_empty()).then_some(committed),
+                clean_style_bias: config.text_cleanup.english
+                    && config.text_cleanup.remove_fillers
+                    && config.text_cleanup.experimental_prompt_bias,
             };
             let text = self.transcribe_with_worker(&model, &request)?;
             pieces.push(SpokenPiece {
@@ -173,13 +188,17 @@ impl Shared {
             Some(worker) => worker,
             None => worker_guard.insert(WorkerClient::spawn_preferred(model)?),
         };
-        match worker.transcribe(request) {
+        let is_current = || lock(&self.machine).id() == request.id;
+        match worker.transcribe_checked(request, is_current) {
             Ok(text) => Ok(text),
             Err(first) => {
                 *worker_guard = None;
+                if !is_current() {
+                    return Err(first);
+                }
                 let mut replacement = WorkerClient::spawn_preferred(model)?;
                 let retry = replacement
-                    .transcribe(request)
+                    .transcribe_checked(request, is_current)
                     .with_context(|| format!("inference retry after: {first:#}"))?;
                 *worker_guard = Some(replacement);
                 Ok(retry)
@@ -188,6 +207,7 @@ impl Shared {
     }
 
     pub(crate) fn stop_recording(self: &Arc<Self>) -> Result<()> {
+        let _session = lock(&self.session_gate);
         let recorder = lock(&self.recorder)
             .take()
             .context("there is no active recording")?;
@@ -205,24 +225,63 @@ impl Shared {
                 }
                 lock(&shared.machine).transition(id, SessionPhase::Transcribing)?;
                 shared.set_status("Transcribing locally…");
-                let config = lock(&shared.config).clone();
                 // The pump has been transcribing committed phrases during the
                 // recording; only the tail chunk is usually still outstanding.
-                let pieces = pump
+                let (pieces, config) = pump
                     .context("chunk transcription was not running")?
                     .join()
-                    .map_err(|_| anyhow::anyhow!("chunk transcription thread panicked"))??;
+                    .map_err(|_| anyhow::anyhow!("chunk transcription thread panicked"))?;
+                // Export outside the session lock so cancellation can advance
+                // the ID promptly. A cancelled export is removed before it is
+                // exposed as the latest snippet.
+                if config.save_audio_snippets {
+                    match save_snippet(&recording, id) {
+                        Ok(path) => {
+                            let machine = lock(&shared.machine);
+                            if machine.id() != id {
+                                drop(machine);
+                                let _ = fs::remove_file(&path);
+                                bail!("session was cancelled")
+                            }
+                            *lock(&shared.last_snippet) = Some((id, path));
+                        }
+                        Err(error) => shared.set_error(format!(
+                            "Could not save audio snippet: {error:#}. Transcription will continue."
+                        )),
+                    }
+                }
+                if lock(&shared.machine).id() != id {
+                    bail!("session was cancelled")
+                }
+                let pieces = pieces?;
                 // Keep the capture file alive until every chunk has been read.
                 drop(recording);
                 let raw = mumbl_core::join_pieces(&pieces);
                 if raw.trim().is_empty() {
                     return Err(NoSpeechDetected.into());
                 }
-                let transcript = lock(&shared.machine).finish(id, raw, &config.replacements)?;
+                let transcript = lock(&shared.machine).finish(
+                    id,
+                    raw,
+                    &config.replacements,
+                    &config.text_cleanup,
+                )?;
+                if transcript.cleaned.is_empty() {
+                    return Err(NoSpeechDetected.into());
+                }
                 shared.set_status("Transcript ready");
+                let _delivery = lock(&shared.delivery_gate);
+                let is_current = || lock(&shared.machine).id() == id;
+                if !is_current() {
+                    bail!("session was cancelled");
+                }
                 if config.automatic_delivery {
                     let target = lock(&shared.focus_target).take();
-                    match mumbl_platform::deliver_text_to(&transcript.cleaned, target.as_ref())? {
+                    match mumbl_platform::deliver_text_to_checked(
+                        &transcript.cleaned,
+                        target.as_ref(),
+                        is_current,
+                    )? {
                         mumbl_platform::DeliveryOutcome::Attempted => {
                             let mut machine = lock(&shared.machine);
                             machine.transition(id, SessionPhase::DeliveryAttempted)?;
@@ -239,10 +298,14 @@ impl Shared {
                         mumbl_platform::DeliveryOutcome::ManualRequired => shared.set_status(
                             "Automatic paste is unavailable here; the transcript is on the clipboard.",
                         ),
+                        mumbl_platform::DeliveryOutcome::Cancelled => {}
                     }
                 } else {
                     *lock(&shared.focus_target) = None;
                     mumbl_platform::copy_text(&transcript.cleaned)?;
+                    if !is_current() {
+                        bail!("session was cancelled");
+                    }
                     shared.set_status("Copied to the clipboard.");
                     shared.mark_dictated();
                 }
@@ -280,14 +343,41 @@ impl Shared {
     }
 
     pub(crate) fn cancel(&self) {
+        let _session = lock(&self.session_gate);
         self.mouse_release_pending.store(false, Ordering::SeqCst);
+        let cancelled_id = {
+            let mut machine = lock(&self.machine);
+            let active = matches!(
+                machine.phase(),
+                SessionPhase::Recording
+                    | SessionPhase::Finalizing
+                    | SessionPhase::Transcribing
+                    | SessionPhase::Transforming
+                    | SessionPhase::Ready
+            );
+            let id = machine.id();
+            machine.cancel();
+            active.then_some(id)
+        };
+        if let Some(id) = cancelled_id {
+            let mut snippet = lock(&self.last_snippet);
+            if snippet
+                .as_ref()
+                .is_some_and(|(snippet_id, _)| *snippet_id == id)
+                && let Some((_, path)) = snippet.take()
+            {
+                let _ = fs::remove_file(path);
+            }
+        }
         if let Some(recorder) = lock(&self.recorder).take() {
             recorder.cancel();
         }
         // The segmenter closes its channel on cancel, so the pump winds down on
         // its own; its result is discarded.
         drop(lock(&self.pump).take());
-        lock(&self.machine).cancel();
+        // An already committed paste can finish, but none may start after
+        // cancellation has returned to its caller.
+        let _delivery = lock(&self.delivery_gate);
         *lock(&self.focus_target) = None;
         self.set_status("Cancelled. Late results will be ignored.");
     }
@@ -319,8 +409,13 @@ impl Shared {
             if !model.is_file() {
                 return;
             }
-            let Ok(worker) = WorkerClient::spawn_preferred(&model) else {
-                return;
+            let worker = match WorkerClient::spawn_preferred(&model) {
+                Ok(worker) => worker,
+                Err(error) => {
+                    shared.set_error(format!("Could not load model: {error:#}"));
+                    shared.set_status("Model unavailable; open Models to repair it.");
+                    return;
+                }
             };
             let backend = worker.backend().to_owned();
             let mut current = lock(&shared.worker);
@@ -384,4 +479,42 @@ pub(crate) fn save_config(config: &UserConfig) -> Result<()> {
     fs::write(&temporary, serde_json::to_vec_pretty(config)?)?;
     fs::rename(temporary, path)?;
     Ok(())
+}
+
+fn save_snippet(recording: &mumbl_audio::Recording, id: u64) -> Result<PathBuf> {
+    let directory = mumbl_platform::snippets_dir();
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(&directory)
+        .context("create audio snippets directory")?;
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let path = directory.join(format!(
+        "snippet-{timestamp:020}-{}-{id}.wav",
+        std::process::id()
+    ));
+    recording.save_wav(&path)?;
+    Ok(path)
+}
+
+fn latest_snippet() -> Option<PathBuf> {
+    fs::read_dir(mumbl_platform::snippets_dir())
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_file()))
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().is_some_and(|ext| ext == "wav")
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("snippet-"))
+        })
+        .max()
 }

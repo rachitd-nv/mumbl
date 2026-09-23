@@ -102,10 +102,11 @@ pub(crate) mod theme {
     pub const FIELD_HOVER: Color32 = Color32::from_rgb(48, 52, 62);
     pub const TEXT: Color32 = Color32::from_rgb(230, 233, 238);
     pub const MUTED: Color32 = Color32::from_rgb(146, 152, 165);
-    pub const ACCENT: Color32 = Color32::from_rgb(103, 232, 170);
-    pub const ACCENT_INK: Color32 = Color32::from_rgb(12, 34, 26);
+    pub const ACCENT: Color32 = crate::palette::BRAND;
+    pub const ACCENT_TEXT: Color32 = crate::palette::BRAND_TEXT;
+    pub const ACCENT_INK: Color32 = crate::palette::ON_BRAND;
     pub const DANGER: Color32 = Color32::from_rgb(245, 83, 83);
-    pub const INFO: Color32 = Color32::from_rgb(126, 145, 255);
+    pub const INFO: Color32 = crate::palette::BRAND_TEXT;
     pub const WARN: Color32 = Color32::from_rgb(255, 176, 46);
 }
 
@@ -120,7 +121,7 @@ pub(crate) fn apply_settings_style(style: &mut egui::Style) {
     visuals.override_text_color = Some(theme::TEXT);
     visuals.selection.bg_fill = theme::ACCENT.gamma_multiply(0.35);
     visuals.selection.stroke = egui::Stroke::new(1.0, theme::ACCENT);
-    visuals.hyperlink_color = theme::ACCENT;
+    visuals.hyperlink_color = theme::ACCENT_TEXT;
     let radius = egui::CornerRadius::same(8);
     for widget in [
         &mut visuals.widgets.inactive,
@@ -288,18 +289,11 @@ impl MumblApp {
         }
     }
 
-    pub(crate) fn request_model(&self, profile: &mumbl_asr::ModelProfile, installed: bool) {
+    pub(crate) fn request_model(&self, profile: &mumbl_asr::ModelProfile) {
         let shared = self.shared.clone();
         let selected = profile.name.to_owned();
-        if installed {
-            if let Err(error) = shared.activate_model(&selected) {
-                shared.set_error(format!("select model: {error:#}"));
-            }
-        } else if !shared.model_installing.swap(true, Ordering::SeqCst) {
-            shared.set_status(format!(
-                "Downloading and verifying {selected} ({})…",
-                profile.approximate_size
-            ));
+        if !shared.model_installing.swap(true, Ordering::SeqCst) {
+            shared.set_status(format!("Checking or repairing {selected}…"));
             thread::spawn(move || {
                 match mumbl_asr::install_model(&selected)
                     .and_then(|_| shared.activate_model(&selected))
@@ -307,7 +301,7 @@ impl MumblApp {
                     Ok(()) => shared.set_status(format!("{selected} is installed and active.")),
                     Err(error) => {
                         shared.set_error(format!("{error:#}"));
-                        shared.set_status("Model download failed.");
+                        shared.set_status("Model check or repair failed.");
                     }
                 }
                 shared.model_installing.store(false, Ordering::SeqCst);

@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#315cbb"/>
-  <rect x="25" y="12" width="14" height="28" rx="7" fill="white"/>
-  <path d="M18 31a14 14 0 0 0 28 0M32 45v9M24 54h16" fill="none" stroke="white" stroke-width="5" stroke-linecap="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="180 180 900 900">
+  <title>Mumbl pebble</title>
+  <path fill="#4854e8" d="M524 314C652 314 775 377 879 465C954 528 995 596 995 676C995 775 962 855 887 895C825 929 726 939 625 939H506C417 939 346 922 306 877C270 836 261 771 261 698V641C261 535 280 449 340 382C383 335 449 314 524 314Z"/>
+  <rect x="509" y="714" width="236" height="50" rx="25" fill="#fff"/>
 </svg>

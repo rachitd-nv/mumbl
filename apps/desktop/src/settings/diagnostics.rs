@@ -175,7 +175,7 @@ impl MumblApp {
                         ui,
                         &command.name,
                         if command.available {
-                            theme::ACCENT
+                            theme::ACCENT_TEXT
                         } else {
                             theme::MUTED
                         },
@@ -183,7 +183,7 @@ impl MumblApp {
                 }
             });
             ui.add_space(4.0);
-            ui.label(muted("Green commands were found on PATH. xclip and xdotool drive paste on X11; wl-copy and wtype on Wayland.").size(12.5));
+            ui.label(muted("Highlighted commands were found on PATH. xclip and xdotool drive paste on X11; wl-copy and wtype on Wayland.").size(12.5));
         });
     }
 }

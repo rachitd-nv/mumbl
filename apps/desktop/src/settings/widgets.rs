@@ -190,11 +190,11 @@ pub(crate) fn status_mark(ui: &mut egui::Ui, ok: bool) {
 
 pub(crate) fn phase_presentation(phase: SessionPhase) -> (&'static str, egui::Color32) {
     match phase {
-        SessionPhase::Recording => ("Recording", theme::DANGER),
+        SessionPhase::Recording => ("Recording", theme::ACCENT_TEXT),
         SessionPhase::Finalizing | SessionPhase::Transcribing | SessionPhase::Transforming => {
             ("Processing", theme::INFO)
         }
-        SessionPhase::Ready | SessionPhase::DeliveryAttempted => ("Delivered", theme::ACCENT),
+        SessionPhase::Ready | SessionPhase::DeliveryAttempted => ("Delivered", theme::ACCENT_TEXT),
         SessionPhase::Error => ("Failed", theme::WARN),
         SessionPhase::Cancelled => ("Cancelled", theme::MUTED),
         SessionPhase::Idle => ("Idle", theme::MUTED),

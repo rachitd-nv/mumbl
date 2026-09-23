@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use std::{
     fs,
-    io::{Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -534,6 +534,43 @@ impl Recording {
     pub fn path(&self) -> &Path {
         &self.raw_path
     }
+
+    /// Export the exact captured PCM as a playable 16 kHz, mono, 16-bit WAV.
+    /// Publish atomically, never overwrite an existing snippet, and keep raw
+    /// capture ownership unchanged so recognition and Drop still work normally.
+    pub fn save_wav(&self, destination: &Path) -> Result<()> {
+        let mut source = fs::File::open(&self.raw_path).context("open recorded audio")?;
+        let length = source.metadata()?.len();
+        if length == 0 || length % 2 != 0 || length > u32::MAX as u64 - 36 {
+            bail!("recorded audio has an invalid PCM length")
+        }
+        let data_len = length as u32;
+        let parent = destination
+            .parent()
+            .context("snippet directory is missing")?;
+        let mut file = tempfile::NamedTempFile::new_in(parent).context("create snippet file")?;
+        file.write_all(b"RIFF")?;
+        file.write_all(&(36 + data_len).to_le_bytes())?;
+        file.write_all(b"WAVEfmt ")?;
+        file.write_all(&16_u32.to_le_bytes())?;
+        file.write_all(&1_u16.to_le_bytes())?; // PCM
+        file.write_all(&CHANNELS.to_le_bytes())?;
+        file.write_all(&SAMPLE_RATE.to_le_bytes())?;
+        file.write_all(&(SAMPLE_RATE * CHANNELS as u32 * 2).to_le_bytes())?;
+        file.write_all(&(CHANNELS * 2).to_le_bytes())?;
+        file.write_all(&16_u16.to_le_bytes())?;
+        file.write_all(b"data")?;
+        file.write_all(&data_len.to_le_bytes())?;
+        let copied = std::io::copy(&mut source, &mut file)?;
+        if copied != length {
+            bail!("recorded audio changed during export")
+        }
+        file.flush()?;
+        file.as_file().sync_all()?;
+        file.persist_noclobber(destination)
+            .context("publish audio snippet")?;
+        Ok(())
+    }
 }
 
 impl Drop for Recording {
@@ -545,6 +582,72 @@ impl Drop for Recording {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wav_export_preserves_samples_and_survives_recording_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw_path = dir.path().join("capture.raw");
+        let samples = [-32768_i16, -1024, 0, 1024, 32767]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect::<Vec<_>>();
+        fs::write(&raw_path, &samples).unwrap();
+        let recording = Recording {
+            raw_path: raw_path.clone(),
+            duration: Duration::from_millis(1),
+            bytes: samples.len() as u64,
+        };
+        let wav_path = dir.path().join("snippet.wav");
+        recording.save_wav(&wav_path).unwrap();
+        let wav = fs::read(&wav_path).unwrap();
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(
+            u32::from_le_bytes(wav[4..8].try_into().unwrap()),
+            36 + samples.len() as u32
+        );
+        assert_eq!(&wav[8..16], b"WAVEfmt ");
+        assert_eq!(u16::from_le_bytes(wav[20..22].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16000);
+        assert_eq!(u32::from_le_bytes(wav[28..32].try_into().unwrap()), 32000);
+        assert_eq!(u16::from_le_bytes(wav[32..34].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(wav[34..36].try_into().unwrap()), 16);
+        assert_eq!(&wav[36..40], b"data");
+        assert_eq!(
+            u32::from_le_bytes(wav[40..44].try_into().unwrap()),
+            samples.len() as u32
+        );
+        assert_eq!(&wav[44..], samples);
+        assert!(recording.save_wav(&wav_path).is_err());
+        assert_eq!(fs::read(&wav_path).unwrap(), wav);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&wav_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        drop(recording);
+        assert!(!raw_path.exists());
+        assert!(wav_path.exists());
+    }
+
+    #[test]
+    fn failed_export_leaves_no_partial_snippet() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw_path = dir.path().join("capture.raw");
+        fs::write(&raw_path, [1, 2, 3]).unwrap();
+        let recording = Recording {
+            raw_path,
+            duration: Duration::from_millis(1),
+            bytes: 3,
+        };
+        let destination = dir.path().join("snippet.wav");
+        assert!(recording.save_wav(&destination).is_err());
+        assert!(!destination.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     fn tone(ms: i64, amplitude: f32) -> Vec<u8> {
         let samples = (ms as u64 * BYTES_PER_MS / 2) as usize;

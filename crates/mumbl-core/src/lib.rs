@@ -1,5 +1,7 @@
+mod text;
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
+pub use text::{TextCleanupOptions, clean_text, clean_text_with_options};
 use thiserror::Error;
 
 pub const MAX_RECORDING_SECONDS: u64 = 120;
@@ -40,8 +42,13 @@ pub struct UserConfig {
     /// Transcribe committed phrases while the recording is still in progress.
     #[serde(default = "default_true")]
     pub streaming: bool,
+    /// Retain completed dictations as local WAV files for troubleshooting.
+    #[serde(default)]
+    pub save_audio_snippets: bool,
     #[serde(default)]
     pub replacements: Vec<Replacement>,
+    #[serde(default)]
+    pub text_cleanup: TextCleanupOptions,
     /// Set after the first successful dictation; Settings then collapses the
     /// tutorial by default.
     #[serde(default)]
@@ -59,7 +66,9 @@ impl Default for UserConfig {
             model: "large-v3-turbo-q5_0".into(),
             automatic_delivery: true,
             streaming: true,
+            save_audio_snippets: false,
             replacements: Vec::new(),
+            text_cleanup: TextCleanupOptions::default(),
             has_dictated: false,
         }
     }
@@ -150,11 +159,12 @@ impl SessionMachine {
         id: u64,
         raw: String,
         replacements: &[Replacement],
+        options: &TextCleanupOptions,
     ) -> Result<Transcript, SessionError> {
         self.transition(id, SessionPhase::Transforming)?;
         let transcript = Transcript {
             session_id: id,
-            cleaned: clean_text(&raw, replacements),
+            cleaned: clean_text_with_options(&raw, replacements, options),
             raw,
         };
         self.last = Some(transcript.clone());
@@ -248,40 +258,6 @@ pub fn join_pieces(pieces: &[SpokenPiece]) -> String {
         }
         text.push_str(&normalised);
         previous_end = Some(piece.end_ms);
-    }
-    text
-}
-
-pub fn clean_text(input: &str, replacements: &[Replacement]) -> String {
-    let mut output = input
-        .split("\n\n")
-        .map(|paragraph| paragraph.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|paragraph| !paragraph.is_empty())
-        .map(format_sentence)
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    for replacement in replacements {
-        if !replacement.from.is_empty() {
-            output = output.replace(&replacement.from, &replacement.to);
-        }
-    }
-    output.trim().to_string()
-}
-
-fn format_sentence(mut text: String) -> String {
-    if let Some((index, first)) = text
-        .char_indices()
-        .find(|(_, character)| character.is_alphabetic())
-    {
-        let uppercase = first.to_uppercase().to_string();
-        text.replace_range(index..index + first.len_utf8(), &uppercase);
-    }
-    if text
-        .chars()
-        .next_back()
-        .is_some_and(|character| character.is_alphanumeric())
-    {
-        text.push('.');
     }
     text
 }

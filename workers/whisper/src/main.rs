@@ -266,22 +266,44 @@ fn transcribe(engine: &mut Engine, request: &WorkerRequest) -> Result<String> {
     if let Some(language) = request.language.as_deref() {
         params.set_language(Some(language));
     }
+    // Budget actual tokens. Keep the style example and the newest raw context;
+    // do not let character-based truncation silently discard the style example.
+    // whisper.cpp reserves one slot for the previous-context marker.
+    let budget = (engine.ctx.n_text_ctx() as usize / 2)
+        .min(224)
+        .saturating_sub(1);
+    let style = if request.clean_style_bias {
+        "Hello. I would like to share an update. The meeting starts this afternoon. "
+    } else {
+        ""
+    };
+    let mut prompt_tokens = engine
+        .ctx
+        .tokenize(style, 256)
+        .context("tokenize style prompt")?;
+    prompt_tokens.truncate(budget);
     if let Some(prompt) = request
         .initial_prompt
         .as_deref()
-        .map(str::trim)
-        .filter(|prompt| !prompt.is_empty())
+        .filter(|p| !p.trim().is_empty())
     {
-        // Whisper keeps the last ~224 tokens of the prompt; pass the tail.
+        // A bounded suffix avoids tokenizing an entire long recording repeatedly.
         let tail: String = prompt
             .chars()
             .rev()
-            .take(600)
+            .take(2048)
             .collect::<Vec<_>>()
             .into_iter()
             .rev()
             .collect();
-        params.set_initial_prompt(&tail);
+        let context = engine
+            .ctx
+            .tokenize(&tail, 8193)
+            .context("tokenize transcript context")?;
+        append_recent_context(&mut prompt_tokens, &context, budget);
+    }
+    if !prompt_tokens.is_empty() {
+        params.set_tokens(&prompt_tokens);
     }
     engine
         .state
@@ -312,4 +334,31 @@ fn write_response(response: &WorkerResponse) -> Result<()> {
     stdout.write_all(b"\n")?;
     stdout.flush()?;
     Ok(())
+}
+
+/// Preserve the style prefix and retain only the newest continuity tokens.
+fn append_recent_context(prompt: &mut Vec<i32>, context: &[i32], budget: usize) {
+    prompt.truncate(budget);
+    let keep = budget.saturating_sub(prompt.len()).min(context.len());
+    prompt.extend_from_slice(&context[context.len() - keep..]);
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+    #[test]
+    fn long_context_keeps_style_and_recent_words() {
+        let mut prompt = vec![1000, 1001];
+        let context: Vec<i32> = (0..1000).collect();
+        append_recent_context(&mut prompt, &context, 223);
+        assert_eq!(prompt.len(), 223);
+        assert_eq!(&prompt[..2], &[1000, 1001]);
+        assert_eq!(&prompt[2..], &context[779..]);
+        let mut no_style = Vec::new();
+        append_recent_context(&mut no_style, &context, 223);
+        assert_eq!(no_style, context[777..]);
+        let mut first_chunk = vec![1000, 1001];
+        append_recent_context(&mut first_chunk, &[], 223);
+        assert_eq!(first_chunk, vec![1000, 1001]);
+    }
 }

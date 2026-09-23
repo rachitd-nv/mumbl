@@ -2,11 +2,11 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
-    io::Write,
+    io::{Read, Seek, SeekFrom, Write},
     path::PathBuf,
     process::{Command, Stdio},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,6 +57,12 @@ pub fn model_dir() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("mumbl/models")
+}
+
+pub fn snippets_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("mumbl/snippets")
 }
 
 pub fn config_path() -> PathBuf {
@@ -177,6 +183,7 @@ pub fn default_audio_source_name() -> Option<String> {
 pub enum DeliveryOutcome {
     Attempted,
     ManualRequired,
+    Cancelled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,23 +255,48 @@ pub fn copy_text(text: &str) -> Result<()> {
     } else {
         bail!("no supported clipboard command found")
     };
+    copy_with_command(command, text)
+}
+
+fn copy_with_command(command: &str, text: &str) -> Result<()> {
+    // A clipboard owner may fork and retain stderr indefinitely. A temporary
+    // file lets us inspect failures without waiting for inherited pipe EOF.
+    let mut stderr_file = tempfile::tempfile()?;
     let mut child = if command == "xclip" {
         Command::new(command)
             .args(["-selection", "clipboard"])
             .stdin(Stdio::piped())
+            .stderr(Stdio::from(stderr_file.try_clone()?))
             .spawn()?
     } else {
-        Command::new(command).stdin(Stdio::piped()).spawn()?
+        Command::new(command)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::from(stderr_file.try_clone()?))
+            .spawn()?
     };
     child
         .stdin
         .take()
         .context("clipboard stdin unavailable")?
         .write_all(text.as_bytes())?;
-    if command == "xclip" {
-        child.wait()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let mut stderr = String::new();
+            if !status.success() {
+                stderr_file.seek(SeekFrom::Start(0))?;
+                stderr_file.take(4096).read_to_string(&mut stderr)?;
+                bail!("{command} failed: {}", stderr.trim());
+            }
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("{command} did not confirm clipboard ownership within 5 seconds");
+        }
+        thread::sleep(Duration::from_millis(10));
     }
-    Ok(())
 }
 
 pub fn deliver_text(text: &str) -> Result<DeliveryOutcome> {
@@ -272,8 +304,23 @@ pub fn deliver_text(text: &str) -> Result<DeliveryOutcome> {
 }
 
 pub fn deliver_text_to(text: &str, target: Option<&FocusTarget>) -> Result<DeliveryOutcome> {
+    deliver_text_to_checked(text, target, || true)
+}
+
+/// The caller checks its session before clipboard and keyboard side effects.
+pub fn deliver_text_to_checked(
+    text: &str,
+    target: Option<&FocusTarget>,
+    is_current: impl Fn() -> bool,
+) -> Result<DeliveryOutcome> {
+    if !is_current() {
+        return Ok(DeliveryOutcome::Cancelled);
+    }
     copy_text(text)?;
     thread::sleep(Duration::from_millis(80));
+    if !is_current() {
+        return Ok(DeliveryOutcome::Cancelled);
+    }
     let session = env::var("XDG_SESSION_TYPE").unwrap_or_default();
     let status = if session == "x11" && command_exists("xdotool") {
         if let Some(target) = target {
@@ -284,10 +331,16 @@ pub fn deliver_text_to(text: &str, target: Option<&FocusTarget>) -> Result<Deliv
                 return Ok(DeliveryOutcome::ManualRequired);
             }
         }
+        if !is_current() {
+            return Ok(DeliveryOutcome::Cancelled);
+        }
         Command::new("xdotool")
             .args(["key", "--clearmodifiers", "ctrl+v"])
             .status()?
     } else if session == "wayland" && command_exists("wtype") {
+        if !is_current() {
+            return Ok(DeliveryOutcome::Cancelled);
+        }
         Command::new("wtype")
             .args(["-M", "ctrl", "v", "-m", "ctrl"])
             .status()?
@@ -301,8 +354,17 @@ pub fn deliver_text_to(text: &str, target: Option<&FocusTarget>) -> Result<Deliv
     }
 }
 
+/// Whether an X server (native or XWayland) is reachable from this process.
+///
+/// `XDG_SESSION_TYPE` says what the login session is, not what the overlay
+/// window can use. GNOME and KDE Wayland sessions still export `DISPLAY` for
+/// XWayland, and that is enough for `xrandr`/`xdotool` to place the overlay.
+pub fn x_display_available() -> bool {
+    env::var("DISPLAY").is_ok_and(|display| !display.is_empty())
+}
+
 pub fn active_monitor() -> Option<MonitorRect> {
-    if env::var("XDG_SESSION_TYPE").ok().as_deref() != Some("x11") {
+    if !x_display_available() || !command_exists("xrandr") {
         return None;
     }
     let active = focused_window()
@@ -330,7 +392,7 @@ pub fn active_monitor() -> Option<MonitorRect> {
 }
 
 pub fn position_overlay(monitor: MonitorRect) {
-    if !command_exists("xdotool") {
+    if !x_display_available() || !command_exists("xdotool") {
         return;
     }
     let pid = std::process::id().to_string();
@@ -431,5 +493,28 @@ mod tests {
             .expect("monitor geometry");
         assert_eq!(monitor.x, -1920);
         assert_eq!(monitor.y, 0);
+    }
+
+    #[test]
+    fn clipboard_helper_failure_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("failing-copy");
+        fs::write(
+            &helper,
+            b"#!/bin/sh\ncat >/dev/null\necho clipboard-denied >&2\nexit 7\n",
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let error = copy_with_command(helper.to_str().unwrap(), "hello").unwrap_err();
+        assert!(error.to_string().contains("clipboard-denied"));
+    }
+
+    #[test]
+    fn cancelled_delivery_does_not_touch_clipboard() {
+        assert_eq!(
+            deliver_text_to_checked("private text", None, || false).unwrap(),
+            DeliveryOutcome::Cancelled
+        );
     }
 }

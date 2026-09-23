@@ -119,6 +119,14 @@ impl MumblApp {
         });
         ui.add_space(14.0);
 
+        if lock(&self.shared.last_snippet).is_some() {
+            card(ui, |ui| {
+                card_title(ui, "Latest audio snippet");
+                self.audio_snippet_controls(ui);
+            });
+            ui.add_space(14.0);
+        }
+
         let has_dictated = lock(&self.shared.config).has_dictated;
         card(ui, |ui| {
             egui::CollapsingHeader::new(egui::RichText::new("How to dictate").size(16.5).strong())

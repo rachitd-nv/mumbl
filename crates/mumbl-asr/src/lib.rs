@@ -3,11 +3,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{Read, Write},
     os::fd::AsRawFd,
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub const DEFAULT_MODEL: &str = "large-v3-turbo-q5_0";
@@ -153,25 +153,25 @@ pub fn model_url(name: &str) -> Result<String> {
 
 pub fn install_model(name: &str) -> Result<PathBuf> {
     let name = canonical_model_name(name);
+    let url = model_url(name)?;
     let minimum_size = minimum_model_size(name);
     let destination = model_path(name);
-    if destination.is_file() && destination.metadata()?.len() > minimum_size {
-        let checksum_path = destination.with_extension("bin.sha256");
-        if checksum_path.is_file() {
-            let expected = fs::read_to_string(&checksum_path)?
-                .trim()
-                .to_ascii_lowercase();
-            let actual = sha256_file(&destination)?;
-            if expected != actual {
-                bail!("installed model checksum mismatch; remove it and install again")
-            }
-        }
+    if verify_model_path(&destination, minimum_size).is_ok() {
         return Ok(destination);
     }
     fs::create_dir_all(mumbl_platform::model_dir())?;
     let partial = destination.with_extension("bin.partial");
-    let url = model_url(name)?;
     let expected_digest = remote_sha256(&url)?;
+    if destination.is_file()
+        && destination.metadata()?.len() >= minimum_size
+        && sha256_file(&destination)? == expected_digest
+    {
+        fs::write(
+            destination.with_extension("bin.sha256"),
+            format!("{expected_digest}\n"),
+        )?;
+        return Ok(destination);
+    }
     let status = Command::new("curl")
         .args([
             "--fail",
@@ -207,6 +207,40 @@ pub fn install_model(name: &str) -> Result<PathBuf> {
         format!("{digest}\n"),
     )?;
     Ok(destination)
+}
+
+/// A model is usable only when its recorded digest matches the actual file.
+pub fn verify_installed_model(name: &str) -> Result<PathBuf> {
+    model_url(name)?;
+    let path = model_path(name);
+    verify_model_path(&path, minimum_model_size(name))?;
+    Ok(path)
+}
+
+fn verify_model_path(path: &Path, minimum_size: u64) -> Result<()> {
+    if fs::metadata(path)?.len() < minimum_size {
+        bail!("model file is unexpectedly small")
+    }
+    let checksum_path = path.with_extension("bin.sha256");
+    let expected = fs::read_to_string(&checksum_path)
+        .with_context(|| {
+            format!(
+                "missing model checksum at {}; use Repair in Settings",
+                checksum_path.display()
+            )
+        })?
+        .trim()
+        .to_ascii_lowercase();
+    if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!(
+            "invalid model checksum at {}; use Repair in Settings",
+            checksum_path.display()
+        )
+    }
+    if sha256_file(path)? != expected {
+        bail!("installed model checksum mismatch; use Repair in Settings")
+    }
+    Ok(())
 }
 
 fn remote_sha256(url: &str) -> Result<String> {
@@ -293,6 +327,9 @@ pub struct WorkerRequest {
     /// punctuation consistent across chunk boundaries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_prompt: Option<String>,
+    /// Opt-in experiment, separate from deterministic post-processing.
+    #[serde(default)]
+    pub clean_style_bias: bool,
 }
 
 impl WorkerRequest {
@@ -305,6 +342,7 @@ impl WorkerRequest {
             byte_offset: None,
             byte_length: None,
             initial_prompt: None,
+            clean_style_bias: false,
         }
     }
 }
@@ -322,7 +360,7 @@ pub struct WorkerResponse {
 pub struct WorkerClient {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    stdout: ChildStdout,
     backend: String,
 }
 
@@ -356,7 +394,7 @@ impl WorkerClient {
             .spawn()
             .with_context(|| format!("start inference worker at {}", worker.display()))?;
         let stdin = child.stdin.take().context("worker stdin missing")?;
-        let stdout = BufReader::new(child.stdout.take().context("worker stdout missing")?);
+        let stdout = child.stdout.take().context("worker stdout missing")?;
         let mut client = Self {
             child,
             stdin,
@@ -378,6 +416,7 @@ impl WorkerClient {
     }
 
     pub fn spawn_preferred(model: &Path) -> Result<Self> {
+        verify_model_path(model, 500_000)?;
         let mut failures = Vec::new();
         for worker in sibling_workers()? {
             match Self::spawn(&worker, model) {
@@ -389,10 +428,18 @@ impl WorkerClient {
     }
 
     pub fn transcribe(&mut self, request: &WorkerRequest) -> Result<String> {
+        self.transcribe_checked(request, || true)
+    }
+
+    pub fn transcribe_checked(
+        &mut self,
+        request: &WorkerRequest,
+        is_current: impl Fn() -> bool,
+    ) -> Result<String> {
         serde_json::to_writer(&mut self.stdin, request)?;
         self.stdin.write_all(b"\n")?;
         self.stdin.flush()?;
-        let response = self.read_response(Duration::from_secs(120))?;
+        let response = self.read_response_checked(Duration::from_secs(120), is_current)?;
         if response.id != request.id || response.chunk != request.chunk {
             bail!("inference worker returned a mismatched session")
         }
@@ -404,34 +451,74 @@ impl WorkerClient {
     }
 
     fn read_response(&mut self, timeout: Duration) -> Result<WorkerResponse> {
-        let mut descriptor = libc::pollfd {
-            fd: self.stdout.get_ref().as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
-        let ready = unsafe { libc::poll(&mut descriptor, 1, timeout_ms) };
-        if ready == 0 {
+        self.read_response_checked(timeout, || true)
+    }
+
+    fn read_response_checked(
+        &mut self,
+        timeout: Duration,
+        is_current: impl Fn() -> bool,
+    ) -> Result<WorkerResponse> {
+        let result = read_response_line(&mut self.stdout, timeout, is_current);
+        if result.is_err() {
             let _ = self.child.kill();
             let _ = self.child.wait();
+        }
+        serde_json::from_str(&result?).context("invalid inference worker response")
+    }
+}
+
+fn read_response_line(
+    reader: &mut impl ReadAndFd,
+    timeout: Duration,
+    is_current: impl Fn() -> bool,
+) -> Result<String> {
+    let deadline = Instant::now() + timeout;
+    let mut line = Vec::new();
+    loop {
+        if !is_current() {
+            bail!("inference request was cancelled")
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             bail!(
                 "inference worker timed out after {} seconds",
                 timeout.as_secs()
             )
         }
-        if ready < 0 {
-            bail!(
-                "wait for inference worker: {}",
-                std::io::Error::last_os_error()
-            )
+        let mut descriptor = libc::pollfd {
+            fd: reader.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let timeout_ms = remaining.as_millis().clamp(1, 100) as i32;
+        let ready = unsafe { libc::poll(&mut descriptor, 1, timeout_ms) };
+        if ready == 0 {
+            continue;
         }
-        let mut line = String::new();
-        if self.stdout.read_line(&mut line)? == 0 {
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error).context("wait for inference worker");
+        }
+        let mut byte = [0_u8; 1];
+        if reader.read(&mut byte)? == 0 {
             bail!("inference worker exited")
         }
-        serde_json::from_str(&line).context("invalid inference worker response")
+        line.push(byte[0]);
+        if line.len() > 1024 * 1024 {
+            bail!("inference worker response exceeded 1 MiB")
+        }
+        if byte[0] == b'\n' {
+            return String::from_utf8(line).context("inference worker response was not UTF-8");
+        }
     }
 }
+
+trait ReadAndFd: Read + AsRawFd {}
+impl<T: Read + AsRawFd> ReadAndFd for T {}
 
 impl Drop for WorkerClient {
     fn drop(&mut self) {
@@ -517,8 +604,42 @@ mod tests {
         let legacy: WorkerRequest =
             serde_json::from_str(r#"{"id":3,"audio_path":"/tmp/a.raw","language":null}"#).unwrap();
         assert_eq!(legacy.chunk, None);
+        assert!(!legacy.clean_style_bias);
+        assert!(!request.clean_style_bias);
         let legacy: WorkerResponse =
             serde_json::from_str(r#"{"id":3,"ok":true,"text":"hi","error":null}"#).unwrap();
         assert_eq!(legacy.chunk, None);
+    }
+
+    #[test]
+    fn installed_model_requires_matching_checksum() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("ggml-test.bin");
+        fs::write(&model, [1_u8, 2, 3, 4]).unwrap();
+        assert!(verify_model_path(&model, 4).is_err());
+        fs::write(
+            model.with_extension("bin.sha256"),
+            sha256_file(&model).unwrap(),
+        )
+        .unwrap();
+        assert!(verify_model_path(&model, 4).is_ok());
+        fs::write(&model, [1_u8, 2, 3, 5]).unwrap();
+        assert!(verify_model_path(&model, 4).is_err());
+    }
+
+    #[test]
+    fn partial_worker_line_respects_deadline() {
+        use std::os::unix::net::UnixStream;
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        writer.write_all(b"{\"id\":1").unwrap();
+        let error =
+            read_response_line(&mut reader, Duration::from_millis(40), || true).unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        assert!(
+            read_response_line(&mut reader, Duration::from_secs(1), || false)
+                .unwrap_err()
+                .to_string()
+                .contains("cancelled")
+        );
     }
 }

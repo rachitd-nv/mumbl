@@ -56,6 +56,23 @@ impl MumblApp {
         ui.add_space(14.0);
 
         card(ui, |ui| {
+            card_title(ui, "Audio snippets");
+            let mut config = lock(&self.shared.config).clone();
+            if setting_row(
+                ui,
+                "Save audio snippets",
+                "Keep a local WAV of each completed dictation, even if recognition fails. Applies to new recordings; cancelled recordings are discarded.",
+                |ui| toggle(ui, &mut config.save_audio_snippets),
+            ) {
+                *lock(&self.shared.config) = config.clone();
+                self.save_config_or_report(&config);
+            }
+            ui.add(egui::Label::new(muted("Saved audio stays on this device until you delete or share it. Turning this off does not delete existing snippets.")).wrap());
+            self.audio_snippet_controls(ui);
+        });
+        ui.add_space(14.0);
+
+        card(ui, |ui| {
             card_title(ui, "Recognition timing");
             let mut config = lock(&self.shared.config).clone();
             let changed = setting_row(
@@ -73,7 +90,7 @@ impl MumblApp {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Voice activity detection").size(14.5));
                 if vad {
-                    chip(ui, "Installed", theme::ACCENT);
+                    chip(ui, "Installed", theme::ACCENT_TEXT);
                 } else {
                     chip(ui, "Not installed", theme::WARN);
                 }
@@ -101,5 +118,73 @@ impl MumblApp {
                 });
             }
         });
+    }
+
+    pub(crate) fn audio_snippet_controls(&self, ui: &mut egui::Ui) {
+        let latest = lock(&self.shared.last_snippet)
+            .clone()
+            .map(|(_, path)| path)
+            .filter(|path| path.is_file());
+        let directory = mumbl_platform::snippets_dir();
+        ui.add_space(6.0);
+        ui.add(egui::Label::new(muted(directory.display().to_string()).size(12.0)).wrap());
+        if let Some(path) = latest.as_ref() {
+            ui.add(
+                egui::Label::new(muted(format!(
+                    "Latest: {}",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                )))
+                .wrap(),
+            );
+        } else {
+            ui.label(muted("No saved audio snippet yet."));
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(latest.is_some(), egui::Button::new("Open latest snippet"))
+                .clicked()
+            {
+                self.open_audio_path(latest.as_ref().unwrap());
+            }
+            if ui
+                .add_enabled(latest.is_some(), egui::Button::new("Copy file path"))
+                .clicked()
+            {
+                ui.ctx()
+                    .copy_text(latest.as_ref().unwrap().display().to_string());
+            }
+            if ui
+                .add_enabled(
+                    directory.is_dir(),
+                    egui::Button::new("Open snippets folder"),
+                )
+                .clicked()
+            {
+                self.open_audio_path(&directory);
+            }
+        });
+    }
+
+    fn open_audio_path(&self, path: &std::path::Path) {
+        match std::process::Command::new("xdg-open")
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                let shared = self.shared.clone();
+                std::thread::spawn(move || {
+                    match child.wait() {
+                        Ok(status) if status.success() => {},
+                        _ => shared.set_error("Could not open the audio snippet or folder. Use Copy file path to locate it manually."),
+                    }
+                });
+            }
+            Err(error) => self
+                .shared
+                .set_error(format!("Could not open audio snippets: {error}")),
+        }
     }
 }

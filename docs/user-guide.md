@@ -73,6 +73,29 @@ Choose a key combination that is not already assigned. Mumbl must be running.
 
 Terminals should use manual mode. Review multiline text before pasting it into a shell.
 
+## Save an audio snippet
+
+Enable **Settings → Audio → Save audio snippets**, then dictate normally. Each completed recording is saved as a playable WAV containing the original microphone audio, before trimming or text cleanup. This also saves recordings whose transcription fails. Cancelled recordings and taps too short to capture usable audio are discarded.
+
+Use **Open latest snippet**, **Copy file path**, or **Open snippets folder** in Audio settings or Overview to find the recording and attach it for troubleshooting. Files are saved under `~/.local/share/mumbl/snippets` (or your XDG data directory), with unique filenames. WAV files are mono, 16 kHz, 16-bit PCM, roughly 32 KB per second.
+
+Saving is off by default and the switch applies when you start a recording. Files remain local until you choose to share them. Turning saving off stops new exports; use the snippets folder to delete saved files when you no longer need them. This cannot recover audio from earlier dictations made with saving disabled.
+
+## Text cleanup
+
+Open **Settings → Text → Text cleanup**. Settings are captured when recording starts; changes apply to the next recording. Cleanup runs locally after the recognized chunks have been joined, with no additional model or download. The raw transcript remains available alongside the cleaned result.
+
+**Smart punctuation** is on by default. It collapses extra spaces, fixes ordinary punctuation spacing, capitalizes sentence starts, and adds terminal periods. It preserves single line breaks and paragraphs and avoids rewriting addresses, decimals, and common abbreviations.
+
+**English cleanup** is on by default. Disable it for dictation where English-specific rules are unwanted. It does not force the recognition language:
+
+- **Remove fillers** is enabled within English cleanup. It removes `um`, `uh`, comma-delimited `like`, and clearly delimited uses of `you know`, `basically`, and `sort of`. It preserves `I like it`, `Do you know the answer?`, and `a sort of bird`. Filler-only recordings insert nothing and leave the clipboard unchanged.
+- **Spoken commands** is on by default. `new line`, `new paragraph`, `comma`, and `period` become their corresponding characters. For example, `hello comma world period new paragraph next thought` becomes two paragraphs: “Hello, world.” and “Next thought.” These phrases are reserved whenever the switch is enabled; say `literal period` or `literal new line` to insert the words. Quoted mentions are preserved. Command-only dictation can insert just a line break or punctuation mark.
+- **Numbers and dates** is on by default. Examples: `three pm` → `3pm`, `three thirty pm` → `3:30pm`, `twenty three items` → `23 items`, and `September twenty second` → `September 22`. Quantities are limited to 0–99 with common units such as items, people, minutes, hours, days, pages, files, meters, and miles. Calendar days must be digits or ordinal words. Explicit numeric years are retained and invalid dates remain unchanged. Relative dates, ambiguous numeric dates, larger numbers, fractions, currencies, and spoken years are left alone.
+- **Experimental clean speech bias** is off by default and requires English filler removal. It supplies a short clean-style example alongside recent raw transcript context to Whisper. It is not a guarantee of filler suppression and has not yet been validated against a recorded-speech corpus.
+
+Phrase replacements run last, in the order listed. Their output is not interpreted again as fillers or commands. Cleanup runs once per recording; literal command escapes are likewise interpreted only once.
+
 ## Phrase replacements
 
 Enter the phrase Whisper commonly produces on the left and the desired literal text on the right, then press **Add**. Replacements run in order. Mumbl keeps the unmodified raw transcript for recovery.

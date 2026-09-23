@@ -27,7 +27,7 @@ This file separates observed results from intended support. A blank or proposed 
 - Debian package structure and runtime linked-library resolution: passed
 - Actual spoken microphone-to-text quality: pending a human interactive test
 - Full application paste matrix: pending 200-attempt certification runs
-- GNOME Wayland: untested on this host
+- GNOME Wayland: overlay runs through XWayland so it keeps its bottom-centre placement and dock hints (verified 2026-09-22); paste and hold-to-talk still need the Wayland paths
 - KDE Plasma Wayland: untested on this host
 
 ## Certification matrix

@@ -66,6 +66,7 @@ chmod 0644 "$applications_dir/io.mumbl.Mumbl.desktop"
 sed "s|@EXEC@|$bin_dir/mumbl|g" "$project_dir/packaging/io.mumbl.Mumbl-autostart.desktop.in" > "$autostart_dir/io.mumbl.Mumbl.desktop"
 chmod 0644 "$autostart_dir/io.mumbl.Mumbl.desktop"
 install -m 0644 "$project_dir/packaging/io.mumbl.Mumbl.svg" "$icons_dir/io.mumbl.Mumbl.svg"
+command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor" || true
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$applications_dir" || true
 
 # Both downloads are skipped when the model is already installed and intact.

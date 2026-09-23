@@ -19,6 +19,35 @@ impl MumblApp {
         ui.add_space(14.0);
 
         card(ui, |ui| {
+            card_title(ui, "Text cleanup");
+            let mut config = lock(&self.shared.config).clone();
+            let options = &mut config.text_cleanup;
+            let mut changed = setting_row(
+                ui,
+                "Smart punctuation",
+                "Sentence formatting and punctuation spacing. Preserves line breaks.",
+                |ui| toggle(ui, &mut options.smart_punctuation),
+            );
+            changed |= setting_row(
+                ui,
+                "English cleanup",
+                "Enables English-specific rules without changing the recognition language.",
+                |ui| toggle(ui, &mut options.english),
+            );
+            ui.add_enabled_ui(options.english, |ui| {
+                changed |= setting_row(ui, "Remove fillers", "Removes um, uh and clearly delimited filler phrases. Keeps ordinary uses such as I like it.", |ui| toggle(ui, &mut options.remove_fillers));
+                changed |= setting_row(ui, "Spoken commands", "Say new line, new paragraph, comma or period. Say literal period to keep the word.", |ui| toggle(ui, &mut options.spoken_commands));
+                changed |= setting_row(ui, "Numbers and dates", "Formats explicit English times, calendar dates and small quantities. Leaves ambiguous expressions unchanged.", |ui| toggle(ui, &mut options.normalize_numbers_dates));
+                changed |= setting_row(ui, "Experimental clean speech bias", "Adds a clean-style example to recognition context. May affect recognized words; off by default.", |ui| toggle(ui, &mut options.experimental_prompt_bias));
+            });
+            if changed {
+                *lock(&self.shared.config) = config.clone();
+                self.save_config_or_report(&config);
+            }
+        });
+        ui.add_space(14.0);
+
+        card(ui, |ui| {
             card_title(ui, "Phrase replacements");
             ui.add(
                 egui::Label::new(muted(

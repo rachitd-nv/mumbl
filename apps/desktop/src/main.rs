@@ -1,6 +1,8 @@
 mod control;
+mod icon;
 mod input;
 mod overlay;
+mod palette;
 mod session;
 mod settings;
 
@@ -17,8 +19,25 @@ fn main() -> Result<()> {
     let shared = Arc::new(Shared::new());
     start_control_server(shared.clone())?;
     let monitor = mumbl_platform::active_monitor();
+    // On Wayland the compositor decides where a top-level window goes and
+    // ignores every dock/always-on-top/skip-taskbar hint, so the overlay ends
+    // up as a plain window in the top-left corner. Whenever an X display is
+    // reachable (XWayland on GNOME/KDE), run through it instead so the X11
+    // positioning and window-type hints keep working.
+    let event_loop_builder: Option<eframe::EventLoopBuilderHook> =
+        mumbl_platform::x_display_available().then(|| {
+            Box::new(
+                |builder: &mut eframe::EventLoopBuilder<eframe::UserEvent>| {
+                    use winit::platform::x11::EventLoopBuilderExtX11;
+                    builder.with_x11();
+                },
+            ) as eframe::EventLoopBuilderHook
+        });
     let options = eframe::NativeOptions {
+        event_loop_builder,
         viewport: egui::ViewportBuilder::default()
+            .with_icon(icon::app_icon())
+            .with_app_id("io.mumbl.Mumbl")
             .with_inner_size(OVERLAY_WINDOW_SIZE)
             .with_min_inner_size(OVERLAY_WINDOW_SIZE)
             .with_max_inner_size(OVERLAY_WINDOW_SIZE)

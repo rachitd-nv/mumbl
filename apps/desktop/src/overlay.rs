@@ -340,6 +340,8 @@ impl eframe::App for MumblApp {
             settings_viewport,
             egui::ViewportBuilder::default()
                 .with_title("Mumbl Settings")
+                .with_icon(crate::icon::app_icon())
+                .with_app_id("io.mumbl.Mumbl")
                 .with_inner_size([780.0, 640.0])
                 .with_min_inner_size([620.0, 480.0])
                 .with_decorations(true)
@@ -483,11 +485,7 @@ impl MumblApp {
                     let pulse =
                         ((time * 5.0 - index as f32 * 0.8).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
                     let center = rect.center() + egui::vec2((index as f32 - 1.0) * 16.0, 0.0);
-                    painter.circle_filled(
-                        center,
-                        3.5 + pulse * 2.5,
-                        egui::Color32::from_rgb(126, 145, 255),
-                    );
+                    painter.circle_filled(center, 3.5 + pulse * 2.5, crate::palette::BRAND_TEXT);
                 }
                 ui.ctx().request_repaint_after(Duration::from_millis(33));
             }
@@ -510,7 +508,7 @@ impl MumblApp {
     }
 
     /// `t` is the morph progress: at 0 the ribbon is the idle dash (36×5,
-    /// idle grey); at 1 it spans the pill in green.
+    /// idle grey); at 1 it spans the pill in blue-violet.
     /// `energy` is the smoothed loudness in 0..=1 and sets how far the
     /// ribbon swells; its shape is a fixed profile that drifts slowly so it
     /// stays alive without scrolling.
@@ -524,7 +522,7 @@ impl MumblApp {
         t: f32,
     ) {
         // The ribbon is the only recording indicator: no record dot, so red
-        // never competes with the green and the pill can hug the content.
+        // never competes with the ribbon and the pill can hug the content.
         let margin = 12.0;
         // Full-size band spans the pill between the margins; it grows out of
         // the 36-point idle dash, staying centred throughout.
@@ -584,13 +582,12 @@ impl MumblApp {
 
         // A single solid ribbon, no outline or glow: at the real 40-60 px size a
         // stroked edge and a bloom merge into a fuzzy blob, while a plain fill
-        // keeps its silhouette. The colour lerps from the idle dash grey to green.
+        // keeps its silhouette. The colour lerps from the idle dash grey to blue-violet.
         let idle_color = egui::Color32::from_rgba_unmultiplied(196, 201, 210, 210);
-        let mint = egui::Color32::from_rgb(103, 232, 170);
-        // The ribbon brightens toward a pale mint as you speak, so loudness
+        // The ribbon brightens toward a pale periwinkle as you speak, so loudness
         // shows as light as well as size.
-        let lit = mint.lerp_to_gamma(
-            egui::Color32::from_rgb(190, 255, 224),
+        let lit = crate::palette::BRAND.lerp_to_gamma(
+            crate::palette::BRAND_HIGHLIGHT,
             (energy * 1.2).clamp(0.0, 1.0) * 0.6,
         );
         let fill_color = idle_color.lerp_to_gamma(lit, t);

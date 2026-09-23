@@ -44,7 +44,7 @@ impl MumblApp {
                                         egui::RichText::new(profile.label).size(15.0).strong(),
                                     );
                                     if active {
-                                        chip(ui, "Active", theme::ACCENT);
+                                        chip(ui, "Active", theme::ACCENT_TEXT);
                                     } else if profile.recommended {
                                         chip(ui, "Recommended", theme::INFO);
                                     }
@@ -73,8 +73,12 @@ impl MumblApp {
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if active {
-                                    chip(ui, "In use", theme::ACCENT);
-                                    false
+                                    chip(ui, "In use", theme::ACCENT_TEXT);
+                                    ui.add_enabled(
+                                        !installing,
+                                        egui::Button::new("Verify / repair"),
+                                    )
+                                    .clicked()
                                 } else if installed {
                                     let use_it = quiet_button(ui, "Use").clicked();
                                     let remove_it = ui
@@ -113,7 +117,7 @@ impl MumblApp {
                     })
                     .inner;
                 if requested {
-                    self.request_model(profile, installed);
+                    self.request_model(profile);
                 }
                 ui.add_space(2.0);
             }
@@ -127,7 +131,7 @@ impl MumblApp {
                 hairline(ui);
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(muted("Downloading and verifying the selected model…"));
+                    ui.label(muted("Checking or repairing the selected model…"));
                 });
             }
             let reclaimable: u64 = mumbl_asr::MODEL_PROFILES
