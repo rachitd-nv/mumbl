@@ -27,8 +27,8 @@ mumblctl install-model silero-vad
 1. Start **Mumbl** from the application menu, or run `mumblctl show`.
 2. A small dash appears at the bottom of the monitor containing your focused window.
 3. Right-click the dash or open **Mumbl** from the application menu to open Settings. On the Audio page choose the microphone nearest to you. On the Model page keep the recommended Best (compact) model, or pick a smaller English-only one on a slow machine. On the Text page confirm automatic paste is enabled.
-4. Focus a text field. Hold the left mouse button on the dash while speaking, then release it. You can instead hold **Windows-logo key + Ctrl** and release either key. Linux calls the Windows-logo key `Super` internally.
-5. The dash expands into a live volume waveform while recording and a small pulsing indicator while transcribing. It then restores the original target window, pastes the cleaned text, and collapses.
+4. Focus a text field. Hold the left mouse button on the dash while speaking, then release it. On X11, you can instead hold **Windows-logo key + Ctrl** and release either key. Linux calls the Windows-logo key `Super` internally. On Wayland, use the dash, the Settings controls, or a desktop-configured toggle shortcut.
+5. The dash expands into a live volume waveform while recording and a small pulsing indicator while transcribing. Mumbl then copies the cleaned text and attempts automatic paste when the current desktop supports it.
 6. If insertion is unavailable, open Settings and use **Copy** next to the last transcript on the Overview page.
 
 Mumbl never presses Enter. It does not permanently save transcripts or recorded audio.
@@ -43,7 +43,7 @@ Run this once after installing the package:
 mumblctl bind-gnome
 ```
 
-This optional command adds Windows-logo key + `Shift+Space` as a hands-free toggle shortcut. Normal X11 hold-to-talk uses the **Windows-logo key + Ctrl** and does not require this command. Mumbl must already be running.
+This optional command adds Windows-logo key + `Shift+Space` as a hands-free toggle shortcut. X11 hold-to-talk uses **Windows-logo key + Ctrl** and does not require this command. Wayland does not currently have a global hold-to-talk chord in Mumbl; the GNOME toggle is a separate shortcut. Mumbl must already be running.
 
 Normal shortcut workflow:
 

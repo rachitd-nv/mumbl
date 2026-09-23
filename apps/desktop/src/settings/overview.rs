@@ -8,6 +8,7 @@ impl MumblApp {
             phase,
             SessionPhase::Finalizing | SessionPhase::Transcribing | SessionPhase::Transforming
         );
+        let wayland = std::env::var("XDG_SESSION_TYPE").ok().as_deref() == Some("wayland");
         card(ui, |ui| {
             let (label, color) = phase_presentation(phase);
             ui.horizontal(|ui| {
@@ -41,21 +42,24 @@ impl MumblApp {
                     .inner_margin(egui::Margin::symmetric(12, 10))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.add(
+                        ui.horizontal_top(|ui| {
+                            let message_width = (ui.available_width() - 100.0).max(100.0);
+                            ui.add_sized(
+                                [message_width, 0.0],
                                 egui::Label::new(egui::RichText::new(error).color(theme::DANGER))
                                     .wrap(),
                             );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.small_button("Dismiss").clicked() {
-                                        *lock(&self.shared.error) = None;
-                                    }
-                                },
-                            );
+                            if ui.small_button("Dismiss").clicked() {
+                                *lock(&self.shared.error) = None;
+                            }
                         });
                     });
+            }
+            if wayland {
+                ui.add_space(10.0);
+                ui.add(egui::Label::new(muted(
+                    "Global Super + Ctrl hold-to-talk is unavailable in this Wayland session. Hold the dash, use the controls below, or add a desktop toggle shortcut."
+                ).size(13.0)).wrap());
             }
             hairline(ui);
             ui.horizontal(|ui| {
@@ -133,11 +137,19 @@ impl MumblApp {
                 .default_open(!has_dictated)
                 .show_unindented(ui, |ui| {
                     ui.add_space(4.0);
-                    let steps = [
-                        "Focus the text field you want to fill.",
-                        "Hold the chord below while speaking. Super is the Windows-logo key.",
-                        "Release either key. Mumbl transcribes and pastes into the same field.",
-                    ];
+                    let steps = if wayland {
+                        [
+                            "Focus the text field you want to fill.",
+                            "Hold the dash at the bottom of the screen while speaking, or select Start recording above.",
+                            "Release the dash or select Stop and transcribe. Mumbl copies the result; automatic paste depends on your desktop's available helpers.",
+                        ]
+                    } else {
+                        [
+                            "Focus the text field you want to fill.",
+                            "Hold the chord below while speaking. Super is the Windows-logo key.",
+                            "Release either key. Mumbl transcribes and pastes into the same field.",
+                        ]
+                    };
                     for (index, text) in steps.iter().enumerate() {
                         ui.horizontal_top(|ui| {
                             ui.add_sized(
@@ -148,7 +160,7 @@ impl MumblApp {
                             );
                             ui.add(egui::Label::new(*text).wrap());
                         });
-                        if index == 1 {
+                        if index == 1 && !wayland {
                             ui.horizontal(|ui| {
                                 ui.add_space(26.0);
                                 key_cap(ui, "Super");
@@ -158,13 +170,11 @@ impl MumblApp {
                         }
                     }
                     ui.add_space(6.0);
-                    ui.add(
-                        egui::Label::new(
-                            muted("You can also press and hold the dash at the bottom of the screen while you talk. Automatic paste never presses Enter.")
-                                .size(13.0),
-                        )
-                        .wrap(),
-                    );
+                    ui.add(egui::Label::new(muted(if wayland {
+                        "For a keyboard toggle on GNOME, run mumblctl bind-gnome once. Automatic paste never presses Enter."
+                    } else {
+                        "You can also press and hold the dash at the bottom of the screen while you talk. Automatic paste never presses Enter."
+                    }).size(13.0)).wrap());
                 });
         });
     }

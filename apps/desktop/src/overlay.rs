@@ -413,7 +413,9 @@ impl MumblApp {
         match self.overlay_mode {
             OverlayMode::Idle => {
                 let ready = self.shared.push_to_talk_ready.load(Ordering::SeqCst);
-                let color = if ready {
+                let expected_wayland_limit =
+                    std::env::var("XDG_SESSION_TYPE").ok().as_deref() == Some("wayland");
+                let color = if ready || expected_wayland_limit {
                     egui::Color32::from_rgba_unmultiplied(196, 201, 210, 210)
                 } else {
                     egui::Color32::from_rgb(235, 91, 91)

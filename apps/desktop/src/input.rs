@@ -216,9 +216,6 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
 pub(crate) fn start_push_to_talk(shared: Arc<Shared>) {
     let session = std::env::var("XDG_SESSION_TYPE").unwrap_or_default();
     if session != "x11" {
-        shared.set_error(
-            "Hold-to-talk currently needs the desktop Global Shortcuts portal on Wayland. Use the toggle shortcut until the portal is configured.",
-        );
         return;
     }
     let worker = shared.clone();

@@ -1,6 +1,6 @@
 # Mumbl
 
-Mumbl is an offline-first voice dictation application for GNOME and KDE. A tiny dash rests at the bottom of the screen, expands into a live microphone waveform while you hold the **Windows-logo key + Ctrl**, shows a compact processing animation after release, and collapses after pasting into the field that was focused when you started. Linux calls the Windows-logo key `Super`. Speech recognition runs locally with Whisper after the initial model download.
+Mumbl is an offline-first voice dictation application for GNOME and KDE. A tiny dash rests at the bottom of the screen, expands into a live microphone waveform while you hold it with the mouse or hold **Windows-logo key + Ctrl** on X11, shows a compact processing animation after release, and collapses after delivery. Linux calls the Windows-logo key `Super`. Speech recognition runs locally with Whisper after the initial model download.
 
 ## Current support
 
@@ -25,7 +25,7 @@ target/release/mumblctl install-model silero-vad   # optional: trims silence, av
 target/release/mumblctl show
 ```
 
-The idle dash appears near the bottom of the active monitor. Hold the left mouse button on the dash while speaking and release it to transcribe, or use **Windows-logo key + Ctrl** the same way on X11. Right-click the dash or launch **Mumbl** from the application menu to open its separate Settings window. The local model worker is preloaded in the background, and installed builds start automatically when you sign in. In another terminal you can also use the control commands:
+The idle dash appears near the bottom of the active monitor. Hold the left mouse button on the dash while speaking and release it to transcribe, or use **Windows-logo key + Ctrl** the same way on X11. Wayland sessions can use the dash, the Settings controls, or a desktop-configured toggle shortcut. Right-click the dash or launch **Mumbl** from the application menu to open its separate Settings window. The local model worker is preloaded in the background, and installed builds start automatically when you sign in. In another terminal you can also use the control commands:
 
 ```bash
 target/release/mumblctl toggle

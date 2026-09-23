@@ -33,11 +33,11 @@ impl MumblApp {
                 if hold_to_talk {
                     "Super + Ctrl via XInput2".to_owned()
                 } else if report.session_type == "wayland" {
-                    "needs a desktop shortcut on Wayland".to_owned()
+                    "unavailable in this Wayland session".to_owned()
                 } else {
                     "unavailable".to_owned()
                 },
-                "Bind `mumblctl toggle` to a shortcut in your desktop settings.",
+                "Use the dash or Overview controls. On GNOME, run `mumblctl bind-gnome` for a toggle shortcut.",
             ),
             (
                 model_installed,
