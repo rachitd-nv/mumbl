@@ -96,6 +96,10 @@ impl Shared {
     }
 
     pub(crate) fn start_recording(self: &Arc<Self>) -> Result<()> {
+        self.start_recording_with_id().map(|_| ())
+    }
+
+    pub(crate) fn start_recording_with_id(self: &Arc<Self>) -> Result<u64> {
         let _session = lock(&self.session_gate);
         *lock(&self.focus_target) = mumbl_platform::focused_window();
         let id = lock(&self.machine).start()?;
@@ -120,7 +124,7 @@ impl Shared {
                 *lock(&self.pump) = Some(pump);
                 *lock(&self.recorder) = Some(recorder);
                 self.set_status(format!("Recording (session {id})…"));
-                Ok(())
+                Ok(id)
             }
             Err(error) => {
                 *lock(&self.focus_target) = None;
@@ -208,6 +212,20 @@ impl Shared {
 
     pub(crate) fn stop_recording(self: &Arc<Self>) -> Result<()> {
         let _session = lock(&self.session_gate);
+        self.stop_recording_inner()
+    }
+
+    pub(crate) fn stop_recording_if_id(self: &Arc<Self>, expected_id: u64) -> Result<()> {
+        let _session = lock(&self.session_gate);
+        let machine = lock(&self.machine);
+        if machine.id() != expected_id || machine.phase() != SessionPhase::Recording {
+            return Ok(());
+        }
+        drop(machine);
+        self.stop_recording_inner()
+    }
+
+    fn stop_recording_inner(self: &Arc<Self>) -> Result<()> {
         let recorder = lock(&self.recorder)
             .take()
             .context("there is no active recording")?;

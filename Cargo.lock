@@ -1342,6 +1342,7 @@ version = "0.5.3"
 dependencies = [
  "anyhow",
  "eframe",
+ "libc",
  "mumbl-asr",
  "mumbl-audio",
  "mumbl-core",

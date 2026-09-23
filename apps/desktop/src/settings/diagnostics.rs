@@ -31,13 +31,21 @@ impl MumblApp {
                 hold_to_talk,
                 "Hold-to-talk chord",
                 if hold_to_talk {
-                    "Super + Ctrl via XInput2".to_owned()
+                    if report.session_type == "wayland" {
+                        "Super + Ctrl via keyboard device".to_owned()
+                    } else {
+                        "Super + Ctrl via XInput2".to_owned()
+                    }
                 } else if report.session_type == "wayland" {
-                    "unavailable in this Wayland session".to_owned()
+                    "keyboard access not enabled".to_owned()
                 } else {
                     "unavailable".to_owned()
                 },
-                "Use the dash or Overview controls. On GNOME, run `mumblctl bind-gnome` for a toggle shortcut.",
+                if report.session_type == "wayland" {
+                    "See the user guide to enable keyboard access, or use the dash."
+                } else {
+                    "Use the dash or Overview controls. On GNOME, run `mumblctl bind-gnome` for a toggle shortcut."
+                },
             ),
             (
                 model_installed,

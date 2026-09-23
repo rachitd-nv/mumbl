@@ -20,7 +20,7 @@ elif [ -f /usr/include/vulkan/vulkan_core.h ] && [ "0$(sed -n 's/^#define VK_HEA
     fi
 fi
 rm -rf -- "$package_root"
-install -d -m 0755 "$package_root/DEBIAN" "$package_root/usr/bin" "$package_root/usr/share/applications" "$package_root/usr/share/icons/hicolor/scalable/apps" "$package_root/usr/share/doc/mumbl" "$package_root/etc/xdg/autostart"
+install -d -m 0755 "$package_root/DEBIAN" "$package_root/usr/bin" "$package_root/usr/share/applications" "$package_root/usr/share/icons/hicolor/scalable/apps" "$package_root/usr/share/icons/hicolor/256x256/apps" "$package_root/usr/share/doc/mumbl" "$package_root/usr/share/mumbl" "$package_root/etc/xdg/autostart"
 install -m 0755 "$project_dir/target/release/mumbl" "$package_root/usr/bin/mumbl"
 install -m 0755 "$project_dir/target/release/mumblctl" "$package_root/usr/bin/mumblctl"
 install -m 0755 "$project_dir/target/release/mumbl-whisper-worker" "$package_root/usr/bin/mumbl-whisper-worker"
@@ -31,6 +31,9 @@ sed 's|@EXEC@|/usr/bin/mumblctl|g' "$project_dir/packaging/io.mumbl.Mumbl.deskto
 sed 's|@EXEC@|/usr/bin/mumbl|g' "$project_dir/packaging/io.mumbl.Mumbl-autostart.desktop.in" > "$package_root/etc/xdg/autostart/io.mumbl.Mumbl.desktop"
 chmod 0644 "$package_root/usr/share/applications/io.mumbl.Mumbl.desktop" "$package_root/etc/xdg/autostart/io.mumbl.Mumbl.desktop"
 install -m 0644 "$project_dir/packaging/io.mumbl.Mumbl.svg" "$package_root/usr/share/icons/hicolor/scalable/apps/io.mumbl.Mumbl.svg"
+install -m 0644 "$project_dir/packaging/io.mumbl.Mumbl.png" "$package_root/usr/share/icons/hicolor/256x256/apps/io.mumbl.Mumbl.png"
+install -m 0755 "$project_dir/scripts/enable-wayland-hold.sh" "$package_root/usr/share/mumbl/enable-wayland-hold.sh"
+install -m 0644 "$project_dir/packaging/71-mumbl-keyboard.rules" "$package_root/usr/share/mumbl/71-mumbl-keyboard.rules"
 install -m 0644 "$project_dir/README.md" "$package_root/usr/share/doc/mumbl/README.md"
 install -m 0644 "$project_dir/LICENSE" "$package_root/usr/share/doc/mumbl/copyright"
 

@@ -15,3 +15,4 @@ mumbl-audio = { path = "../../crates/mumbl-audio" }
 mumbl-asr = { path = "../../crates/mumbl-asr" }
 x11rb.workspace = true
 raw-window-handle.workspace = true
+libc.workspace = true

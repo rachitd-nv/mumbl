@@ -9,6 +9,7 @@ impl MumblApp {
             SessionPhase::Finalizing | SessionPhase::Transcribing | SessionPhase::Transforming
         );
         let wayland = std::env::var("XDG_SESSION_TYPE").ok().as_deref() == Some("wayland");
+        let hold_ready = self.shared.push_to_talk_ready.load(Ordering::SeqCst);
         card(ui, |ui| {
             let (label, color) = phase_presentation(phase);
             ui.horizontal(|ui| {
@@ -55,10 +56,10 @@ impl MumblApp {
                         });
                     });
             }
-            if wayland {
+            if wayland && !hold_ready {
                 ui.add_space(10.0);
                 ui.add(egui::Label::new(muted(
-                    "Global Super + Ctrl hold-to-talk is unavailable in this Wayland session. Hold the dash, use the controls below, or add a desktop toggle shortcut."
+                    "Super + Ctrl hold-to-talk needs keyboard access on Wayland. See the setup instructions in the user guide, or hold the dash until it is enabled."
                 ).size(13.0)).wrap());
             }
             hairline(ui);
@@ -137,7 +138,7 @@ impl MumblApp {
                 .default_open(!has_dictated)
                 .show_unindented(ui, |ui| {
                     ui.add_space(4.0);
-                    let steps = if wayland {
+                    let steps = if wayland && !hold_ready {
                         [
                             "Focus the text field you want to fill.",
                             "Hold the dash at the bottom of the screen while speaking, or select Start recording above.",
@@ -160,7 +161,7 @@ impl MumblApp {
                             );
                             ui.add(egui::Label::new(*text).wrap());
                         });
-                        if index == 1 && !wayland {
+                        if index == 1 && (!wayland || hold_ready) {
                             ui.horizontal(|ui| {
                                 ui.add_space(26.0);
                                 key_cap(ui, "Super");
@@ -170,7 +171,7 @@ impl MumblApp {
                         }
                     }
                     ui.add_space(6.0);
-                    ui.add(egui::Label::new(muted(if wayland {
+                    ui.add(egui::Label::new(muted(if wayland && !hold_ready {
                         "For a keyboard toggle on GNOME, run mumblctl bind-gnome once. Automatic paste never presses Enter."
                     } else {
                         "You can also press and hold the dash at the bottom of the screen while you talk. Automatic paste never presses Enter."

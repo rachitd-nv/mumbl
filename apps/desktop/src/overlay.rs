@@ -398,7 +398,9 @@ impl MumblApp {
                 Ok(()) => {
                     // The X11 input thread sees the button release even when the
                     // pointer has left the dash; otherwise rely on egui's events.
-                    if self.shared.push_to_talk_ready.load(Ordering::SeqCst) {
+                    if std::env::var("XDG_SESSION_TYPE").ok().as_deref() != Some("wayland")
+                        && self.shared.push_to_talk_ready.load(Ordering::SeqCst)
+                    {
                         self.shared
                             .mouse_release_pending
                             .store(true, Ordering::SeqCst);

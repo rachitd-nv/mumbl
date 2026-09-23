@@ -27,7 +27,7 @@ mumblctl install-model silero-vad
 1. Start **Mumbl** from the application menu, or run `mumblctl show`.
 2. A small dash appears at the bottom of the monitor containing your focused window.
 3. Right-click the dash or open **Mumbl** from the application menu to open Settings. On the Audio page choose the microphone nearest to you. On the Model page keep the recommended Best (compact) model, or pick a smaller English-only one on a slow machine. On the Text page confirm automatic paste is enabled.
-4. Focus a text field. Hold the left mouse button on the dash while speaking, then release it. On X11, you can instead hold **Windows-logo key + Ctrl** and release either key. Linux calls the Windows-logo key `Super` internally. On Wayland, use the dash, the Settings controls, or a desktop-configured toggle shortcut.
+4. Focus a text field. Hold the left mouse button on the dash while speaking, then release it. You can instead hold **Windows-logo key + Ctrl** and release either key. Linux calls the Windows-logo key `Super` internally. On Wayland, first [enable keyboard access](#enable-wayland-hold-to-talk), or use the dash, Settings controls, or a desktop-configured toggle shortcut.
 5. The dash expands into a live volume waveform while recording and a small pulsing indicator while transcribing. Mumbl then copies the cleaned text and attempts automatic paste when the current desktop supports it.
 6. If insertion is unavailable, open Settings and use **Copy** next to the last transcript on the Overview page.
 
@@ -43,7 +43,25 @@ Run this once after installing the package:
 mumblctl bind-gnome
 ```
 
-This optional command adds Windows-logo key + `Shift+Space` as a hands-free toggle shortcut. X11 hold-to-talk uses **Windows-logo key + Ctrl** and does not require this command. Wayland does not currently have a global hold-to-talk chord in Mumbl; the GNOME toggle is a separate shortcut. Mumbl must already be running.
+This optional command adds Windows-logo key + `Shift+Space` as a hands-free toggle shortcut. Super + Ctrl hold-to-talk does not require this command. The GNOME toggle is a separate shortcut. Mumbl must already be running.
+
+## Enable Wayland hold-to-talk
+
+On Wayland, Mumbl needs read access to keyboard event devices to detect when Super or Ctrl is released while another app has focus. This opt-in system rule gives the active desktop user access to **all raw keyboard events**, including typed keys. Enable it only if you accept that access for processes running as your user.
+
+For a Debian package installation, run:
+
+```bash
+sudo /usr/share/mumbl/enable-wayland-hold.sh
+```
+
+For a user-local installation, run `sudo ~/.local/share/mumbl/setup/enable-wayland-hold.sh` (adjust the path if `XDG_DATA_HOME` is customized). From a source checkout, run:
+
+```bash
+sudo ./scripts/enable-wayland-hold.sh
+```
+
+Restart Mumbl afterward. The rule survives reboots and applies to newly connected keyboards. If Diagnostics still says keyboard access is not enabled, reconnect your keyboard or sign out and back in. To disable the rule, remove `/etc/udev/rules.d/71-mumbl-keyboard.rules`, reload udev rules, and sign out and back in.
 
 Normal shortcut workflow:
 

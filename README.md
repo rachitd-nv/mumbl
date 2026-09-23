@@ -1,12 +1,13 @@
 # Mumbl
 
-Mumbl is an offline-first voice dictation application for GNOME and KDE. A tiny dash rests at the bottom of the screen, expands into a live microphone waveform while you hold it with the mouse or hold **Windows-logo key + Ctrl** on X11, shows a compact processing animation after release, and collapses after delivery. Linux calls the Windows-logo key `Super`. Speech recognition runs locally with Whisper after the initial model download.
+Mumbl is an offline-first voice dictation application for GNOME and KDE. A tiny dash rests at the bottom of the screen, expands into a live microphone waveform while you hold it with the mouse or hold **Windows-logo key + Ctrl**, shows a compact processing animation after release, and collapses after delivery. Linux calls the Windows-logo key `Super`. Wayland needs an optional keyboard-access setup for this chord. Speech recognition runs locally with Whisper after the initial model download.
 
 ## Current support
 
 - Linux x86-64
 - PulseAudio or PipeWire's PulseAudio compatibility service
 - X11 hold-to-talk through a native global key grab, with target-preserving paste through `xclip` + `xdotool`
+- Wayland Super + Ctrl hold-to-talk after [opt-in keyboard access](docs/user-guide.md#enable-wayland-hold-to-talk)
 - Wayland automatic paste when `wl-copy` + `wtype` work in the compositor
 - Safe manual-copy mode everywhere a supported clipboard command is available
 - Native Rust desktop window on X11 and Wayland
@@ -25,7 +26,7 @@ target/release/mumblctl install-model silero-vad   # optional: trims silence, av
 target/release/mumblctl show
 ```
 
-The idle dash appears near the bottom of the active monitor. Hold the left mouse button on the dash while speaking and release it to transcribe, or use **Windows-logo key + Ctrl** the same way on X11. Wayland sessions can use the dash, the Settings controls, or a desktop-configured toggle shortcut. Right-click the dash or launch **Mumbl** from the application menu to open its separate Settings window. The local model worker is preloaded in the background, and installed builds start automatically when you sign in. In another terminal you can also use the control commands:
+The idle dash appears near the bottom of the active monitor. Hold the left mouse button on the dash while speaking and release it to transcribe, or use **Windows-logo key + Ctrl** the same way on X11 or on Wayland after enabling keyboard access. Wayland sessions can also use the dash, the Settings controls, or a desktop-configured toggle shortcut. Right-click the dash or launch **Mumbl** from the application menu to open its separate Settings window. The local model worker is preloaded in the background, and installed builds start automatically when you sign in. In another terminal you can also use the control commands:
 
 ```bash
 target/release/mumblctl toggle
@@ -44,6 +45,8 @@ For a user-local installation:
 ```
 
 On Debian/Ubuntu the script installs any missing build tools and desktop helpers with a single `sudo apt-get` prompt, downloads the default and Silero models if they are not already present, and restarts a running Mumbl so the new build takes effect immediately. Run it again after `git pull` to update.
+
+Both the user-local installer and the Debian package install the same Mumbl launcher icon in scalable SVG and 256-pixel PNG formats. The desktop app also embeds the PNG for its windows.
 
 Finished phrases are recognised during natural pauses while you are still speaking, so after release only the last phrase remains to process. This can be turned off with **Transcribe while recording** on the Audio page of Settings to transcribe the whole recording at once. With the optional Silero voice activity model installed, the worker also trims leading and trailing silence and returns nothing for silent recordings instead of guessing.
 

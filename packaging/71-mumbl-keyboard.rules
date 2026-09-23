@@ -1,0 +1,3 @@
+# Opt-in Wayland hold-to-talk. The active desktop user can read raw events
+# from keyboard devices, including all typed keys, after this rule is installed.
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", TAG+="uaccess"

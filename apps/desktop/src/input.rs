@@ -10,6 +10,9 @@ use std::{
     thread,
 };
 
+#[cfg(target_os = "linux")]
+mod wayland;
+
 /// Restricts the X11 *input* shape of the fixed-size overlay window to the
 /// visible pill, so clicks on the transparent margin fall through to whatever
 /// is behind the overlay instead of being swallowed by the 196×54 window.
@@ -216,6 +219,8 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
 pub(crate) fn start_push_to_talk(shared: Arc<Shared>) {
     let session = std::env::var("XDG_SESSION_TYPE").unwrap_or_default();
     if session != "x11" {
+        #[cfg(target_os = "linux")]
+        wayland::start_wayland_input_events(shared);
         return;
     }
     let worker = shared.clone();

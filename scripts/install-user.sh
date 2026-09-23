@@ -4,8 +4,11 @@ set -euo pipefail
 project_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 bin_dir="${XDG_BIN_HOME:-$HOME/.local/bin}"
 applications_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-icons_dir="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
+icons_root="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
+scalable_icons_dir="$icons_root/scalable/apps"
+raster_icons_dir="$icons_root/256x256/apps"
 autostart_dir="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
+setup_dir="${XDG_DATA_HOME:-$HOME/.local/share}/mumbl/setup"
 
 # Build tools, audio capture, notifications, monitor lookup, and the X11 and
 # Wayland clipboard/paste helpers. Without xdotool the dash cannot be placed
@@ -53,7 +56,7 @@ elif [ -f /usr/include/vulkan/vulkan_core.h ] && [ "0$(sed -n 's/^#define VK_HEA
         printf 'Vulkan worker build unavailable; installing the CPU fallback.\n' >&2
     fi
 fi
-install -d -m 0755 "$bin_dir" "$applications_dir" "$icons_dir" "$autostart_dir"
+install -d -m 0755 "$bin_dir" "$applications_dir" "$scalable_icons_dir" "$raster_icons_dir" "$autostart_dir" "$setup_dir"
 install -m 0755 "$project_dir/target/release/mumbl" "$bin_dir/mumbl"
 install -m 0755 "$project_dir/target/release/mumblctl" "$bin_dir/mumblctl"
 install -m 0755 "$project_dir/target/release/mumbl-whisper-worker" "$bin_dir/mumbl-whisper-worker"
@@ -65,8 +68,11 @@ sed "s|@EXEC@|$bin_dir/mumblctl|g" "$project_dir/packaging/io.mumbl.Mumbl.deskto
 chmod 0644 "$applications_dir/io.mumbl.Mumbl.desktop"
 sed "s|@EXEC@|$bin_dir/mumbl|g" "$project_dir/packaging/io.mumbl.Mumbl-autostart.desktop.in" > "$autostart_dir/io.mumbl.Mumbl.desktop"
 chmod 0644 "$autostart_dir/io.mumbl.Mumbl.desktop"
-install -m 0644 "$project_dir/packaging/io.mumbl.Mumbl.svg" "$icons_dir/io.mumbl.Mumbl.svg"
-command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor" || true
+install -m 0644 "$project_dir/packaging/io.mumbl.Mumbl.svg" "$scalable_icons_dir/io.mumbl.Mumbl.svg"
+install -m 0644 "$project_dir/packaging/io.mumbl.Mumbl.png" "$raster_icons_dir/io.mumbl.Mumbl.png"
+install -m 0755 "$project_dir/scripts/enable-wayland-hold.sh" "$setup_dir/enable-wayland-hold.sh"
+install -m 0644 "$project_dir/packaging/71-mumbl-keyboard.rules" "$setup_dir/71-mumbl-keyboard.rules"
+command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$icons_root" || true
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$applications_dir" || true
 
 # Both downloads are skipped when the model is already installed and intact.
