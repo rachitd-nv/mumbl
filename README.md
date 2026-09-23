@@ -41,8 +41,9 @@ For a user-local installation:
 
 ```bash
 ./scripts/install-user.sh
-mumblctl install-model large-v3-turbo-q5_0
 ```
+
+On Debian/Ubuntu the script installs any missing build tools and desktop helpers with a single `sudo apt-get` prompt, downloads the default and Silero models if they are not already present, and restarts a running Mumbl so the new build takes effect immediately. Run it again after `git pull` to update.
 
 Finished phrases are recognised during natural pauses while you are still speaking, so after release only the last phrase remains to process. This can be turned off with **Transcribe while recording** on the Audio page of Settings to transcribe the whole recording at once. With the optional Silero voice activity model installed, the worker also trims leading and trailing silence and returns nothing for silent recordings instead of guessing.
 

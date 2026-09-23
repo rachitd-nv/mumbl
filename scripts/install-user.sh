@@ -7,6 +7,38 @@ applications_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 icons_dir="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
 autostart_dir="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
 
+# Build tools, audio capture, notifications, monitor lookup, and the X11 and
+# Wayland clipboard/paste helpers. Without xdotool the dash cannot be placed
+# at the bottom of the screen and automatic paste falls back to the clipboard.
+packages=(
+    build-essential cmake clang libclang-dev pkg-config
+    curl pulseaudio-utils libnotify-bin x11-xserver-utils
+    xdotool xclip wl-clipboard wtype
+)
+if command -v apt-get >/dev/null 2>&1; then
+    missing=()
+    for package in "${packages[@]}"; do
+        if ! dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -q 'ok installed'; then
+            missing+=("$package")
+        fi
+    done
+    if [ "${#missing[@]}" -gt 0 ]; then
+        printf 'Installing system packages: %s\n' "${missing[*]}"
+        sudo apt-get install -y "${missing[@]}"
+    fi
+else
+    printf 'apt-get not found; install the equivalents of these packages yourself: %s\n' "${packages[*]}" >&2
+fi
+
+if ! command -v cargo >/dev/null 2>&1 && [ -f "$HOME/.cargo/env" ]; then
+    # shellcheck source=/dev/null
+    . "$HOME/.cargo/env"
+fi
+if ! command -v cargo >/dev/null 2>&1; then
+    printf 'cargo not found; install Rust from https://rustup.rs and run this script again.\n' >&2
+    exit 1
+fi
+
 cargo build --release --workspace --manifest-path "$project_dir/Cargo.toml"
 accelerated_target="$project_dir/target/accelerated"
 if command -v nvidia-smi >/dev/null 2>&1 && [ -f /usr/local/cuda/include/cublas_v2.h ]; then
@@ -36,7 +68,21 @@ chmod 0644 "$autostart_dir/io.mumbl.Mumbl.desktop"
 install -m 0644 "$project_dir/packaging/io.mumbl.Mumbl.svg" "$icons_dir/io.mumbl.Mumbl.svg"
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$applications_dir" || true
 
+# Both downloads are skipped when the model is already installed and intact.
+"$bin_dir/mumblctl" install-model large-v3-turbo-q5_0
+"$bin_dir/mumblctl" install-model silero-vad || printf 'Optional Silero voice activity model not installed.\n' >&2
+
+# Pick up the new binaries in a running session instead of waiting for sign-in.
+if pgrep -u "$(id -u)" -x mumbl >/dev/null 2>&1; then
+    pkill -u "$(id -u)" -x mumbl || true
+    for _ in $(seq 50); do
+        pgrep -u "$(id -u)" -x mumbl >/dev/null 2>&1 || break
+        sleep 0.1
+    done
+    setsid "$bin_dir/mumbl" >/dev/null 2>&1 < /dev/null &
+    printf 'Restarted Mumbl.\n'
+fi
+
 printf 'Installed Mumbl in %s\n' "$bin_dir"
-printf 'Run: %s/mumblctl doctor\n' "$bin_dir"
-printf 'Then: %s/mumblctl install-model large-v3-turbo-q5_0\n' "$bin_dir"
+printf 'Check the setup with: %s/mumblctl doctor\n' "$bin_dir"
 printf 'Mumbl will start automatically at your next sign-in.\n'

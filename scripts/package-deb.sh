@@ -43,9 +43,8 @@ Priority: optional
 Architecture: amd64
 Installed-Size: $installed_size
 Maintainer: Mumbl contributors
-Depends: libc6, libgcc-s1, pulseaudio-utils, curl
-Recommends: xclip, xdotool
-Suggests: wl-clipboard, wtype
+Depends: libc6, libgcc-s1, pulseaudio-utils, curl, xdotool, xclip, x11-xserver-utils, libnotify-bin
+Recommends: wl-clipboard, wtype
 Description: Offline-first voice dictation for Linux
  Native desktop dictation with local Whisper recognition, recovery, and
  capability-aware text delivery for GNOME and KDE.
