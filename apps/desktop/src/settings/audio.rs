@@ -93,7 +93,11 @@ impl MumblApp {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label(muted("Run").size(13.0));
-                    key_cap(ui, "mumblctl install-model silero-vad");
+                    let command = "mumblctl install-model silero-vad";
+                    command_cap(ui, command);
+                    if ui.small_button("Copy").clicked() {
+                        ui.ctx().copy_text(command.to_owned());
+                    }
                 });
             }
         });

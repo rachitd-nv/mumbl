@@ -75,9 +75,17 @@ pub const MODEL_PROFILES: &[ModelProfile] = &[
     },
     ModelProfile {
         name: "large-v3-turbo",
-        label: "Best",
-        description: "Highest accuracy; needs a GPU",
+        label: "Best (faster)",
+        description: "Near-best accuracy with lower latency",
         approximate_size: "1.6 GB",
+        multilingual: true,
+        recommended: false,
+    },
+    ModelProfile {
+        name: "large-v3",
+        label: "Best (accuracy)",
+        description: "Highest accuracy; slow without a GPU",
+        approximate_size: "3.1 GB",
         multilingual: true,
         recommended: false,
     },
@@ -483,6 +491,7 @@ mod tests {
         assert!(model_url("tiny.en").is_ok());
         assert!(model_url("large-v3-turbo").is_ok());
         assert!(model_url("large-v3-turbo-q5_0").is_ok());
+        assert!(model_url("large-v3").is_ok());
         assert!(model_url("medium.en").is_ok());
         assert!(model_url("large-v2").is_err());
         assert!(model_url("silero-vad").unwrap().contains("whisper-vad"));

@@ -95,6 +95,20 @@ pub(crate) fn key_cap(ui: &mut egui::Ui, text: &str) {
     ui.painter().galley(rect.min + padding, galley, theme::TEXT);
 }
 
+/// A command badge whose text can be selected and copied.
+pub(crate) fn command_cap(ui: &mut egui::Ui, text: &str) {
+    egui::Frame::new()
+        .fill(theme::FIELD)
+        .stroke(egui::Stroke::new(1.0, theme::CARD_STROKE))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(7, 3))
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(egui::RichText::new(text).monospace().size(12.5)).selectable(true),
+            );
+        });
+}
+
 /// An animated on/off switch. Returns true when toggled this frame.
 pub(crate) fn toggle(ui: &mut egui::Ui, on: &mut bool) -> bool {
     let size = egui::vec2(42.0, 24.0);
