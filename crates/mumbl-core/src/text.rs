@@ -11,6 +11,8 @@ pub struct TextCleanupOptions {
     pub remove_fillers: bool,
     pub spoken_commands: bool,
     pub normalize_numbers_dates: bool,
+    /// Write every spelled-out cardinal as digits, not just unambiguous quantities.
+    pub numbers_as_digits: bool,
     /// Experimental recognition bias; disabled until evaluated on recorded speech.
     pub experimental_prompt_bias: bool,
 }
@@ -22,6 +24,7 @@ impl Default for TextCleanupOptions {
             remove_fillers: true,
             spoken_commands: true,
             normalize_numbers_dates: true,
+            numbers_as_digits: true,
             experimental_prompt_bias: false,
         }
     }
@@ -259,7 +262,7 @@ pub fn clean_text_with_options(
             ts = fillers(ts);
         }
         if options.normalize_numbers_dates {
-            ts = normalize(ts);
+            ts = normalize(ts, options.numbers_as_digits);
         }
     }
     let substantive = ts
@@ -527,7 +530,148 @@ fn numeric_word(t: &Token) -> bool {
         )
         || s.contains('-')
 }
-fn normalize(ts: Vec<Token>) -> Vec<Token> {
+fn cardinal_word(s: &str) -> Option<u64> {
+    if let Some((a, b)) = s.split_once('-') {
+        let (a, b) = (small_number(a)?, small_number(b)?);
+        return (a >= 20 && a % 10 == 0 && (1..10).contains(&b)).then_some((a + b) as u64);
+    }
+    small_number(s).map(u64::from)
+}
+fn word_at(ts: &[Token], i: usize) -> Option<String> {
+    ts.get(i)
+        .filter(|t| t.kind == Kind::Word)
+        .map(|t| t.text.to_ascii_lowercase())
+}
+/// Parses a spelled-out cardinal such as "one hundred and three", "twenty-one
+/// thousand" or the year form "nineteen ninety nine". Returns the value, the
+/// token index after it and the number of words consumed.
+fn cardinal(ts: &[Token], start: usize) -> Option<(u64, usize, usize)> {
+    #[derive(PartialEq, Clone, Copy)]
+    enum Last {
+        None,
+        Unit,
+        Teen,
+        Tens,
+        Hundred,
+        Scale,
+    }
+    let (mut total, mut current, mut last, mut last_scale) = (0u64, 0u64, Last::None, u64::MAX);
+    let (mut i, mut end, mut words) = (start, start, 0);
+    while let Some(s) = word_at(ts, i) {
+        let accepted = if s == "hundred" {
+            if matches!(last, Last::Unit | Last::Teen | Last::Tens) && (1..100).contains(&current) {
+                current *= 100;
+                last = Last::Hundred;
+                true
+            } else {
+                false
+            }
+        } else if let Some(scale) = match s.as_str() {
+            "thousand" => Some(1_000),
+            "million" => Some(1_000_000),
+            "billion" => Some(1_000_000_000),
+            _ => None,
+        } {
+            if last != Last::None && last != Last::Scale && current > 0 && scale < last_scale {
+                total += current * scale;
+                current = 0;
+                last_scale = scale;
+                last = Last::Scale;
+                true
+            } else {
+                false
+            }
+        } else if s == "and" {
+            // Only inside a number: "one hundred and three".
+            if matches!(last, Last::Hundred | Last::Scale)
+                && next_word(ts, i + 1)
+                    .is_some_and(|j| cardinal_word(&ts[j].text.to_ascii_lowercase()).is_some())
+            {
+                i += 2;
+                continue;
+            }
+            false
+        } else if let Some(n) = cardinal_word(&s) {
+            let open = matches!(last, Last::None | Last::Hundred | Last::Scale);
+            let kind = if s.contains('-') || n >= 20 {
+                Last::Tens
+            } else if n >= 10 {
+                Last::Teen
+            } else {
+                Last::Unit
+            };
+            let fits = open
+                || (kind == Last::Unit
+                    && n > 0
+                    && last == Last::Tens
+                    && current % 10 == 0
+                    && !ts[end - 1].text.contains('-'));
+            if fits && !(n == 0 && last != Last::None) {
+                current += n;
+                last = kind;
+                true
+            } else if total == 0
+                && words > 0
+                && (11..=20).contains(&current)
+                && matches!(kind, Last::Teen | Last::Tens)
+            {
+                // Year form: "nineteen ninety nine", "twenty twenty four".
+                let (rest, stop, used) = cardinal(ts, i)?;
+                if !(10..100).contains(&rest) {
+                    break;
+                }
+                return Some((current * 100 + rest, stop, words + used));
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !accepted {
+            break;
+        }
+        words += 1;
+        end = i + 1;
+        match next_word(ts, end) {
+            Some(j) => i = j,
+            None => break,
+        }
+    }
+    (words > 0 && last != Last::None).then_some((total + current, end, words))
+}
+/// "one" is often a pronoun rather than a quantity.
+fn pronoun_one(ts: &[Token], out: &[Token], end: usize) -> bool {
+    let prev = out
+        .iter()
+        .rev()
+        .find(|t| t.kind != Kind::Space)
+        .filter(|t| t.kind == Kind::Word)
+        .map(|t| t.text.to_ascii_lowercase());
+    let next = next_word(ts, end).map(|j| ts[j].text.to_ascii_lowercase());
+    prev.is_some_and(|p| {
+        matches!(
+            p.as_str(),
+            "no" | "the"
+                | "by"
+                | "this"
+                | "that"
+                | "which"
+                | "each"
+                | "every"
+                | "any"
+                | "another"
+                | "only"
+                | "last"
+                | "little"
+                | "loved"
+                | "same"
+                | "right"
+                | "wrong"
+                | "big"
+        )
+    }) || next.is_some_and(|n| matches!(n.as_str(), "another" | "by" | "day"))
+}
+fn normalize(ts: Vec<Token>, digits: bool) -> Vec<Token> {
     let months = [
         "january",
         "february",
@@ -597,7 +741,13 @@ fn normalize(ts: Vec<Token>) -> Vec<Token> {
                 .iter()
                 .rev()
                 .find(|t: &&Token| t.kind != Kind::Space)
-                .is_some_and(numeric_word);
+                .is_some_and(|t| {
+                    if digits {
+                        t.text.eq_ignore_ascii_case("point")
+                    } else {
+                        numeric_word(t)
+                    }
+                });
             if !preceding_numeric {
                 if let Some((n, end)) = number(&ts, i, false) {
                     if let Some(j) = next_word(&ts, end) {
@@ -627,7 +777,8 @@ fn normalize(ts: Vec<Token>) -> Vec<Token> {
                             }
                         }
                         // Deliberately bounded unit vocabulary, not an arbitrary noun.
-                        if n <= 99
+                        if !digits
+                            && n <= 99
                             && !matches!(lower.as_str(), "one" | "a")
                             && matches!(
                                 ts[j].text.to_ascii_lowercase().as_str(),
@@ -652,6 +803,36 @@ fn normalize(ts: Vec<Token>) -> Vec<Token> {
                         }
                     }
                 }
+                if digits {
+                    if let Some((n, end, words)) = cardinal(&ts, i) {
+                        if !(words == 1 && lower == "one" && pronoun_one(&ts, &out, end)) {
+                            let mut text = n.to_string();
+                            let mut stop = end;
+                            // "three point one four" -> "3.14"
+                            if let Some(p) = next_word(&ts, end)
+                                .filter(|&p| ts[p].text.eq_ignore_ascii_case("point"))
+                            {
+                                let mut fraction = String::new();
+                                let mut k = p + 1;
+                                while let Some(d) = next_word(&ts, k).and_then(|j| {
+                                    small_number(&ts[j].text.to_ascii_lowercase())
+                                        .filter(|&d| d < 10)
+                                        .map(|d| (d, j))
+                                }) {
+                                    fraction.push(char::from_digit(d.0, 10).unwrap());
+                                    k = d.1 + 1;
+                                }
+                                if !fraction.is_empty() {
+                                    text = format!("{text}.{fraction}");
+                                    stop = k;
+                                }
+                            }
+                            out.push(token(text, Kind::Literal));
+                            i = stop;
+                            continue;
+                        }
+                    }
+                }
             }
         }
         out.push(ts[i].clone());
@@ -668,7 +849,45 @@ mod tests {
             english: true,
             spoken_commands: true,
             normalize_numbers_dates: true,
+            numbers_as_digits: false,
             ..Default::default()
+        }
+    }
+    #[test]
+    fn numbers_as_digits() {
+        let options = TextCleanupOptions::default();
+        for (input, expected) in [
+            ("I have one question", "I have 1 question."),
+            ("one", "1."),
+            ("give me two or three", "Give me 2 or 3."),
+            ("twenty three items", "23 items."),
+            ("twenty-three", "23."),
+            ("one hundred three items", "103 items."),
+            ("one hundred and five", "105."),
+            ("twenty three hundred items", "2300 items."),
+            ("two thousand twenty four", "2024."),
+            ("three million four hundred thousand", "3400000."),
+            ("nineteen ninety nine", "1999."),
+            ("twenty twenty four", "2024."),
+            ("three point one four", "3.14."),
+            ("five five five", "5 5 5."),
+            ("seventy", "70."),
+            ("you and two others", "You and 2 others."),
+            ("meet at three pm", "Meet at 3pm."),
+            ("September twenty second", "September 22."),
+            ("no one knows", "No one knows."),
+            ("the one I like", "The one I like."),
+            ("one by one", "One by one."),
+            ("rock and roll", "Rock and roll."),
+            ("someone", "Someone."),
+        ] {
+            let cleaned = clean_text_with_options(input, &[], &options);
+            assert_eq!(cleaned, expected, "{input}");
+            assert_eq!(
+                clean_text_with_options(&cleaned, &[], &options),
+                cleaned,
+                "second pass: {input}"
+            );
         }
     }
     #[test]
