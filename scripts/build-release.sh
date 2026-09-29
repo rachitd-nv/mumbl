@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+manifest="$project_dir/Cargo.toml"
+release_dir="$project_dir/target/release"
+accelerated_target="$project_dir/target/accelerated"
+
+cargo build --locked --release --workspace --manifest-path "$manifest"
+
+# An upgrade must not leave a GPU worker from an earlier build installed.
+rm -f -- "$release_dir/mumbl-whisper-worker-gpu"
+
+cuda_include="/usr/local/cuda/targets/x86_64-linux/include"
+cuda_lib="/usr/local/cuda/targets/x86_64-linux/lib"
+local_cuda="${XDG_DATA_HOME:-$HOME/.local/share}/mumbl/cuda"
+if [ ! -f "$cuda_include/cublas_v2.h" ] && [ -f "$local_cuda/include/cublas_v2.h" ]; then
+    cuda_include="$local_cuda/include"
+    cuda_lib="$local_cuda/lib"
+fi
+
+if command -v nvidia-smi >/dev/null 2>&1 && [ -x /usr/local/cuda/bin/nvcc ] && [ -f "$cuda_include/cublas_v2.h" ]; then
+    cuda_arch="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d '.[:space:]' || true)"
+    if [ -n "$cuda_arch" ] && PATH="/usr/local/cuda/bin:$PATH" CPATH="$cuda_include${CPATH:+:$CPATH}" LIBRARY_PATH="$cuda_lib${LIBRARY_PATH:+:$LIBRARY_PATH}" LD_LIBRARY_PATH="$cuda_lib:/usr/local/cuda/targets/x86_64-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" CMAKE_INCLUDE_PATH="$cuda_include" CMAKE_LIBRARY_PATH="$cuda_lib" CMAKE_CUDA_ARCHITECTURES="$cuda_arch" CARGO_TARGET_DIR="$accelerated_target" cargo build --locked --release --package mumbl-whisper-worker --features cuda --manifest-path "$manifest"; then
+        cp -- "$accelerated_target/release/mumbl-whisper-worker" "$release_dir/mumbl-whisper-worker-gpu"
+    else
+        printf 'CUDA worker build unavailable; using the CPU worker.\n' >&2
+    fi
+elif [ -f /usr/include/vulkan/vulkan_core.h ] && [ "0$(sed -n 's/^#define VK_HEADER_VERSION \([0-9][0-9]*\)$/\1/p' /usr/include/vulkan/vulkan_core.h | head -1)" -ge 280 ]; then
+    if CARGO_TARGET_DIR="$accelerated_target" cargo build --locked --release --package mumbl-whisper-worker --features vulkan --manifest-path "$manifest"; then
+        cp -- "$accelerated_target/release/mumbl-whisper-worker" "$release_dir/mumbl-whisper-worker-gpu"
+    else
+        printf 'Vulkan worker build unavailable; using the CPU worker.\n' >&2
+    fi
+fi

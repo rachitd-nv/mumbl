@@ -78,3 +78,40 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
     stream.write_all(b"\n")?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::BufRead;
+
+    fn exchange(shared: Arc<Shared>, command: ControlCommand) -> ControlResponse {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let handler = thread::spawn(move || handle_client(server, shared));
+        serde_json::to_writer(&mut client, &command).unwrap();
+        client.write_all(b"\n").unwrap();
+        let mut line = String::new();
+        BufReader::new(client).read_line(&mut line).unwrap();
+        handler.join().unwrap().unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    #[test]
+    fn status_and_show_round_trip_over_control_socket() {
+        let shared = Arc::new(Shared::new());
+        let status = exchange(shared.clone(), ControlCommand::Status);
+        assert!(status.ok);
+        assert_eq!(status.phase, Some(mumbl_core::SessionPhase::Idle));
+        let show = exchange(shared.clone(), ControlCommand::Show);
+        assert!(show.ok);
+        assert!(shared.show_settings_requested.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn invalid_transition_returns_error_response() {
+        let shared = Arc::new(Shared::new());
+        let response = exchange(shared, ControlCommand::Stop);
+        assert!(!response.ok);
+        assert_eq!(response.phase, Some(mumbl_core::SessionPhase::Idle));
+        assert!(response.message.contains("no active recording"));
+    }
+}

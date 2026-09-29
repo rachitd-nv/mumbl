@@ -11,6 +11,9 @@ mumbl-asr = { path = "../../crates/mumbl-asr" }
 mumbl-core = { path = "../../crates/mumbl-core" }
 whisper-rs = "0.16.0"
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [features]
 default = []
 cuda = ["whisper-rs/cuda"]

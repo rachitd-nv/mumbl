@@ -1,4 +1,5 @@
 mod control;
+mod history;
 mod icon;
 mod input;
 mod overlay;
@@ -68,6 +69,14 @@ fn main() -> Result<()> {
                 shared,
                 replacement_from: String::new(),
                 replacement_to: String::new(),
+                vocabulary_draft: None,
+                replacement_whole_word: true,
+                profile_app: String::new(),
+                profile_style: mumbl_core::AppStyle::Chat,
+                history_query: String::new(),
+                history_limit: overlay::HISTORY_PAGE,
+                history_copied: None,
+                history_clear_armed: None,
                 settings_open: false,
                 mouse_recording: false,
                 overlay_mode: OverlayMode::Idle,

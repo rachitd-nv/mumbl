@@ -67,7 +67,7 @@ impl MumblApp {
                 *lock(&self.shared.config) = config.clone();
                 self.save_config_or_report(&config);
             }
-            ui.add(egui::Label::new(muted("Saved audio stays on this device until you delete or share it. Turning this off does not delete existing snippets.")).wrap());
+            ui.add(egui::Label::new(muted("Saved audio stays on this device until you delete or share it. Turning this off does not delete existing snippets.").size(13.0)).wrap());
             self.audio_snippet_controls(ui);
         });
         ui.add_space(14.0);

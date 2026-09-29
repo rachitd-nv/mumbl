@@ -2,6 +2,14 @@
 set -euo pipefail
 
 project_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
+    printf 'Mumbl currently supports Linux x86-64 only.\n' >&2
+    exit 1
+fi
+if [ "$(id -u)" -eq 0 ]; then
+    printf 'Run this installer as your desktop user, not as root. It will request sudo for system packages.\n' >&2
+    exit 1
+fi
 bin_dir="${XDG_BIN_HOME:-$HOME/.local/bin}"
 applications_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 icons_root="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
@@ -15,10 +23,12 @@ setup_dir="${XDG_DATA_HOME:-$HOME/.local/share}/mumbl/setup"
 # at the bottom of the screen and automatic paste falls back to the clipboard.
 packages=(
     build-essential cmake clang libclang-dev pkg-config
-    curl pulseaudio-utils libnotify-bin x11-xserver-utils
-    xdotool xclip wl-clipboard wtype
+    ca-certificates curl pulseaudio-utils libnotify-bin x11-xserver-utils
+    xdotool xclip wl-clipboard wtype xdg-utils
+    libstdc++6 libgl1 libegl1 libxkbcommon0 libxkbcommon-x11-0
+    libwayland-client0 libx11-6 libx11-xcb1 libxcb1 libxcursor1 libxi6
 )
-if command -v apt-get >/dev/null 2>&1; then
+if command -v apt-get >/dev/null 2>&1 && command -v dpkg-query >/dev/null 2>&1; then
     missing=()
     for package in "${packages[@]}"; do
         if ! dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -q 'ok installed'; then
@@ -27,41 +37,45 @@ if command -v apt-get >/dev/null 2>&1; then
     done
     if [ "${#missing[@]}" -gt 0 ]; then
         printf 'Installing system packages: %s\n' "${missing[*]}"
+        sudo apt-get update
         sudo apt-get install -y "${missing[@]}"
     fi
 else
-    printf 'apt-get not found; install the equivalents of these packages yourself: %s\n' "${packages[*]}" >&2
-fi
-
-if ! command -v cargo >/dev/null 2>&1 && [ -f "$HOME/.cargo/env" ]; then
-    # shellcheck source=/dev/null
-    . "$HOME/.cargo/env"
-fi
-if ! command -v cargo >/dev/null 2>&1; then
-    printf 'cargo not found; install Rust from https://rustup.rs and run this script again.\n' >&2
+    printf 'Automatic dependency installation requires Debian or Ubuntu with apt and dpkg.\nInstall equivalents of: %s\n' "${packages[*]}" >&2
     exit 1
 fi
 
-cargo build --release --workspace --manifest-path "$project_dir/Cargo.toml"
-accelerated_target="$project_dir/target/accelerated"
-if command -v nvidia-smi >/dev/null 2>&1 && [ -f /usr/local/cuda/include/cublas_v2.h ]; then
-    cuda_arch="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -1 | tr -d '.')"
-    PATH="/usr/local/cuda/bin:$PATH" CMAKE_CUDA_ARCHITECTURES="$cuda_arch" CARGO_TARGET_DIR="$accelerated_target" cargo build --release --package mumbl-whisper-worker --features cuda --manifest-path "$project_dir/Cargo.toml"
-    cp "$accelerated_target/release/mumbl-whisper-worker" "$project_dir/target/release/mumbl-whisper-worker-gpu"
-elif [ -f /usr/include/vulkan/vulkan_core.h ] && [ "0$(sed -n 's/^#define VK_HEADER_VERSION \([0-9][0-9]*\)$/\1/p' /usr/include/vulkan/vulkan_core.h | head -1)" -ge 280 ]; then
-    if CARGO_TARGET_DIR="$accelerated_target" cargo build --release --package mumbl-whisper-worker --features vulkan --manifest-path "$project_dir/Cargo.toml"; then
-        cp "$accelerated_target/release/mumbl-whisper-worker" "$project_dir/target/release/mumbl-whisper-worker-gpu"
-    else
-        rm -f "$project_dir/target/release/mumbl-whisper-worker-gpu"
-        printf 'Vulkan worker build unavailable; installing the CPU fallback.\n' >&2
-    fi
+if [ -f "$HOME/.cargo/env" ]; then
+    # shellcheck source=/dev/null
+    . "$HOME/.cargo/env"
 fi
+if ! command -v rustup >/dev/null 2>&1; then
+    printf 'Installing Rust using rustup.\n'
+    rustup_installer="$(mktemp)"
+    trap 'rm -f -- "$rustup_installer"' EXIT
+    curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error https://sh.rustup.rs --output "$rustup_installer"
+    RUSTUP_INIT_SKIP_PATH_CHECK=yes sh "$rustup_installer" -y --profile minimal --default-toolchain none
+    rm -f -- "$rustup_installer"
+    trap - EXIT
+    # shellcheck source=/dev/null
+    . "$HOME/.cargo/env"
+fi
+export PATH="$HOME/.cargo/bin:$PATH"
+if ! command -v cargo >/dev/null 2>&1; then
+    printf 'Rust installation did not provide cargo.\n' >&2
+    exit 1
+fi
+rustup toolchain install 1.95.0 --no-update --profile minimal --component clippy --component rustfmt
+
+"$project_dir/scripts/build-release.sh"
 install -d -m 0755 "$bin_dir" "$applications_dir" "$scalable_icons_dir" "$raster_icons_dir" "$autostart_dir" "$setup_dir"
 install -m 0755 "$project_dir/target/release/mumbl" "$bin_dir/mumbl"
 install -m 0755 "$project_dir/target/release/mumblctl" "$bin_dir/mumblctl"
 install -m 0755 "$project_dir/target/release/mumbl-whisper-worker" "$bin_dir/mumbl-whisper-worker"
 if [ -f "$project_dir/target/release/mumbl-whisper-worker-gpu" ]; then
     install -m 0755 "$project_dir/target/release/mumbl-whisper-worker-gpu" "$bin_dir/mumbl-whisper-worker-gpu"
+else
+    rm -f -- "$bin_dir/mumbl-whisper-worker-gpu"
 fi
 
 sed "s|@EXEC@|$bin_dir/mumblctl|g" "$project_dir/packaging/io.mumbl.Mumbl.desktop.in" > "$applications_dir/io.mumbl.Mumbl.desktop"
@@ -88,8 +102,11 @@ if pgrep -u "$(id -u)" -x mumbl >/dev/null 2>&1; then
     done
     setsid "$bin_dir/mumbl" >/dev/null 2>&1 < /dev/null &
     printf 'Restarted Mumbl.\n'
+elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+    setsid "$bin_dir/mumbl" >/dev/null 2>&1 < /dev/null &
+    printf 'Started Mumbl.\n'
 fi
 
 printf 'Installed Mumbl in %s\n' "$bin_dir"
 printf 'Check the setup with: %s/mumblctl doctor\n' "$bin_dir"
-printf 'Mumbl will start automatically at your next sign-in.\n'
+printf 'Mumbl is configured to start automatically at sign-in.\n'

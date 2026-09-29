@@ -159,21 +159,27 @@ pub fn install_model(name: &str) -> Result<PathBuf> {
     if verify_model_path(&destination, minimum_size).is_ok() {
         return Ok(destination);
     }
-    fs::create_dir_all(mumbl_platform::model_dir())?;
+    download_verified_model(&url, &destination, minimum_size)
+}
+
+fn download_verified_model(url: &str, destination: &Path, minimum_size: u64) -> Result<PathBuf> {
+    fs::create_dir_all(destination.parent().context("model path has no parent")?)?;
     let partial = destination.with_extension("bin.partial");
-    let expected_digest = remote_sha256(&url)?;
+    let expected_digest = remote_sha256(url)?;
     if destination.is_file()
         && destination.metadata()?.len() >= minimum_size
-        && sha256_file(&destination)? == expected_digest
+        && sha256_file(destination)? == expected_digest
     {
         fs::write(
             destination.with_extension("bin.sha256"),
             format!("{expected_digest}\n"),
         )?;
-        return Ok(destination);
+        return Ok(destination.to_path_buf());
     }
     let status = Command::new("curl")
         .args([
+            "--silent",
+            "--show-error",
             "--fail",
             "--location",
             "--retry",
@@ -187,7 +193,7 @@ pub fn install_model(name: &str) -> Result<PathBuf> {
             "--output",
         ])
         .arg(&partial)
-        .arg(&url)
+        .arg(url)
         .status()
         .context("start model download with curl")?;
     if !status.success() {
@@ -201,12 +207,12 @@ pub fn install_model(name: &str) -> Result<PathBuf> {
         let _ = fs::remove_file(&partial);
         bail!("model checksum mismatch: expected {expected_digest}, got {digest}")
     }
-    fs::rename(&partial, &destination).context("atomically install downloaded model")?;
+    fs::rename(&partial, destination).context("atomically install downloaded model")?;
     fs::write(
         destination.with_extension("bin.sha256"),
         format!("{digest}\n"),
     )?;
-    Ok(destination)
+    Ok(destination.to_path_buf())
 }
 
 /// A model is usable only when its recorded digest matches the actual file.
@@ -307,6 +313,30 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// Languages offered in Settings, as Whisper codes and display names.
+pub const LANGUAGES: [(&str, &str); 20] = [
+    ("en", "English"),
+    ("es", "Spanish"),
+    ("fr", "French"),
+    ("de", "German"),
+    ("it", "Italian"),
+    ("pt", "Portuguese"),
+    ("nl", "Dutch"),
+    ("sv", "Swedish"),
+    ("pl", "Polish"),
+    ("uk", "Ukrainian"),
+    ("ru", "Russian"),
+    ("tr", "Turkish"),
+    ("ar", "Arabic"),
+    ("hi", "Hindi"),
+    ("bn", "Bengali"),
+    ("ta", "Tamil"),
+    ("zh", "Chinese"),
+    ("ja", "Japanese"),
+    ("ko", "Korean"),
+    ("id", "Indonesian"),
+];
+
 /// One transcription request. The optional fields select a byte range of the
 /// capture file; when absent the whole file is transcribed. Absent fields keep
 /// new apps compatible with old workers and vice versa.
@@ -330,6 +360,12 @@ pub struct WorkerRequest {
     /// Opt-in experiment, separate from deterministic post-processing.
     #[serde(default)]
     pub clean_style_bias: bool,
+    /// User terms placed in the recognition prompt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vocabulary: Vec<String>,
+    /// Opt-in window title and highlighted text, placed after the vocabulary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_context: Option<String>,
 }
 
 impl WorkerRequest {
@@ -343,6 +379,8 @@ impl WorkerRequest {
             byte_length: None,
             initial_prompt: None,
             clean_style_bias: false,
+            vocabulary: Vec::new(),
+            screen_context: None,
         }
     }
 }
@@ -378,7 +416,14 @@ impl WorkerClient {
                 "/usr/local/cuda-13.1/targets/x86_64-linux/lib",
                 "/usr/local/cuda-13/targets/x86_64-linux/lib",
             ];
-            let mut paths = cuda_paths.join(":");
+            let mut paths = mumbl_platform::model_dir()
+                .parent()
+                .map(|dir| dir.join("cuda/lib").to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if !paths.is_empty() {
+                paths.push(':');
+            }
+            paths.push_str(&cuda_paths.join(":"));
             if !existing.is_empty() {
                 paths.push(':');
                 paths.push_str(&existing);
@@ -417,8 +462,12 @@ impl WorkerClient {
 
     pub fn spawn_preferred(model: &Path) -> Result<Self> {
         verify_model_path(model, 500_000)?;
+        Self::spawn_from_candidates(model, sibling_workers()?)
+    }
+
+    fn spawn_from_candidates(model: &Path, workers: Vec<PathBuf>) -> Result<Self> {
         let mut failures = Vec::new();
-        for worker in sibling_workers()? {
+        for worker in workers {
             match Self::spawn(&worker, model) {
                 Ok(client) => return Ok(client),
                 Err(error) => failures.push(format!("{}: {error:#}", worker.display())),
@@ -572,6 +621,38 @@ pub fn sibling_workers() -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn model_server(body: Vec<u8>, digest: String) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/model.bin", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0_u8; 2048];
+                let count = stream.read(&mut request).unwrap();
+                let head = request[..count].starts_with(b"HEAD ");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nx-linked-etag: \"{digest}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+                if !head {
+                    stream.write_all(&body).unwrap();
+                }
+            }
+        });
+        (url, handle)
+    }
+
+    fn fake_worker(path: &Path, response: &str) {
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' '{{\"id\":0,\"ok\":true,\"text\":\"ready:test\",\"error\":null}}'\nIFS= read -r request\nprintf '%s\\n' '{response}'\n"
+        );
+        fs::write(path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
 
     #[test]
     fn only_known_model_names_are_allowed() {
@@ -625,6 +706,97 @@ mod tests {
         assert!(verify_model_path(&model, 4).is_ok());
         fs::write(&model, [1_u8, 2, 3, 5]).unwrap();
         assert!(verify_model_path(&model, 4).is_err());
+    }
+
+    #[test]
+    fn local_download_installs_only_matching_model_bytes() {
+        let body = b"test model bytes".to_vec();
+        let digest = hex::encode(Sha256::digest(&body));
+        let dir = tempfile::tempdir().unwrap();
+        let good_path = dir.path().join("good.bin");
+        let (url, server) = model_server(body.clone(), digest.clone());
+        assert_eq!(
+            download_verified_model(&url, &good_path, 4).unwrap(),
+            good_path
+        );
+        server.join().unwrap();
+        assert_eq!(fs::read(&good_path).unwrap(), body);
+        assert_eq!(
+            fs::read_to_string(good_path.with_extension("bin.sha256"))
+                .unwrap()
+                .trim(),
+            digest
+        );
+
+        let bad_path = dir.path().join("bad.bin");
+        let (url, server) = model_server(body, "0".repeat(64));
+        let error = download_verified_model(&url, &bad_path, 4).unwrap_err();
+        server.join().unwrap();
+        assert!(error.to_string().contains("checksum mismatch"));
+        assert!(!bad_path.exists());
+        assert!(!bad_path.with_extension("bin.partial").exists());
+    }
+
+    #[test]
+    fn worker_ipc_rejects_mismatched_and_failed_responses() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = dir.path().join("fake-worker");
+        let model = dir.path().join("unused-model");
+        let mut request = WorkerRequest::whole_file(7, dir.path().join("audio.raw"), None);
+        request.chunk = Some(2);
+
+        fake_worker(
+            &worker,
+            r#"{"id":7,"chunk":2,"ok":true,"text":"hello","error":null}"#,
+        );
+        let mut client = WorkerClient::spawn(&worker, &model).unwrap();
+        assert_eq!(client.backend(), "test");
+        assert_eq!(client.transcribe(&request).unwrap(), "hello");
+        drop(client);
+
+        fake_worker(
+            &worker,
+            r#"{"id":8,"chunk":2,"ok":true,"text":"wrong","error":null}"#,
+        );
+        let mut client = WorkerClient::spawn(&worker, &model).unwrap();
+        assert!(
+            client
+                .transcribe(&request)
+                .unwrap_err()
+                .to_string()
+                .contains("mismatched")
+        );
+        drop(client);
+
+        fake_worker(
+            &worker,
+            r#"{"id":7,"chunk":2,"ok":false,"text":"","error":"model failed"}"#,
+        );
+        let mut client = WorkerClient::spawn(&worker, &model).unwrap();
+        assert!(
+            client
+                .transcribe(&request)
+                .unwrap_err()
+                .to_string()
+                .contains("model failed")
+        );
+    }
+
+    #[test]
+    fn failed_accelerator_worker_falls_back_to_cpu_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let gpu = dir.path().join("mumbl-whisper-worker-gpu");
+        let cpu = dir.path().join("mumbl-whisper-worker");
+        fs::write(
+            &gpu,
+            "#!/bin/sh\nprintf '%s\\n' '{\"id\":0,\"ok\":false,\"text\":\"\",\"error\":\"GPU unavailable\"}'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&gpu, fs::Permissions::from_mode(0o700)).unwrap();
+        fake_worker(&cpu, r#"{"id":1,"ok":true,"text":"ok","error":null}"#);
+        let model = dir.path().join("unused-model");
+        let client = WorkerClient::spawn_from_candidates(&model, vec![gpu, cpu]).unwrap();
+        assert_eq!(client.backend(), "test");
     }
 
     #[test]

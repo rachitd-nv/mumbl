@@ -227,3 +227,48 @@ fn run_gsettings(args: &[&str]) -> Result<()> {
 fn shell_quote(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn cli_exchanges_one_command_and_response() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let command: ControlCommand = serde_json::from_str(&line).unwrap();
+            assert!(matches!(command, ControlCommand::Status));
+            serde_json::to_writer(
+                &mut stream,
+                &ControlResponse {
+                    ok: true,
+                    message: "Idle: Ready".into(),
+                    phase: Some(mumbl_core::SessionPhase::Idle),
+                },
+            )
+            .unwrap();
+            stream.write_all(b"\n").unwrap();
+        });
+        let response = exchange(&socket, &ControlCommand::Status).unwrap();
+        server.join().unwrap();
+        assert!(response.ok);
+        assert_eq!(response.phase, Some(mumbl_core::SessionPhase::Idle));
+        assert_eq!(response.message, "Idle: Ready");
+    }
+
+    #[test]
+    fn gnome_shortcut_command_quotes_apostrophes_in_paths() {
+        assert_eq!(
+            shell_quote(Path::new("/tmp/user's mumblctl")),
+            "'/tmp/user'\\''s mumblctl'"
+        );
+    }
+}

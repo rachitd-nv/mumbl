@@ -11,3 +11,6 @@ serde_json.workspace = true
 mumbl-core = { path = "../../crates/mumbl-core" }
 mumbl-platform = { path = "../../crates/mumbl-platform" }
 mumbl-asr = { path = "../../crates/mumbl-asr" }
+
+[dev-dependencies]
+tempfile.workspace = true

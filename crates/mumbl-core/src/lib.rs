@@ -1,7 +1,7 @@
 mod text;
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
-pub use text::{TextCleanupOptions, clean_text, clean_text_with_options};
+pub use text::{TextCleanupOptions, clean_text, clean_text_after, clean_text_with_options};
 use thiserror::Error;
 
 pub const MAX_RECORDING_SECONDS: u64 = 120;
@@ -32,6 +32,66 @@ pub struct Transcript {
 pub struct Replacement {
     pub from: String,
     pub to: String,
+    /// Match whole words, ignoring case. Older configs matched substrings.
+    #[serde(default)]
+    pub whole_word: bool,
+}
+
+/// How dictated text is finished for a particular application.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AppStyle {
+    /// Sentences with capitals and final punctuation.
+    #[default]
+    Prose,
+    /// Like prose, without the final period, as is usual in chat.
+    Chat,
+    /// No automatic capitals or periods; commands and numbers still apply.
+    Raw,
+}
+
+impl AppStyle {
+    pub const ALL: [Self; 3] = [Self::Prose, Self::Chat, Self::Raw];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Prose => "Prose",
+            Self::Chat => "Chat",
+            Self::Raw => "Raw",
+        }
+    }
+
+    pub fn options(self, base: &TextCleanupOptions) -> TextCleanupOptions {
+        let mut options = base.clone();
+        if self == Self::Raw {
+            options.smart_punctuation = false;
+        }
+        options
+    }
+
+    pub fn finish(self, mut text: String) -> String {
+        if self == Self::Chat && text.ends_with('.') && !text.ends_with("..") {
+            text.pop();
+        }
+        text
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppProfile {
+    /// Application name as shown in Settings, e.g. "Slack".
+    pub app: String,
+    pub style: AppStyle,
+}
+
+/// The style for the focused application; prose when unknown or unlisted.
+pub fn style_for(profiles: &[AppProfile], app: Option<&str>) -> AppStyle {
+    app.and_then(|app| {
+        profiles
+            .iter()
+            .find(|profile| profile.app.trim().eq_ignore_ascii_case(app.trim()))
+    })
+    .map_or(AppStyle::Prose, |profile| profile.style)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +107,20 @@ pub struct UserConfig {
     pub save_audio_snippets: bool,
     #[serde(default)]
     pub replacements: Vec<Replacement>,
+    /// Names and terms to bias recognition toward, spelled as they should appear.
+    #[serde(default)]
+    pub vocabulary: Vec<String>,
+    /// Recognition language code; `None` detects it. English-only models ignore it.
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub app_profiles: Vec<AppProfile>,
+    /// Opt-in: add the window title and highlighted text to recognition context.
+    #[serde(default)]
+    pub screen_context: bool,
+    /// Opt in to saving transcript history so it survives restarts.
+    #[serde(default)]
+    pub keep_history: bool,
     #[serde(default)]
     pub text_cleanup: TextCleanupOptions,
     /// Set after the first successful dictation; Settings then collapses the
@@ -68,6 +142,11 @@ impl Default for UserConfig {
             streaming: true,
             save_audio_snippets: false,
             replacements: Vec::new(),
+            vocabulary: Vec::new(),
+            language: None,
+            app_profiles: Vec::new(),
+            screen_context: false,
+            keep_history: false,
             text_cleanup: TextCleanupOptions::default(),
             has_dictated: false,
         }
@@ -161,10 +240,22 @@ impl SessionMachine {
         replacements: &[Replacement],
         options: &TextCleanupOptions,
     ) -> Result<Transcript, SessionError> {
+        self.finish_after(id, raw, replacements, options, None)
+    }
+
+    /// Like [`Self::finish`], for text inserted right after `previous`.
+    pub fn finish_after(
+        &mut self,
+        id: u64,
+        raw: String,
+        replacements: &[Replacement],
+        options: &TextCleanupOptions,
+        previous: Option<&str>,
+    ) -> Result<Transcript, SessionError> {
         self.transition(id, SessionPhase::Transforming)?;
         let transcript = Transcript {
             session_id: id,
-            cleaned: clean_text_with_options(&raw, replacements, options),
+            cleaned: clean_text_after(&raw, replacements, options, previous),
             raw,
         };
         self.last = Some(transcript.clone());
@@ -297,10 +388,55 @@ mod tests {
     }
 
     #[test]
+    fn app_styles_match_by_name_and_finish_text() {
+        let profiles = vec![
+            AppProfile {
+                app: "Slack".into(),
+                style: AppStyle::Chat,
+            },
+            AppProfile {
+                app: "Gnome Terminal".into(),
+                style: AppStyle::Raw,
+            },
+        ];
+        assert_eq!(style_for(&profiles, Some("slack")), AppStyle::Chat);
+        assert_eq!(style_for(&profiles, Some("Firefox")), AppStyle::Prose);
+        assert_eq!(style_for(&profiles, None), AppStyle::Prose);
+        assert_eq!(
+            AppStyle::Chat.finish("See you soon.".into()),
+            "See you soon"
+        );
+        assert_eq!(AppStyle::Chat.finish("Really?".into()), "Really?");
+        assert_eq!(AppStyle::Chat.finish("Wait...".into()), "Wait...");
+        let raw = AppStyle::Raw.options(&TextCleanupOptions::default());
+        assert_eq!(
+            clean_text_with_options("git status", &[], &raw),
+            "git status"
+        );
+    }
+    #[test]
+    fn older_configs_load_with_new_defaults() {
+        let config: UserConfig = serde_json::from_str(
+            r#"{"microphone":null,"model":"base.en","automatic_delivery":true,
+                "replacements":[{"from":"a","to":"b"}]}"#,
+        )
+        .unwrap();
+        assert!(!config.replacements[0].whole_word);
+        assert!(config.vocabulary.is_empty() && config.app_profiles.is_empty());
+        assert!(config.language.is_none() && !config.screen_context);
+        assert!(!config.keep_history);
+        let opted_in: UserConfig = serde_json::from_str(
+            r#"{"microphone":null,"model":"base.en","automatic_delivery":true,"keep_history":true}"#,
+        )
+        .unwrap();
+        assert!(opted_in.keep_history);
+    }
+    #[test]
     fn cleanup_is_conservative_and_ordered() {
         let result = clean_text(
             "  do   not change  42 ",
             &[Replacement {
+                whole_word: false,
                 from: "42".into(),
                 to: "forty-two".into(),
             }],

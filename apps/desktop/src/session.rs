@@ -15,7 +15,7 @@ use std::{
         mpsc::Receiver,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Locks a mutex, recovering the data if another thread panicked while holding
@@ -27,6 +27,15 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Background transcription of the chunks committed during one recording.
 pub(crate) type ChunkPump = thread::JoinHandle<(Result<Vec<SpokenPiece>>, UserConfig)>;
+
+pub(crate) struct Delivered {
+    window: Option<String>,
+    at: Instant,
+    text: String,
+}
+
+/// How long a delivery stays open for continuation.
+const CONTINUE_WITHIN: Duration = Duration::from_secs(5 * 60);
 
 pub(crate) struct Shared {
     /// Keeps start, stop and cancel from taking each other's recorder state.
@@ -43,6 +52,14 @@ pub(crate) struct Shared {
     pub(crate) error: Mutex<Option<String>>,
     pub(crate) context: Mutex<Option<egui::Context>>,
     pub(crate) focus_target: Mutex<Option<mumbl_platform::FocusTarget>>,
+    /// Application focused at the most recent recording start, for Settings.
+    pub(crate) last_app: Mutex<Option<String>>,
+    /// The last text delivered, where, and when; a dictation into the same
+    /// window soon after continues it.
+    pub(crate) last_delivery: Mutex<Option<Delivered>>,
+    /// Transcripts, oldest first.
+    pub(crate) history: Mutex<Vec<crate::history::HistoryEntry>>,
+    history_path: PathBuf,
     pub(crate) model_installing: AtomicBool,
     pub(crate) push_to_talk_ready: AtomicBool,
     /// A recording was started by holding the dash; the X11 input thread stops
@@ -54,6 +71,12 @@ pub(crate) struct Shared {
 impl Shared {
     pub(crate) fn new() -> Self {
         let config = load_config().unwrap_or_default();
+        let history_path = mumbl_platform::history_path();
+        let history = if config.keep_history {
+            crate::history::load_from(&history_path)
+        } else {
+            Vec::new()
+        };
         let initial_status = if mumbl_asr::model_path(&config.model).is_file() {
             "Ready for offline dictation."
         } else {
@@ -72,6 +95,10 @@ impl Shared {
             error: Mutex::new(None),
             context: Mutex::new(None),
             focus_target: Mutex::new(None),
+            last_app: Mutex::new(None),
+            last_delivery: Mutex::new(None),
+            history: Mutex::new(history),
+            history_path,
             model_installing: AtomicBool::new(false),
             push_to_talk_ready: AtomicBool::new(false),
             mouse_release_pending: AtomicBool::new(false),
@@ -101,7 +128,11 @@ impl Shared {
 
     pub(crate) fn start_recording_with_id(self: &Arc<Self>) -> Result<u64> {
         let _session = lock(&self.session_gate);
-        *lock(&self.focus_target) = mumbl_platform::focused_window();
+        let focus = mumbl_platform::focused_window();
+        if let Some(app) = focus.as_ref().and_then(|f| f.app_name.clone()) {
+            *lock(&self.last_app) = Some(app);
+        }
+        *lock(&self.focus_target) = focus;
         let id = lock(&self.machine).start()?;
         let config = lock(&self.config).clone();
         match Recorder::start_with(
@@ -137,6 +168,23 @@ impl Shared {
     /// Transcribes chunks as the segmenter commits them, in order, while the
     /// recording is still running. Returns once the channel closes, i.e. after
     /// the tail chunk that follows stop or cancel.
+    /// Window title and highlighted text, bounded so they cannot crowd out
+    /// vocabulary in the prompt.
+    fn screen_context(&self) -> Option<String> {
+        let window = lock(&self.focus_target)
+            .as_ref()
+            .map(|t| t.window_id.clone());
+        let title = window
+            .as_deref()
+            .and_then(mumbl_platform::window_title)
+            .map(|t| t.chars().take(120).collect::<String>());
+        let selection = mumbl_platform::primary_selection()
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .map(|s| s.chars().take(400).collect::<String>());
+        let parts: Vec<String> = title.into_iter().chain(selection).collect();
+        (!parts.is_empty()).then(|| parts.join(". "))
+    }
+
     pub(crate) fn pump_chunks(
         self: &Arc<Self>,
         id: u64,
@@ -151,8 +199,13 @@ impl Shared {
         let language = if config.model.ends_with(".en") {
             Some("en".to_owned())
         } else {
-            None
+            config.language.clone()
         };
+        // Read once, off the recording path, before the first chunk is sent.
+        let screen_context = config
+            .screen_context
+            .then(|| self.screen_context())
+            .flatten();
         let mut pieces: Vec<SpokenPiece> = Vec::new();
         for chunk in chunks {
             if lock(&self.machine).id() != id {
@@ -170,6 +223,8 @@ impl Shared {
                 clean_style_bias: config.text_cleanup.english
                     && config.text_cleanup.remove_fillers
                     && config.text_cleanup.experimental_prompt_bias,
+                vocabulary: config.vocabulary.clone(),
+                screen_context: screen_context.clone(),
             };
             let text = self.transcribe_with_worker(&model, &request)?;
             pieces.push(SpokenPiece {
@@ -278,15 +333,28 @@ impl Shared {
                 if raw.trim().is_empty() {
                     return Err(NoSpeechDetected.into());
                 }
-                let transcript = lock(&shared.machine).finish(
+                let (app, window) = lock(&shared.focus_target)
+                    .as_ref()
+                    .map_or((None, None), |t| {
+                        (t.app_name.clone(), Some(t.window_id.clone()))
+                    });
+                let style = mumbl_core::style_for(&config.app_profiles, app.as_deref());
+                let previous = lock(&shared.last_delivery)
+                    .as_ref()
+                    .filter(|d| d.window == window && d.at.elapsed() < CONTINUE_WITHIN)
+                    .map(|d| d.text.clone());
+                let mut transcript = lock(&shared.machine).finish_after(
                     id,
                     raw,
                     &config.replacements,
-                    &config.text_cleanup,
+                    &style.options(&config.text_cleanup),
+                    previous.as_deref(),
                 )?;
+                transcript.cleaned = style.finish(transcript.cleaned);
                 if transcript.cleaned.is_empty() {
                     return Err(NoSpeechDetected.into());
                 }
+                shared.remember(&transcript, app, config.keep_history);
                 shared.set_status("Transcript ready");
                 let _delivery = lock(&shared.delivery_gate);
                 let is_current = || lock(&shared.machine).id() == id;
@@ -301,14 +369,19 @@ impl Shared {
                         is_current,
                     )? {
                         mumbl_platform::DeliveryOutcome::Attempted => {
+                            *lock(&shared.last_delivery) = Some(Delivered {
+                                window: window.clone(),
+                                at: Instant::now(),
+                                text: transcript.cleaned.clone(),
+                            });
                             let mut machine = lock(&shared.machine);
                             machine.transition(id, SessionPhase::DeliveryAttempted)?;
                             machine.transition(id, SessionPhase::Idle)?;
                             drop(machine);
                             shared.set_status(
                                 match target.as_ref().and_then(|t| t.app_name.as_deref()) {
-                                    Some(app) => format!("Sent to {app}."),
-                                    None => "Pasted into the focused field.".to_owned(),
+                                    Some(app) => format!("Paste attempted in {app}. Check the field; your transcript is available in Settings."),
+                                    None => "Paste attempted. Check the field; your transcript is available in Settings.".to_owned(),
                                 },
                             );
                             shared.mark_dictated();
@@ -400,6 +473,48 @@ impl Shared {
         self.set_status("Cancelled. Late results will be ignored.");
     }
 
+    /// Add a transcript to memory and persist it only if history was enabled
+    /// at both recording start and completion. Holding the history lock while
+    /// checking the current setting serializes writes with Clear transcripts.
+    pub(crate) fn remember(
+        &self,
+        transcript: &mumbl_core::Transcript,
+        app: Option<String>,
+        keep_at_start: bool,
+    ) {
+        let entry = crate::history::HistoryEntry {
+            at: crate::history::now_ms(),
+            text: transcript.cleaned.trim().to_owned(),
+            raw: transcript.raw.trim().to_owned(),
+            app,
+        };
+        let mut history = lock(&self.history);
+        history.push(entry.clone());
+        let trimmed = history.len() > crate::history::MAX_ENTRIES;
+        if trimmed {
+            let excess = history.len() - crate::history::MAX_ENTRIES;
+            history.drain(..excess);
+        }
+        if keep_at_start && lock(&self.config).keep_history {
+            let saved = if trimmed {
+                crate::history::rewrite_to(&self.history_path, &history)
+            } else {
+                crate::history::append_to(&self.history_path, &entry)
+            };
+            if let Err(error) = saved {
+                self.set_error(format!("save transcripts: {error:#}"));
+            }
+        }
+    }
+
+    pub(crate) fn clear_history(&self) {
+        let mut history = lock(&self.history);
+        history.clear();
+        if let Err(error) = crate::history::delete_at(&self.history_path) {
+            self.set_error(format!("clear transcripts: {error:#}"));
+        }
+    }
+
     pub(crate) fn copy_last(&self) -> Result<()> {
         let text = lock(&self.machine)
             .last()
@@ -460,6 +575,153 @@ impl Shared {
         self.set_status(format!("Using {model}. Loading it for offline dictation…"));
         self.prewarm_worker();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{os::unix::fs::PermissionsExt, process::Command, sync::Barrier};
+
+    fn isolated_shared(path: PathBuf) -> Arc<Shared> {
+        let mut shared = Shared::new();
+        shared.history_path = path;
+        *lock(&shared.history) = Vec::new();
+        *lock(&shared.config) = UserConfig::default();
+        Arc::new(shared)
+    }
+
+    fn transcript(id: u64) -> mumbl_core::Transcript {
+        mumbl_core::Transcript {
+            session_id: id,
+            raw: format!("raw {id}"),
+            cleaned: format!("clean {id}"),
+        }
+    }
+
+    #[test]
+    fn history_persists_only_when_enabled_at_start_and_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let shared = isolated_shared(path.clone());
+
+        shared.remember(&transcript(1), None, false);
+        assert!(!path.exists());
+        lock(&shared.config).keep_history = true;
+        shared.remember(&transcript(2), None, false);
+        assert!(!path.exists());
+        shared.remember(&transcript(3), None, true);
+        assert_eq!(crate::history::load_from(&path).len(), 1);
+
+        lock(&shared.config).keep_history = false;
+        shared.clear_history();
+        shared.remember(&transcript(4), None, true);
+        assert!(!path.exists());
+        assert_eq!(lock(&shared.history).len(), 1);
+    }
+
+    #[test]
+    fn clear_and_completed_dictation_leave_disk_and_memory_consistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let shared = isolated_shared(path.clone());
+        lock(&shared.config).keep_history = true;
+
+        for id in 0..20 {
+            shared.clear_history();
+            let barrier = Arc::new(Barrier::new(3));
+            let writer = {
+                let shared = shared.clone();
+                let barrier = barrier.clone();
+                thread::spawn(move || {
+                    barrier.wait();
+                    shared.remember(&transcript(id), None, true);
+                })
+            };
+            let clearer = {
+                let shared = shared.clone();
+                let barrier = barrier.clone();
+                thread::spawn(move || {
+                    barrier.wait();
+                    shared.clear_history();
+                })
+            };
+            barrier.wait();
+            writer.join().unwrap();
+            clearer.join().unwrap();
+            assert_eq!(*lock(&shared.history), crate::history::load_from(&path));
+        }
+    }
+
+    #[test]
+    fn chunk_pump_uses_worker_context_and_finishes_session() {
+        const CHILD_HOME: &str = "MUMBL_CHUNK_PUMP_TEST_HOME";
+        if std::env::var_os(CHILD_HOME).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "session::tests::chunk_pump_uses_worker_context_and_finishes_session",
+                ])
+                .env(CHILD_HOME, dir.path())
+                .env("XDG_DATA_HOME", dir.path())
+                .env("XDG_CONFIG_HOME", dir.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let model = mumbl_asr::model_path(&UserConfig::default().model);
+        fs::create_dir_all(model.parent().unwrap()).unwrap();
+        fs::write(&model, b"fake model").unwrap();
+        let home = PathBuf::from(std::env::var(CHILD_HOME).unwrap());
+        let worker = home.join("fake-worker");
+        fs::write(
+            &worker,
+            "#!/bin/sh\nprintf '%s\\n' '{\"id\":0,\"ok\":true,\"text\":\"ready:test\",\"error\":null}'\nIFS= read -r first || exit 1\ncase \"$first\" in *'\"vocabulary\":[\"Kubernetes\"]'*) ;; *) exit 1 ;; esac\nprintf '%s\\n' '{\"id\":1,\"chunk\":0,\"ok\":true,\"text\":\"Hello.\",\"error\":null}'\nIFS= read -r second || exit 1\ncase \"$second\" in *'\"initial_prompt\":\"Hello.\"'*) ;; *) exit 1 ;; esac\nprintf '%s\\n' '{\"id\":1,\"chunk\":1,\"ok\":true,\"text\":\"world.\",\"error\":null}'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+        let shared = Arc::new(Shared::new());
+        *lock(&shared.worker) = Some(WorkerClient::spawn(&worker, &model).unwrap());
+        let mut config = UserConfig::default();
+        config.vocabulary.push("Kubernetes".into());
+        let id = {
+            let mut machine = lock(&shared.machine);
+            let id = machine.start().unwrap();
+            machine.transition(id, SessionPhase::Finalizing).unwrap();
+            machine.transition(id, SessionPhase::Transcribing).unwrap();
+            id
+        };
+        let audio = home.join("audio.raw");
+        fs::write(&audio, vec![0_u8; 12_800]).unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        for index in 0..2 {
+            sender
+                .send(Chunk {
+                    index,
+                    byte_offset: u64::from(index) * 6400,
+                    byte_length: 6400,
+                    speech_start_ms: i64::from(index) * 300,
+                    speech_end_ms: i64::from(index) * 300 + 200,
+                })
+                .unwrap();
+        }
+        drop(sender);
+        let pieces = shared.pump_chunks(id, receiver, audio, &config).unwrap();
+        assert_eq!(pieces.len(), 2);
+        let raw = mumbl_core::join_pieces(&pieces);
+        assert_eq!(raw, "Hello. world.");
+        let result = lock(&shared.machine)
+            .finish(id, raw, &[], &config.text_cleanup)
+            .unwrap();
+        assert_eq!(result.cleaned, "Hello. World.");
     }
 }
 

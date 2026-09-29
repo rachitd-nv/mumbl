@@ -65,6 +65,12 @@ pub fn snippets_dir() -> PathBuf {
         .join("mumbl/snippets")
 }
 
+pub fn history_path() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("mumbl/history.jsonl")
+}
+
 pub fn config_path() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -220,6 +226,56 @@ pub fn focused_window() -> Option<FocusTarget> {
     })
 }
 
+/// Stdout of a helper that must not delay dictation. Reads at most 64 KiB.
+fn quick_output(mut command: Command, timeout: Duration) -> Option<String> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.take(64 * 1024).read_to_end(&mut bytes);
+        let _ = sender.send(bytes);
+    });
+    let bytes = receiver.recv_timeout(timeout).ok();
+    let _ = child.kill();
+    let _ = child.wait();
+    let text = String::from_utf8_lossy(&bytes?).trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+/// The title of an X11 window, when available.
+pub fn window_title(window_id: &str) -> Option<String> {
+    if !command_exists("xdotool") {
+        return None;
+    }
+    let mut command = Command::new("xdotool");
+    command.args(["getwindowname", window_id]);
+    quick_output(command, Duration::from_millis(300))
+}
+
+/// The currently highlighted text (the primary selection), when a helper can
+/// read it without changing the clipboard.
+pub fn primary_selection() -> Option<String> {
+    let wayland = env::var("XDG_SESSION_TYPE").ok().as_deref() == Some("wayland");
+    let command = if wayland && command_exists("wl-paste") {
+        let mut command = Command::new("wl-paste");
+        command.args(["--primary", "--no-newline"]);
+        command
+    } else if x_display_available() && command_exists("xclip") {
+        let mut command = Command::new("xclip");
+        command.args(["-o", "-selection", "primary"]);
+        command
+    } else {
+        return None;
+    };
+    quick_output(command, Duration::from_millis(300))
+}
+
 /// The window's class name (for example `firefox`, `code`), tidied for display.
 fn window_class_name(window_id: &str) -> Option<String> {
     let output = Command::new("xdotool")
@@ -313,41 +369,65 @@ pub fn deliver_text_to_checked(
     target: Option<&FocusTarget>,
     is_current: impl Fn() -> bool,
 ) -> Result<DeliveryOutcome> {
-    if !is_current() {
-        return Ok(DeliveryOutcome::Cancelled);
-    }
-    copy_text(text)?;
-    thread::sleep(Duration::from_millis(80));
-    if !is_current() {
-        return Ok(DeliveryOutcome::Cancelled);
-    }
     let session = env::var("XDG_SESSION_TYPE").unwrap_or_default();
-    let status = if session == "x11" && command_exists("xdotool") {
-        if let Some(target) = target {
-            let activated = Command::new("xdotool")
+    let x11 = session == "x11" && command_exists("xdotool");
+    let wayland = session == "wayland" && command_exists("wtype");
+    deliver_with_steps(
+        text,
+        if x11 { target } else { None },
+        is_current,
+        copy_text,
+        || thread::sleep(Duration::from_millis(80)),
+        |target| {
+            Ok(Command::new("xdotool")
                 .args(["windowactivate", "--sync", &target.window_id])
-                .status()?;
-            if !activated.success() {
-                return Ok(DeliveryOutcome::ManualRequired);
+                .status()?
+                .success())
+        },
+        || {
+            if x11 {
+                Ok(Command::new("xdotool")
+                    .args(["key", "--clearmodifiers", "ctrl+v"])
+                    .status()?
+                    .success())
+            } else if wayland {
+                Ok(Command::new("wtype")
+                    .args(["-M", "ctrl", "v", "-m", "ctrl"])
+                    .status()?
+                    .success())
+            } else {
+                Ok(false)
             }
-        }
-        if !is_current() {
-            return Ok(DeliveryOutcome::Cancelled);
-        }
-        Command::new("xdotool")
-            .args(["key", "--clearmodifiers", "ctrl+v"])
-            .status()?
-    } else if session == "wayland" && command_exists("wtype") {
-        if !is_current() {
-            return Ok(DeliveryOutcome::Cancelled);
-        }
-        Command::new("wtype")
-            .args(["-M", "ctrl", "v", "-m", "ctrl"])
-            .status()?
-    } else {
+        },
+    )
+}
+
+fn deliver_with_steps(
+    text: &str,
+    target: Option<&FocusTarget>,
+    is_current: impl Fn() -> bool,
+    copy: impl FnOnce(&str) -> Result<()>,
+    settle: impl FnOnce(),
+    activate: impl FnOnce(&FocusTarget) -> Result<bool>,
+    paste: impl FnOnce() -> Result<bool>,
+) -> Result<DeliveryOutcome> {
+    if !is_current() {
+        return Ok(DeliveryOutcome::Cancelled);
+    }
+    copy(text)?;
+    settle();
+    if !is_current() {
+        return Ok(DeliveryOutcome::Cancelled);
+    }
+    if let Some(target) = target
+        && !activate(target)?
+    {
         return Ok(DeliveryOutcome::ManualRequired);
-    };
-    if status.success() {
+    }
+    if !is_current() {
+        return Ok(DeliveryOutcome::Cancelled);
+    }
+    if paste()? {
         Ok(DeliveryOutcome::Attempted)
     } else {
         Ok(DeliveryOutcome::ManualRequired)
@@ -476,6 +556,7 @@ pub fn ensure_runtime_dir() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     #[test]
     fn parses_xrandr_monitor_geometry() {
@@ -516,5 +597,98 @@ mod tests {
             deliver_text_to_checked("private text", None, || false).unwrap(),
             DeliveryOutcome::Cancelled
         );
+    }
+
+    #[test]
+    fn cancellation_between_delivery_steps_never_pastes_late() {
+        let target = FocusTarget {
+            window_id: "42".into(),
+            app_name: None,
+        };
+        for allowed_checks in 0..=3 {
+            let checks = Cell::new(0);
+            let copies = Cell::new(0);
+            let activations = Cell::new(0);
+            let pastes = Cell::new(0);
+            let outcome = deliver_with_steps(
+                "private text",
+                Some(&target),
+                || {
+                    let previous = checks.get();
+                    checks.set(previous + 1);
+                    previous < allowed_checks
+                },
+                |_| {
+                    copies.set(copies.get() + 1);
+                    Ok(())
+                },
+                || {},
+                |_| {
+                    activations.set(activations.get() + 1);
+                    Ok(true)
+                },
+                || {
+                    pastes.set(pastes.get() + 1);
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            assert_eq!(copies.get(), usize::from(allowed_checks > 0));
+            assert_eq!(activations.get(), usize::from(allowed_checks > 1));
+            assert_eq!(pastes.get(), usize::from(allowed_checks > 2));
+            assert_eq!(
+                outcome,
+                if allowed_checks == 3 {
+                    DeliveryOutcome::Attempted
+                } else {
+                    DeliveryOutcome::Cancelled
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn failed_activation_and_paste_require_manual_delivery() {
+        let target = FocusTarget {
+            window_id: "42".into(),
+            app_name: None,
+        };
+        let pasted = Cell::new(false);
+        let outcome = deliver_with_steps(
+            "text",
+            Some(&target),
+            || true,
+            |_| Ok(()),
+            || {},
+            |_| Ok(false),
+            || {
+                pasted.set(true);
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, DeliveryOutcome::ManualRequired);
+        assert!(!pasted.get());
+
+        let outcome = deliver_with_steps(
+            "text",
+            None,
+            || true,
+            |_| Ok(()),
+            || {},
+            |_| Ok(true),
+            || Ok(false),
+        )
+        .unwrap();
+        assert_eq!(outcome, DeliveryOutcome::ManualRequired);
+    }
+
+    #[test]
+    fn screen_context_helper_is_bounded_by_timeout() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exec sleep 2"]);
+        let start = Instant::now();
+        assert!(quick_output(command, Duration::from_millis(30)).is_none());
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }

@@ -10,6 +10,8 @@ pub struct TextCleanupOptions {
     pub english: bool,
     pub remove_fillers: bool,
     pub spoken_commands: bool,
+    /// Keep only the corrected value in "two, actually three".
+    pub self_corrections: bool,
     pub normalize_numbers_dates: bool,
     /// Write every spelled-out cardinal as digits, not just unambiguous quantities.
     pub numbers_as_digits: bool,
@@ -23,6 +25,7 @@ impl Default for TextCleanupOptions {
             english: true,
             remove_fillers: true,
             spoken_commands: true,
+            self_corrections: true,
             normalize_numbers_dates: true,
             numbers_as_digits: true,
             experimental_prompt_bias: false,
@@ -37,6 +40,8 @@ enum Kind {
     Break,
     Mark,
     Literal,
+    /// A generated list marker such as "1." or "-"; the item is capitalized.
+    Item,
 }
 #[derive(Clone, Debug)]
 struct Token {
@@ -70,6 +75,12 @@ fn scan(input: &str) -> Vec<Token> {
         {
             out.push(token(span, Kind::Literal));
             at += span.len();
+            continue;
+        }
+        let domain = span.trim_end_matches(['.', ',', '!', '?', ';', ':', ')']);
+        if looks_like_domain(domain) {
+            out.push(token(domain, Kind::Literal));
+            at += domain.len();
             continue;
         }
         let closing = match c {
@@ -123,6 +134,18 @@ fn scan(input: &str) -> Vec<Token> {
     }
     out
 }
+const TLDS: [&str; 16] = [
+    "com", "org", "net", "io", "dev", "ai", "edu", "gov", "co", "uk", "in", "de", "app", "me",
+    "us", "info",
+];
+fn looks_like_domain(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('.').collect();
+    parts.len() >= 2
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        && TLDS.contains(&parts[parts.len() - 1].to_ascii_lowercase().as_str())
+}
 fn phrase(ts: &[Token], at: usize, words: &str) -> Option<usize> {
     let mut i = at;
     for (n, word) in words.split(' ').enumerate() {
@@ -140,12 +163,208 @@ fn phrase(ts: &[Token], at: usize, words: &str) -> Option<usize> {
     }
     Some(i)
 }
-const COMMANDS: [(&str, &str); 4] = [
+/// An empty symbol retracts the previous sentence.
+const COMMANDS: [(&str, &str); 11] = [
     ("new paragraph", "\n\n"),
     ("new line", "\n"),
+    ("scratch that", ""),
+    ("question mark", "?"),
+    ("exclamation point", "!"),
+    ("exclamation mark", "!"),
+    ("semicolon", ";"),
+    ("colon", ":"),
+    ("full stop", "."),
     ("comma", ","),
     ("period", "."),
 ];
+const PUNCTUATION: [&str; 6] = [",", ".", "?", "!", ":", ";"];
+/// Commands that act on the words after them.
+const WORD_COMMANDS: [&str; 7] = [
+    "bullet point",
+    "all caps",
+    "snake case",
+    "camel case",
+    "pascal case",
+    "kebab case",
+    "constant case",
+];
+/// Joins the words after a case command up to punctuation, a line break or
+/// "end case": "camel case user id" -> "userId".
+fn code_case(ts: &[Token], name: &str, after: usize) -> Option<(String, usize)> {
+    let (mut words, mut stop, mut at) = (Vec::new(), after, after);
+    while let Some(w) = next_word(ts, at) {
+        if let Some(end) = phrase(ts, w, "end case") {
+            stop = end;
+            break;
+        }
+        words.extend(
+            ts[w]
+                .text
+                .split('-')
+                .map(|part| {
+                    part.chars()
+                        .filter(|c| c.is_alphanumeric())
+                        .collect::<String>()
+                        .to_lowercase()
+                })
+                .filter(|part| !part.is_empty()),
+        );
+        stop = w + 1;
+        at = w + 1;
+    }
+    if words.is_empty() {
+        return None;
+    }
+    let capital = |w: &str| {
+        let mut chars = w.chars();
+        chars
+            .next()
+            .map(|c| c.to_uppercase().collect::<String>() + chars.as_str())
+            .unwrap_or_default()
+    };
+    let text = match name {
+        "snake case" => words.join("_"),
+        "kebab case" => words.join("-"),
+        "constant case" => words.join("_").to_uppercase(),
+        "pascal case" => words.iter().map(|w| capital(w)).collect(),
+        _ => {
+            let rest: String = words[1..].iter().map(|w| capital(w)).collect();
+            format!("{}{rest}", words[0])
+        }
+    };
+    Some((text, stop))
+}
+/// Put a list marker at the start of a new line.
+fn start_item(out: &mut Vec<Token>, marker: &str) {
+    while out
+        .last()
+        .is_some_and(|t| t.kind == Kind::Space || t.text == "," && !t.generated)
+    {
+        out.pop();
+    }
+    if out.iter().any(|t| t.kind != Kind::Space)
+        && out.last().is_some_and(|t| t.kind != Kind::Break)
+    {
+        let mut line = token("\n", Kind::Break);
+        line.generated = true;
+        out.push(line);
+    }
+    let mut item = token(marker, Kind::Item);
+    item.generated = true;
+    out.push(item);
+    out.push(token(" ", Kind::Space));
+}
+/// "first, ... second, ..." becomes a numbered list. Each ordinal starts a
+/// sentence or clause ("buy milk, and second, call mom") and is followed by a
+/// comma; at least two must run in order from "first".
+/// `open` is the last item of a list delivered just before this dictation;
+/// an ordinal right at the start that follows it continues that list.
+fn lists(ts: Vec<Token>, open: Option<u32>) -> Vec<Token> {
+    // (ordinal, index where the marker and its connectors start, index after
+    // the ordinal and its comma)
+    let mut markers = Vec::new();
+    for i in 0..ts.len() {
+        let Some(n) =
+            word_at(&ts, i).and_then(|w| ordinal(&w).or_else(|| ordinal(w.strip_suffix("ly")?)))
+        else {
+            continue;
+        };
+        // Swallow connectors: "..., and then second, ...".
+        let mut start = i;
+        let prev = loop {
+            let mut k = start;
+            while k > 0 && ts[k - 1].kind == Kind::Space {
+                k -= 1;
+            }
+            match word_at(&ts, k.wrapping_sub(1)) {
+                Some(w) if matches!(w.as_str(), "and" | "then") => start = k - 1,
+                _ => break k.checked_sub(1),
+            }
+        };
+        let at_start = prev.is_none_or(|p| {
+            ts[p].kind == Kind::Break
+                || matches!(ts[p].text.as_str(), "." | "!" | "?" | "," | ";" | ":")
+        });
+        if at_start
+            && ts
+                .get(i + 1)
+                .is_some_and(|t| matches!(t.text.as_str(), "," | ":"))
+        {
+            markers.push((n, start, i + 2));
+        }
+    }
+    let leading = |start: usize| ts[..start].iter().all(|t| t.kind == Kind::Space);
+    let continues =
+        |marker: &(u32, usize, usize)| open.is_some_and(|n| marker.0 == n + 1) && leading(marker.1);
+    let mut items = Vec::new();
+    let mut run: Vec<(u32, usize, usize)> = Vec::new();
+    // A continued list is already established, so one item is enough.
+    let complete =
+        |run: &Vec<(u32, usize, usize)>| run.len() >= 2 || run.first().is_some_and(continues);
+    for marker in markers {
+        let starts = marker.0 == 1 || continues(&marker);
+        if starts || run.last().is_none_or(|last| last.0 + 1 != marker.0) {
+            if complete(&run) {
+                items.append(&mut run);
+            }
+            run.clear();
+            if !starts {
+                continue;
+            }
+        }
+        run.push(marker);
+    }
+    if complete(&run) {
+        items.append(&mut run);
+    }
+    if items.is_empty() {
+        return ts;
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    for (n, start, end) in items {
+        out.extend_from_slice(&ts[i..start]);
+        if n > 1 {
+            // The previous item ends here; drop its trailing pause marks.
+            while out.last().is_some_and(|t| {
+                t.kind == Kind::Space || matches!(t.text.as_str(), "." | "," | ";")
+            }) {
+                out.pop();
+            }
+        }
+        start_item(&mut out, &format!("{n}."));
+        i = end;
+        while ts.get(i).is_some_and(|t| t.kind == Kind::Space) {
+            i += 1;
+        }
+    }
+    out.extend_from_slice(&ts[i..]);
+    out
+}
+/// Remove the sentence the speaker just retracted.
+fn scratch(out: &mut Vec<Token>) {
+    while out.last().is_some_and(|t| t.kind == Kind::Space) {
+        out.pop();
+    }
+    match out.last() {
+        Some(t) if t.kind == Kind::Break => {
+            out.pop();
+            return;
+        }
+        Some(t) if t.kind == Kind::Mark && PUNCTUATION.contains(&t.text.as_str()) => {
+            out.pop();
+        }
+        _ => {}
+    }
+    while let Some(t) = out.last() {
+        if t.kind == Kind::Break
+            || t.kind == Kind::Mark && matches!(t.text.as_str(), "." | "!" | "?")
+        {
+            break;
+        }
+        out.pop();
+    }
+}
 fn commands(ts: Vec<Token>) -> Vec<Token> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -153,6 +372,38 @@ fn commands(ts: Vec<Token>) -> Vec<Token> {
         let escaped = phrase(&ts, i, "literal")
             .filter(|&end| ts.get(end).is_some_and(|t| t.kind == Kind::Space));
         let start = escaped.map_or(i, |end| end + 1);
+        if let Some((name, end)) = WORD_COMMANDS
+            .iter()
+            .find_map(|name| phrase(&ts, start, name).map(|end| (*name, end)))
+        {
+            if escaped.is_some() {
+                out.push(token(name, Kind::Literal));
+                i = end;
+                continue;
+            }
+            if name == "bullet point" {
+                start_item(&mut out, "-");
+                i = end;
+                if ts
+                    .get(i)
+                    .is_some_and(|t| matches!(t.text.as_str(), "," | "." | ":"))
+                {
+                    i += 1;
+                }
+                continue;
+            }
+            if name == "all caps" {
+                if let Some(w) = next_word(&ts, end) {
+                    out.push(token(ts[w].text.to_uppercase(), Kind::Literal));
+                    i = w + 1;
+                    continue;
+                }
+            } else if let Some((text, stop)) = code_case(&ts, name, end) {
+                out.push(token(text, Kind::Literal));
+                i = stop;
+                continue;
+            }
+        }
         if let Some((name, symbol, end)) = COMMANDS
             .iter()
             .find_map(|(name, symbol)| phrase(&ts, start, name).map(|end| (*name, *symbol, end)))
@@ -164,11 +415,26 @@ fn commands(ts: Vec<Token>) -> Vec<Token> {
             } else {
                 Kind::Mark
             };
-            if escaped.is_none() && matches!(symbol, "," | ".") {
+            if escaped.is_none() && symbol.is_empty() {
+                scratch(&mut out);
+                i = end;
+                if ts
+                    .get(i)
+                    .is_some_and(|t| PUNCTUATION.contains(&t.text.as_str()))
+                {
+                    i += 1;
+                }
+                continue;
+            }
+            if escaped.is_none() && PUNCTUATION.contains(&symbol) {
                 while out.last().is_some_and(|t: &Token| t.kind == Kind::Space) {
                     out.pop();
                 }
-                if out.last().is_some_and(|t| t.text == symbol) {
+                // Recognition often punctuates before the spoken mark.
+                if out
+                    .last()
+                    .is_some_and(|t| t.text == symbol || matches!(t.text.as_str(), "," | "."))
+                {
                     out.pop();
                 }
             }
@@ -180,7 +446,7 @@ fn commands(ts: Vec<Token>) -> Vec<Token> {
             if escaped.is_none()
                 && ts
                     .get(i)
-                    .is_some_and(|t| matches!(t.text.as_str(), "," | "."))
+                    .is_some_and(|t| PUNCTUATION.contains(&t.text.as_str()))
             {
                 i += 1;
             }
@@ -250,6 +516,50 @@ pub fn clean_text_with_options(
     replacements: &[Replacement],
     options: &TextCleanupOptions,
 ) -> String {
+    clean_text_after(input, replacements, options, None)
+}
+/// Number of the list item that `text` ends with, 0 for a bullet.
+fn trailing_item(text: &str) -> Option<u32> {
+    let line = text.trim_end().rsplit('\n').next()?;
+    if line.starts_with("- ") {
+        return Some(0);
+    }
+    let (number, rest) = line.split_once(". ")?;
+    (!rest.is_empty() && !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()))
+        .then(|| number.parse().ok())
+        .flatten()
+}
+/// Cleans a dictation that will be inserted right after `previous`, the text
+/// delivered to the same place moments ago: a list it ended with continues
+/// ("seventh, ..." becomes "7."), and prose is separated by a space.
+pub fn clean_text_after(
+    input: &str,
+    replacements: &[Replacement],
+    options: &TextCleanupOptions,
+    previous: Option<&str>,
+) -> String {
+    let open_list = previous.and_then(trailing_item);
+    let mut output = clean_tokens(input, replacements, options, open_list);
+    let Some(previous) = previous.filter(|p| !p.is_empty() && !output.is_empty()) else {
+        return output;
+    };
+    let continues_list = open_list.is_some() && trailing_item(&format!("\n{output}")).is_some();
+    if continues_list && !output.starts_with('\n') {
+        output.insert(0, '\n');
+    } else if !previous.ends_with(char::is_whitespace)
+        && !output.starts_with(char::is_whitespace)
+        && !output.starts_with([',', '.', '?', '!', ';', ':', ')'])
+    {
+        output.insert(0, ' ');
+    }
+    output
+}
+fn clean_tokens(
+    input: &str,
+    replacements: &[Replacement],
+    options: &TextCleanupOptions,
+    open_list: Option<u32>,
+) -> String {
     let mut ts = scan(input);
     let originally_substantive = ts
         .iter()
@@ -260,6 +570,12 @@ pub fn clean_text_with_options(
         }
         if options.remove_fillers {
             ts = fillers(ts);
+        }
+        if options.self_corrections {
+            ts = corrections(ts);
+        }
+        if options.spoken_commands {
+            ts = lists(ts, open_list.filter(|&n| n > 0));
         }
         if options.normalize_numbers_dates {
             ts = normalize(ts, options.numbers_as_digits);
@@ -274,11 +590,49 @@ pub fn clean_text_with_options(
     }
     let mut output = format_tokens(&ts, options.smart_punctuation);
     for replacement in replacements {
-        if !replacement.from.is_empty() {
+        if replacement.whole_word {
+            let from = replacement.from.trim();
+            if !from.is_empty() {
+                output = replace_whole_words(&output, from, &replacement.to);
+            }
+        } else if !replacement.from.is_empty() {
             output = output.replace(&replacement.from, &replacement.to);
         }
     }
     output
+}
+
+/// Byte length of `needle` at the start of `hay`, compared case-insensitively.
+fn match_len(hay: &str, needle: &str) -> Option<usize> {
+    let mut chars = hay.char_indices();
+    for n in needle.chars() {
+        let (_, c) = chars.next()?;
+        if !c.to_lowercase().eq(n.to_lowercase()) {
+            return None;
+        }
+    }
+    Some(chars.next().map_or(hay.len(), |(i, _)| i))
+}
+fn replace_whole_words(text: &str, from: &str, to: &str) -> String {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        if text[..i].chars().next_back().is_none_or(|c| !word(c)) {
+            if let Some(len) = match_len(rest, from) {
+                if rest[len..].chars().next().is_none_or(|c| !word(c)) {
+                    out.push_str(to);
+                    i += len;
+                    continue;
+                }
+            }
+        }
+        let c = rest.chars().next().unwrap();
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
 }
 
 fn format_tokens(ts: &[Token], smart: bool) -> String {
@@ -290,6 +644,16 @@ fn format_tokens(ts: &[Token], smart: bool) -> String {
         match t.kind {
             Kind::Space => {
                 pending_space = true;
+                continue;
+            }
+            Kind::Item => {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push(' ');
+                }
+                out.push_str(&t.text);
+                capitalize = true;
+                after_sentence_period = false;
+                pending_space = false;
                 continue;
             }
             Kind::Break => {
@@ -395,18 +759,25 @@ fn finish_paragraph(out: &mut String) {
     let trailing_newlines = out.len() - out.trim_end_matches('\n').len();
     let end = out.len() - trailing_newlines;
     let text = &out[..end];
-    if text.trim().is_empty() || ends_sentence(text) {
+    let last_line = text.rsplit('\n').next().unwrap_or("");
+    if text.trim().is_empty() {
         return;
     }
-    let last_line = text.rsplit('\n').next().unwrap_or("");
-    if !last_line.chars().any(char::is_alphanumeric) {
+    if trailing_item(last_line).is_some() {
+        // List items read as fragments; keep them uniform without periods.
+        if text.ends_with('.') && !text.ends_with("..") {
+            out.remove(end - 1);
+        }
+        return;
+    }
+    if ends_sentence(text) || !last_line.chars().any(char::is_alphanumeric) {
         return;
     }
     let insertion = text.trim_end_matches(['"', '\'', '”', '’', ')', ']']).len();
     if text[..insertion]
         .chars()
         .next_back()
-        .is_some_and(char::is_alphanumeric)
+        .is_some_and(|c| c.is_alphanumeric() || c == '%')
     {
         out.insert(insertion, '.');
     }
@@ -473,7 +844,20 @@ fn ordinal(s: &str) -> Option<u32> {
     .iter()
     .position(|&v| v == s)
     .map(|n| n as u32 + 1)
-    .or_else(|| (s == "thirtieth").then_some(30))
+    .or_else(|| {
+        [
+            "thirtieth",
+            "fortieth",
+            "fiftieth",
+            "sixtieth",
+            "seventieth",
+            "eightieth",
+            "ninetieth",
+        ]
+        .iter()
+        .position(|&v| v == s)
+        .map(|n| 30 + n as u32 * 10)
+    })
 }
 fn number(ts: &[Token], i: usize, ord: bool) -> Option<(u32, usize)> {
     let t = ts.get(i)?;
@@ -537,15 +921,28 @@ fn cardinal_word(s: &str) -> Option<u64> {
     }
     small_number(s).map(u64::from)
 }
+/// Ordinal word value, including compounds such as "twenty-first".
+fn ordinal_word(s: &str) -> Option<u64> {
+    if let Some((a, b)) = s.split_once('-') {
+        let (a, b) = (small_number(a)?, ordinal(b)?);
+        return (a >= 20 && a % 10 == 0 && (1..10).contains(&b)).then_some((a + b) as u64);
+    }
+    ordinal(s).map(u64::from)
+}
 fn word_at(ts: &[Token], i: usize) -> Option<String> {
     ts.get(i)
         .filter(|t| t.kind == Kind::Word)
         .map(|t| t.text.to_ascii_lowercase())
 }
-/// Parses a spelled-out cardinal such as "one hundred and three", "twenty-one
-/// thousand" or the year form "nineteen ninety nine". Returns the value, the
-/// token index after it and the number of words consumed.
-fn cardinal(ts: &[Token], start: usize) -> Option<(u64, usize, usize)> {
+struct Spoken {
+    value: u64,
+    end: usize,
+    words: usize,
+    ordinal: bool,
+}
+/// Parses a spelled-out number such as "one hundred and three", "twenty-one
+/// thousand", "twenty first" or the year form "nineteen ninety nine".
+fn cardinal(ts: &[Token], start: usize) -> Option<Spoken> {
     #[derive(PartialEq, Clone, Copy)]
     enum Last {
         None,
@@ -556,7 +953,7 @@ fn cardinal(ts: &[Token], start: usize) -> Option<(u64, usize, usize)> {
         Scale,
     }
     let (mut total, mut current, mut last, mut last_scale) = (0u64, 0u64, Last::None, u64::MAX);
-    let (mut i, mut end, mut words) = (start, start, 0);
+    let (mut i, mut end, mut words, mut is_ordinal) = (start, start, 0, false);
     while let Some(s) = word_at(ts, i) {
         let accepted = if s == "hundred" {
             if matches!(last, Last::Unit | Last::Teen | Last::Tens) && (1..100).contains(&current) {
@@ -584,14 +981,19 @@ fn cardinal(ts: &[Token], start: usize) -> Option<(u64, usize, usize)> {
         } else if s == "and" {
             // Only inside a number: "one hundred and three".
             if matches!(last, Last::Hundred | Last::Scale)
-                && next_word(ts, i + 1)
-                    .is_some_and(|j| cardinal_word(&ts[j].text.to_ascii_lowercase()).is_some())
+                && next_word(ts, i + 1).is_some_and(|j| {
+                    let w = ts[j].text.to_ascii_lowercase();
+                    cardinal_word(&w).is_some() || ordinal_word(&w).is_some()
+                })
             {
                 i += 2;
                 continue;
             }
             false
-        } else if let Some(n) = cardinal_word(&s) {
+        } else if let Some((n, ord)) = cardinal_word(&s)
+            .map(|n| (n, false))
+            .or_else(|| ordinal_word(&s).map(|n| (n, true)))
+        {
             let open = matches!(last, Last::None | Last::Hundred | Last::Scale);
             let kind = if s.contains('-') || n >= 20 {
                 Last::Tens
@@ -609,18 +1011,25 @@ fn cardinal(ts: &[Token], start: usize) -> Option<(u64, usize, usize)> {
             if fits && !(n == 0 && last != Last::None) {
                 current += n;
                 last = kind;
+                is_ordinal = ord;
                 true
-            } else if total == 0
+            } else if !ord
+                && total == 0
                 && words > 0
                 && (11..=20).contains(&current)
                 && matches!(kind, Last::Teen | Last::Tens)
             {
                 // Year form: "nineteen ninety nine", "twenty twenty four".
-                let (rest, stop, used) = cardinal(ts, i)?;
-                if !(10..100).contains(&rest) {
+                let rest = cardinal(ts, i)?;
+                if rest.ordinal || !(10..100).contains(&rest.value) {
                     break;
                 }
-                return Some((current * 100 + rest, stop, words + used));
+                return Some(Spoken {
+                    value: current * 100 + rest.value,
+                    end: rest.end,
+                    words: words + rest.words,
+                    ordinal: false,
+                });
             } else {
                 false
             }
@@ -632,12 +1041,213 @@ fn cardinal(ts: &[Token], start: usize) -> Option<(u64, usize, usize)> {
         }
         words += 1;
         end = i + 1;
+        if is_ordinal {
+            break;
+        }
         match next_word(ts, end) {
             Some(j) => i = j,
             None => break,
         }
     }
-    (words > 0 && last != Last::None).then_some((total + current, end, words))
+    (words > 0 && last != Last::None).then_some(Spoken {
+        value: total + current,
+        end,
+        words,
+        ordinal: is_ordinal,
+    })
+}
+/// Three or more digits read one at a time: "five five five oh one".
+fn digit_string(ts: &[Token], start: usize) -> Option<(String, usize)> {
+    let (mut digits, mut end, mut i) = (String::new(), start, start);
+    let mut pending_oh = 0;
+    while let Some(s) = word_at(ts, i) {
+        if s == "oh" && !digits.is_empty() {
+            pending_oh += 1;
+        } else if let Some(d) = small_number(&s).filter(|&d| d < 10) {
+            // A trailing "oh" is more likely the interjection, so zeros are
+            // only committed once another digit follows.
+            digits.extend(std::iter::repeat_n('0', pending_oh));
+            pending_oh = 0;
+            digits.push(char::from_digit(d, 10).unwrap());
+            end = i + 1;
+        } else {
+            break;
+        }
+        match next_word(ts, i + 1) {
+            Some(j) => i = j,
+            None => break,
+        }
+    }
+    if digits.len() >= 3 {
+        Some((digits, end))
+    } else {
+        None
+    }
+}
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    if n < 10_000 {
+        return digits;
+    }
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+fn ordinal_suffix(n: u64) -> &'static str {
+    match (n % 10, n % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    }
+}
+/// Words joined by spoken "dot": "example dot com".
+fn dotted(ts: &[Token], start: usize) -> Option<(Vec<String>, usize)> {
+    let valid = |s: &str| {
+        s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    };
+    let first = word_at(ts, start).filter(|w| valid(w))?;
+    let (mut parts, mut end) = (vec![first], start + 1);
+    while let Some(d) = next_word(ts, end).filter(|&d| ts[d].text.eq_ignore_ascii_case("dot")) {
+        let Some(w) = next_word(ts, d + 1).filter(|&w| valid(&ts[w].text)) else {
+            break;
+        };
+        parts.push(ts[w].text.to_ascii_lowercase());
+        end = w + 1;
+    }
+    Some((parts, end))
+}
+fn domain(ts: &[Token], start: usize) -> Option<(String, usize)> {
+    let (parts, end) = dotted(ts, start)?;
+    let name = parts.join(".");
+    looks_like_domain(&name).then_some((name, end))
+}
+/// "john at example dot com", "example dot com".
+fn address(ts: &[Token], start: usize) -> Option<(String, usize)> {
+    let (local, end) = dotted(ts, start)?;
+    if let Some(at) = next_word(ts, end).filter(|&a| ts[a].text.eq_ignore_ascii_case("at")) {
+        if let Some((host, stop)) = next_word(ts, at + 1).and_then(|h| domain(ts, h)) {
+            return Some((format!("{}@{host}", local.join(".")), stop));
+        }
+    }
+    domain(ts, start)
+}
+fn spoken_day(s: &str) -> bool {
+    matches!(
+        s,
+        "monday"
+            | "tuesday"
+            | "wednesday"
+            | "thursday"
+            | "friday"
+            | "saturday"
+            | "sunday"
+            | "today"
+            | "tomorrow"
+            | "tonight"
+            | "yesterday"
+    )
+}
+fn number_part(s: &str) -> bool {
+    cardinal_word(s).is_some()
+        || ordinal_word(s).is_some()
+        || s.chars().all(|c| c.is_ascii_digit())
+        || matches!(s, "hundred" | "thousand" | "million" | "billion" | "point")
+}
+/// A value that can be corrected, with an optional following noun or unit.
+fn correctable(ts: &[Token], start: usize) -> Option<(bool, usize, Option<usize>)> {
+    let first = word_at(ts, start)?;
+    if spoken_day(&first) {
+        return Some((false, start + 1, None));
+    }
+    if !number_part(&first) || first == "point" {
+        return None;
+    }
+    let mut end = start + 1;
+    while let Some(j) = next_word(ts, end) {
+        let w = ts[j].text.to_ascii_lowercase();
+        let joins = w == "and"
+            && next_word(ts, j + 1).is_some_and(|k| number_part(&ts[k].text.to_ascii_lowercase()));
+        if !number_part(&w) && !joins {
+            break;
+        }
+        end = j + 1;
+    }
+    let unit = next_word(ts, end).filter(|&j| correction_marker(ts, j).is_none());
+    Some((true, end, unit))
+}
+const CORRECTION_MARKERS: [&str; 7] = [
+    "no wait",
+    "i mean",
+    "or rather",
+    "make that",
+    "actually",
+    "sorry",
+    "no",
+];
+fn correction_marker(ts: &[Token], at: usize) -> Option<usize> {
+    CORRECTION_MARKERS.iter().find_map(|m| phrase(ts, at, m))
+}
+/// Skip spaces and pause punctuation between a value and its correction.
+fn skip_pause(ts: &[Token], mut i: usize) -> usize {
+    while ts.get(i).is_some_and(|t| {
+        t.kind == Kind::Space
+            || t.kind == Kind::Mark && matches!(t.text.as_str(), "," | "." | "…" | "-" | "—")
+    }) {
+        i += 1;
+    }
+    i
+}
+/// "two, actually three" -> "three"; "Tuesday, no, Wednesday" -> "Wednesday".
+/// Only numbers and days are corrected; arbitrary words are too ambiguous.
+fn corrections(ts: Vec<Token>) -> Vec<Token> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    'scan: while i < ts.len() {
+        if let Some((numeric, end, unit)) = correctable(&ts, i) {
+            let mut candidates = vec![(end, None)];
+            if let Some(u) = unit {
+                candidates.insert(0, (u + 1, Some(u)));
+            }
+            for (after, unit) in candidates {
+                let Some(marker_end) = correction_marker(&ts, skip_pause(&ts, after)) else {
+                    continue;
+                };
+                let k = skip_pause(&ts, marker_end);
+                let Some((same, end2, _)) = correctable(&ts, k) else {
+                    continue;
+                };
+                if same != numeric {
+                    continue;
+                }
+                // "two apples, no, three" keeps the noun for the new value.
+                let bare = ts[end2..]
+                    .iter()
+                    .find(|t| t.kind != Kind::Space)
+                    .is_none_or(|t| t.kind != Kind::Word);
+                if let Some(u) = unit.filter(|_| bare) {
+                    out.extend_from_slice(&ts[k..end2]);
+                    out.push(token(" ", Kind::Space));
+                    out.push(ts[u].clone());
+                    i = end2;
+                } else {
+                    // Rescan so "four, no five, no six" chains.
+                    i = k;
+                }
+                continue 'scan;
+            }
+        }
+        out.push(ts[i].clone());
+        i += 1;
+    }
+    out
 }
 /// "one" is often a pronoun rather than a quantity.
 fn pronoun_one(ts: &[Token], out: &[Token], end: usize) -> bool {
@@ -669,7 +1279,99 @@ fn pronoun_one(ts: &[Token], out: &[Token], end: usize) -> bool {
                 | "wrong"
                 | "big"
         )
-    }) || next.is_some_and(|n| matches!(n.as_str(), "another" | "by" | "day"))
+    }) || next.is_some_and(|n| matches!(n.as_str(), "another" | "by" | "day" | "of"))
+}
+fn previous_word(out: &[Token]) -> Option<String> {
+    out.iter()
+        .rev()
+        .find(|t| t.kind != Kind::Space)
+        .filter(|t| t.kind == Kind::Word)
+        .map(|t| t.text.to_ascii_lowercase())
+}
+/// Digits for the number starting at `i`, with its unit where one is spoken.
+fn digits_at(ts: &[Token], out: &[Token], i: usize) -> Option<(Token, usize)> {
+    if let Some((digits, end)) = digit_string(ts, i) {
+        return Some((token(digits, Kind::Literal), end));
+    }
+    // "at three thirty" is a clock time even without am or pm.
+    if previous_word(out).as_deref() == Some("at") {
+        if let Some((hour, e1)) = number(ts, i, false).filter(|&(h, _)| (1..=12).contains(&h)) {
+            if let Some((minute, e2)) = next_word(ts, e1).and_then(|j| number(ts, j, false)) {
+                let more = next_word(ts, e2).is_some_and(|j| numeric_word(&ts[j]));
+                if (10..60).contains(&minute) && !more {
+                    return Some((token(format!("{hour}:{minute:02}"), Kind::Literal), e2));
+                }
+            }
+        }
+    }
+    let spoken = cardinal(ts, i)?;
+    let lower = ts[i].text.to_ascii_lowercase();
+    if spoken.words == 1 && lower == "one" && pronoun_one(ts, out, spoken.end) {
+        return None;
+    }
+    if spoken.ordinal {
+        // First to ninth read better as words.
+        if spoken.words == 1 && spoken.value < 10 {
+            return None;
+        }
+        let text = format!("{}{}", grouped(spoken.value), ordinal_suffix(spoken.value));
+        return Some((token(text, Kind::Literal), spoken.end));
+    }
+    let mut text = grouped(spoken.value);
+    let mut stop = spoken.end;
+    // "three point one four" -> "3.14"
+    if let Some(p) = next_word(ts, stop).filter(|&p| ts[p].text.eq_ignore_ascii_case("point")) {
+        let mut fraction = String::new();
+        let mut k = p + 1;
+        while let Some((d, j)) = next_word(ts, k).and_then(|j| {
+            small_number(&ts[j].text.to_ascii_lowercase())
+                .filter(|&d| d < 10)
+                .map(|d| (d, j))
+        }) {
+            fraction.push(char::from_digit(d, 10).unwrap());
+            k = j + 1;
+        }
+        if !fraction.is_empty() {
+            text = format!("{text}.{fraction}");
+            stop = k;
+        } else if lower == "one" && spoken.words == 1 {
+            // "at one point"
+            return None;
+        }
+    }
+    if let Some(j) = next_word(ts, stop) {
+        let unit = ts[j].text.to_ascii_lowercase();
+        if let Some(end) = phrase(ts, j, "percent").or_else(|| phrase(ts, j, "per cent")) {
+            return Some((token(format!("{text}%"), Kind::Literal), end));
+        }
+        let symbol = match unit.as_str() {
+            "dollar" | "dollars" => Some("$"),
+            "euro" | "euros" => Some("€"),
+            "rupee" | "rupees" => Some("₹"),
+            _ => None,
+        };
+        if let Some(symbol) = symbol {
+            let mut end = j + 1;
+            // "five dollars and twenty cents" -> "$5.20"
+            if symbol == "$" && !text.contains('.') {
+                if let Some(cents) = next_word(ts, end)
+                    .filter(|&a| ts[a].text.eq_ignore_ascii_case("and"))
+                    .and_then(|a| next_word(ts, a + 1))
+                    .and_then(|c| cardinal(ts, c))
+                    .filter(|c| !c.ordinal && c.value < 100)
+                {
+                    if let Some(unit_end) = next_word(ts, cents.end)
+                        .and_then(|u| phrase(ts, u, "cents").or_else(|| phrase(ts, u, "cent")))
+                    {
+                        text = format!("{text}.{:02}", cents.value);
+                        end = unit_end;
+                    }
+                }
+            }
+            return Some((token(format!("{symbol}{text}"), Kind::Literal), end));
+        }
+    }
+    Some((token(text, Kind::Literal), stop))
 }
 fn normalize(ts: Vec<Token>, digits: bool) -> Vec<Token> {
     let months = [
@@ -691,6 +1393,11 @@ fn normalize(ts: Vec<Token>, digits: bool) -> Vec<Token> {
     while i < ts.len() {
         let lower = ts[i].text.to_ascii_lowercase();
         if ts[i].kind == Kind::Word {
+            if let Some((text, end)) = address(&ts, i) {
+                out.push(token(text, Kind::Literal));
+                i = end;
+                continue;
+            }
             if let Some(month) = months.iter().position(|&m| m == lower) {
                 if let Some((day, end)) = next_word(&ts, i + 1).and_then(|j| number(&ts, j, true)) {
                     let year_start = if ts.get(end).is_some_and(|t| t.text == ",") {
@@ -804,33 +1511,10 @@ fn normalize(ts: Vec<Token>, digits: bool) -> Vec<Token> {
                     }
                 }
                 if digits {
-                    if let Some((n, end, words)) = cardinal(&ts, i) {
-                        if !(words == 1 && lower == "one" && pronoun_one(&ts, &out, end)) {
-                            let mut text = n.to_string();
-                            let mut stop = end;
-                            // "three point one four" -> "3.14"
-                            if let Some(p) = next_word(&ts, end)
-                                .filter(|&p| ts[p].text.eq_ignore_ascii_case("point"))
-                            {
-                                let mut fraction = String::new();
-                                let mut k = p + 1;
-                                while let Some(d) = next_word(&ts, k).and_then(|j| {
-                                    small_number(&ts[j].text.to_ascii_lowercase())
-                                        .filter(|&d| d < 10)
-                                        .map(|d| (d, j))
-                                }) {
-                                    fraction.push(char::from_digit(d.0, 10).unwrap());
-                                    k = d.1 + 1;
-                                }
-                                if !fraction.is_empty() {
-                                    text = format!("{text}.{fraction}");
-                                    stop = k;
-                                }
-                            }
-                            out.push(token(text, Kind::Literal));
-                            i = stop;
-                            continue;
-                        }
+                    if let Some(token) = digits_at(&ts, &out, i) {
+                        out.push(token.0);
+                        i = token.1;
+                        continue;
                     }
                 }
             }
@@ -854,6 +1538,138 @@ mod tests {
         }
     }
     #[test]
+    fn lists_code_case_and_replacements() {
+        let options = TextCleanupOptions::default();
+        for (input, expected) in [
+            (
+                "Here is the plan. First, buy milk. Second, call mom. Third, rest.",
+                "Here is the plan.\n1. Buy milk\n2. Call mom\n3. Rest",
+            ),
+            (
+                "First, buy milk. Second, call mom.",
+                "1. Buy milk\n2. Call mom",
+            ),
+            (
+                "Okay, here's the plan. First, buy milk, second, call mom, third, paint the brush, and fourth, sign the autograph. And fifth, open the box, sixth, charge the cables, yeah.",
+                "Okay, here's the plan.\n1. Buy milk\n2. Call mom\n3. Paint the brush\n4. Sign the autograph\n5. Open the box\n6. Charge the cables, yeah",
+            ),
+            (
+                "Firstly, plan it, and then secondly, ship it.",
+                "1. Plan it\n2. Ship it",
+            ),
+            (
+                "wait a second, I'm first, okay",
+                "Wait a second, I'm first, okay.",
+            ),
+            ("First, buy milk. Then rest.", "First, buy milk. Then rest."),
+            (
+                "groceries bullet point milk, bullet point eggs",
+                "Groceries\n- Milk\n- Eggs",
+            ),
+            ("rename it to snake case user id", "Rename it to user_id."),
+            (
+                "use camel case get user name end case here",
+                "Use getUserName here.",
+            ),
+            ("pascal case http client, then", "HttpClient, then."),
+            ("kebab case main menu", "main-menu."),
+            ("constant case max retries", "MAX_RETRIES."),
+            ("literal snake case", "snake case."),
+            ("literal all caps", "all caps."),
+        ] {
+            assert_eq!(
+                clean_text_with_options(input, &[], &options),
+                expected,
+                "{input}"
+            );
+        }
+        let rule = |from: &str, to: &str| Replacement {
+            from: from.into(),
+            to: to.into(),
+            whole_word: true,
+        };
+        assert_eq!(
+            clean_text("cat concatenate Cat.", &[rule("cat", "dog")]),
+            "dog concatenate dog."
+        );
+        assert_eq!(
+            clean_text("ask jira about it", &[rule("jira", "JIRA")]),
+            "Ask JIRA about it."
+        );
+        assert_eq!(
+            clean_text("my mumbl's name", &[rule("mumbl", "Mumbl")]),
+            "My Mumbl's name."
+        );
+    }
+    #[test]
+    fn dictation_continues_previous_delivery() {
+        let options = TextCleanupOptions::default();
+        let previous = "Okay, here's the plan.\n1. Buy milk\n6. Charge my car";
+        for (input, expected) in [
+            (
+                "Seventh, drop off the boxes. Eighth, plug the cable in the monitor.",
+                "\n7. Drop off the boxes\n8. Plug the cable in the monitor",
+            ),
+            ("seventh, rest", "\n7. Rest"),
+            ("bullet point eggs", "\n- Eggs"),
+            ("And that's it.", " And that's it."),
+            // Only the next number continues the list.
+            ("Ninth, rest.", " Ninth, rest."),
+        ] {
+            assert_eq!(
+                clean_text_after(input, &[], &options, Some(previous)),
+                expected,
+                "{input}"
+            );
+        }
+        assert_eq!(
+            clean_text_after("bullet point eggs", &[], &options, Some("List:\n- Milk")),
+            "\n- Eggs"
+        );
+        assert_eq!(
+            clean_text_after("second thought", &[], &options, Some("Hello.")),
+            " Second thought."
+        );
+        assert_eq!(
+            clean_text_after("next", &[], &options, Some("Hello.\n")),
+            "Next."
+        );
+    }
+    #[test]
+    fn corrections_and_commands() {
+        let options = TextCleanupOptions::default();
+        for (input, expected) in [
+            ("I need two, actually three", "I need 3."),
+            ("meet at two pm, no, three", "Meet at 3pm."),
+            ("buy two apples, sorry, three", "Buy 3 apples."),
+            ("two apples, actually three oranges", "3 oranges."),
+            ("see you Tuesday, I mean Wednesday", "See you Wednesday."),
+            ("two actually", "2 actually."),
+            ("four, no five, no six", "6."),
+            ("at one point I left", "At one point I left."),
+            ("one of the best", "One of the best."),
+            ("one point five", "1.5."),
+            ("I actually like three", "I actually like 3."),
+            (
+                "hello period I hate this scratch that I love this",
+                "Hello. I love this.",
+            ),
+            ("I hate this. Scratch that. I love this.", "I love this."),
+            ("scratch that", ""),
+            ("literal scratch that", "scratch that."),
+            ("is it done question mark", "Is it done?"),
+            ("wow exclamation point", "Wow!"),
+            ("note colon buy milk", "Note: buy milk."),
+            ("this is all caps nasa", "This is NASA."),
+        ] {
+            assert_eq!(
+                clean_text_with_options(input, &[], &options),
+                expected,
+                "{input}"
+            );
+        }
+    }
+    #[test]
     fn numbers_as_digits() {
         let options = TextCleanupOptions::default();
         for (input, expected) in [
@@ -866,11 +1682,25 @@ mod tests {
             ("one hundred and five", "105."),
             ("twenty three hundred items", "2300 items."),
             ("two thousand twenty four", "2024."),
-            ("three million four hundred thousand", "3400000."),
+            ("three million four hundred thousand", "3,400,000."),
             ("nineteen ninety nine", "1999."),
             ("twenty twenty four", "2024."),
             ("three point one four", "3.14."),
-            ("five five five", "5 5 5."),
+            ("five five five", "555."),
+            ("call five five five oh one two three", "Call 5550123."),
+            ("twenty first century", "21st century."),
+            ("the fifteenth", "The 15th."),
+            ("the first time", "The first time."),
+            ("wait one second", "Wait 1 second."),
+            ("twelve thousand people", "12,000 people."),
+            ("ten percent", "10%."),
+            ("five dollars and twenty cents", "$5.20."),
+            ("twenty euros", "€20."),
+            ("see you at three thirty", "See you at 3:30."),
+            ("email john at example dot com", "Email john@example.com."),
+            ("visit example dot com today", "Visit example.com today."),
+            ("visit example.com.", "Visit example.com."),
+            ("meet at home", "Meet at home."),
             ("seventy", "70."),
             ("you and two others", "You and 2 others."),
             ("meet at three pm", "Meet at 3pm."),
@@ -939,6 +1769,7 @@ mod tests {
             clean_text_with_options(
                 "hello",
                 &[Replacement {
+                    whole_word: false,
                     from: "Hello.".into(),
                     to: "um new line".into()
                 }],
@@ -996,6 +1827,30 @@ mod tests {
                 cleaned,
                 "second pass: {input}"
             );
+        }
+    }
+
+    #[test]
+    fn built_in_cleanup_is_idempotent_for_mixed_dictation() {
+        let fragments = [
+            "hello",
+            "um",
+            "new line",
+            "period",
+            "three pm",
+            "a@example.com",
+            "école",
+            "first buy milk",
+            "I mean Wednesday",
+            "scratch that",
+        ];
+        for first in fragments {
+            for second in fragments {
+                let input = format!("{first} {second}");
+                let once = clean_text_with_options(&input, &[], &all());
+                let twice = clean_text_with_options(&once, &[], &all());
+                assert_eq!(twice, once, "{input}");
+            }
         }
     }
     #[test]

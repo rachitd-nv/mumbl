@@ -45,9 +45,12 @@ pub(crate) fn setting_row<R>(
     description: &str,
     control: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
+    // Text gets the width the control leaves. The control's width is measured
+    // each frame and reused on the next, so there is no fixed reservation.
+    let id = ui.id().with(("setting-row", title));
+    let control_width = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(48.0);
     ui.horizontal(|ui| {
-        let control_width = 300.0_f32.min(ui.available_width() * 0.42);
-        let text_width = (ui.available_width() - control_width - 16.0).max(160.0);
+        let text_width = (ui.available_width() - control_width - 24.0).max(160.0);
         ui.vertical(|ui| {
             ui.set_width(text_width);
             ui.label(egui::RichText::new(title).size(14.5));
@@ -55,10 +58,40 @@ pub(crate) fn setting_row<R>(
                 ui.add(egui::Label::new(muted(description).size(13.0)).wrap());
             }
         });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control)
-            .inner
+        let inner = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
+        let measured = inner.response.rect.width();
+        if (measured - control_width).abs() > 0.5 {
+            ui.data_mut(|d| d.insert_temp(id, measured));
+            ui.ctx().request_repaint();
+        }
+        inner.inner
     })
     .inner
+}
+
+/// A single-line field `width` wide, with the standard padding.
+pub(crate) fn text_field(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    hint: &str,
+    width: f32,
+) -> egui::Response {
+    ui.add(
+        egui::TextEdit::singleline(text)
+            .hint_text(hint)
+            .desired_width(width.max(60.0))
+            .margin(egui::Margin::symmetric(10, 8)),
+    )
+}
+
+/// A text-only secondary action such as Remove; quiet until hovered.
+pub(crate) fn subtle_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(muted(text).size(13.5))
+            .fill(egui::Color32::TRANSPARENT)
+            .stroke(egui::Stroke::NONE)
+            .min_size(egui::vec2(0.0, 30.0)),
+    )
 }
 
 /// A small tinted pill with fixed size; safe inside any layout.

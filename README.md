@@ -16,7 +16,15 @@ GNOME/KDE Wayland behavior must be certified on each declared OS release. Run `m
 
 ## Build and run
 
-Prerequisites: Rust 1.85 or newer, C/C++ build tools, CMake, clang/libclang, PulseAudio utilities (`parec`, `pactl`), `curl`, and the desktop helpers for the desired delivery mode.
+For a fresh Debian or Ubuntu x86-64 desktop, run the user-local installer from the checkout. It installs missing system packages, bootstraps the pinned Rust toolchain if needed, builds the app, downloads the default speech model and optional Silero model, and starts Mumbl in a graphical session:
+
+```bash
+./scripts/install-user.sh
+```
+
+It needs network access for the initial package, toolchain, and model downloads. It requests `sudo` for system packages; run the script as your desktop user. On other Linux distributions, install the equivalents of the packages listed in `scripts/install-user.sh` and the Rust toolchain from `rust-toolchain.toml` before building manually.
+
+For a manual build, prerequisites are Rust 1.95.0, C/C++ build tools, CMake, clang/libclang, PulseAudio utilities (`parec`, `pactl`), `curl`, and the desktop helpers for the desired delivery mode.
 
 ```bash
 cargo build --release --workspace
@@ -38,19 +46,13 @@ To verify the desktop insertion adapter without recording, focus a disposable te
 
 On GNOME, `mumblctl bind-gnome` creates a Windows-logo key + `Shift+Space` toggle shortcut. It only changes GNOME settings when explicitly invoked. On KDE, add a global shortcut that runs the absolute path to `mumblctl toggle`.
 
-For a user-local installation:
-
-```bash
-./scripts/install-user.sh
-```
-
-On Debian/Ubuntu the script installs any missing build tools and desktop helpers with a single `sudo apt-get` prompt, downloads the default and Silero models if they are not already present, and restarts a running Mumbl so the new build takes effect immediately. Run it again after `git pull` to update.
+Run the installer again after `git pull` to update. It restarts a running Mumbl so the new build takes effect immediately.
 
 Both the user-local installer and the Debian package install the same Mumbl launcher icon in scalable SVG and 256-pixel PNG formats. The desktop app also embeds the PNG for its windows.
 
 Finished phrases are recognised during natural pauses while you are still speaking, so after release only the last phrase remains to process. This can be turned off with **Transcribe while recording** on the Audio page of Settings to transcribe the whole recording at once. With the optional Silero voice activity model installed, the worker also trims leading and trailing silence and returns nothing for silent recordings instead of guessing.
 
-The app stores settings under `$XDG_CONFIG_HOME/mumbl`, models under `$XDG_DATA_HOME/mumbl/models`, and its protected control socket/temporary audio under `$XDG_RUNTIME_DIR/mumbl`. Temporary audio is deleted after recognition or cancellation. Transcript history is not persisted.
+The app stores settings under `$XDG_CONFIG_HOME/mumbl`, models under `$XDG_DATA_HOME/mumbl/models`, and its protected control socket/temporary audio under `$XDG_RUNTIME_DIR/mumbl`. Temporary audio is deleted after recognition or cancellation. The Overview page keeps recent transcripts in memory while Mumbl runs. Persistent history is off by default; turn on **Keep transcripts** on the Text page to save the newest 500 entries in `$XDG_DATA_HOME/mumbl/history.jsonl` (readable only by you). Turning it off deletes the saved history.
 
 ## Safety behavior
 
@@ -70,6 +72,9 @@ The app stores settings under `$XDG_CONFIG_HOME/mumbl`, models under `$XDG_DATA_
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+./scripts/test-package.sh
 ```
+
+With the default model installed and `espeak` available, `./scripts/test-worker-smoke.sh` also checks the real release worker and model through its IPC protocol. Desktop paste and shortcut certification still requires the sessions listed in [the compatibility record](docs/compatibility.md).
 
 See [the build plan](docs/build-plan.md), [architecture audit](docs/linux-dictation-audit.md), and [compatibility record](docs/compatibility.md).

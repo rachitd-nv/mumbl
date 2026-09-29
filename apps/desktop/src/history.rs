@@ -1,0 +1,196 @@
+//! Transcript history: kept in memory for Settings and, when the user opts in,
+//! in a private JSON-lines file so past dictations survive restarts.
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+/// Oldest entries are dropped beyond this many.
+pub(crate) const MAX_ENTRIES: usize = 500;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct HistoryEntry {
+    /// Milliseconds since the Unix epoch; also identifies the entry.
+    pub(crate) at: i64,
+    pub(crate) text: String,
+    #[serde(default)]
+    pub(crate) raw: String,
+    /// Application the text was dictated into, when known.
+    #[serde(default)]
+    pub(crate) app: Option<String>,
+}
+
+pub(crate) fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// Entries on disk, oldest first. Unreadable lines are skipped.
+pub(crate) fn load_from(path: &Path) -> Vec<HistoryEntry> {
+    let Ok(file) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<HistoryEntry> = BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_str(&line).ok())
+        .collect();
+    let excess = entries.len().saturating_sub(MAX_ENTRIES);
+    entries.drain(..excess);
+    entries
+}
+
+fn open(append: bool, path: &Path) -> Result<fs::File> {
+    fs::create_dir_all(path.parent().context("history path has no parent")?)?;
+    Ok(fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(append)
+        .truncate(!append)
+        .mode(0o600)
+        .open(path)?)
+}
+
+pub(crate) fn append_to(path: &Path, entry: &HistoryEntry) -> Result<()> {
+    let mut file = open(true, path)?;
+    writeln!(file, "{}", serde_json::to_string(entry)?)?;
+    Ok(())
+}
+
+/// Replace the file with `entries`, used after trimming old ones.
+pub(crate) fn rewrite_to(path: &Path, entries: &[HistoryEntry]) -> Result<()> {
+    let temporary = path.with_extension("jsonl.tmp");
+    let mut file = open(false, &temporary)?;
+    for entry in entries {
+        writeln!(file, "{}", serde_json::to_string(entry)?)?;
+    }
+    drop(file);
+    fs::rename(temporary, path)?;
+    Ok(())
+}
+
+pub(crate) fn delete_at(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
+fn local(ms: i64) -> libc::tm {
+    let seconds = (ms / 1000) as libc::time_t;
+    // SAFETY: localtime_r writes only into the provided, zero-initialised tm.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&seconds, &mut tm);
+        tm
+    }
+}
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/// Local calendar day, for grouping.
+pub(crate) fn day_key(ms: i64) -> (i32, i32) {
+    let tm = local(ms);
+    (tm.tm_year, tm.tm_yday)
+}
+
+/// "Today", "Yesterday", "Mon, Sep 28", or with the year when it differs.
+pub(crate) fn day_label(ms: i64, now: i64) -> String {
+    let day = day_key(ms);
+    if day == day_key(now) {
+        return "Today".into();
+    }
+    if day == day_key(now - 86_400_000) {
+        return "Yesterday".into();
+    }
+    let tm = local(ms);
+    let weekday = WEEKDAYS[tm.tm_wday.clamp(0, 6) as usize];
+    let month = MONTHS[tm.tm_mon.clamp(0, 11) as usize];
+    if tm.tm_year == local(now).tm_year {
+        format!("{weekday}, {month} {}", tm.tm_mday)
+    } else {
+        format!("{month} {}, {}", tm.tm_mday, tm.tm_year + 1900)
+    }
+}
+
+/// Local time of day, "09:41".
+pub(crate) fn time_label(ms: i64) -> String {
+    let tm = local(ms);
+    format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_group_by_local_day() {
+        let now = now_ms();
+        assert_eq!(day_label(now, now), "Today");
+        assert_eq!(day_label(now - 86_400_000, now), "Yesterday");
+        let old = day_label(now - 400 * 86_400_000, now);
+        assert!(old.contains(", "), "{old}");
+        assert_eq!(time_label(now).len(), 5);
+    }
+
+    #[test]
+    fn entries_round_trip_and_tolerate_old_fields() {
+        let entry: HistoryEntry = serde_json::from_str(r#"{"at":1,"text":"hi"}"#).unwrap();
+        assert_eq!(entry.raw, "");
+        assert!(entry.app.is_none());
+        let encoded = serde_json::to_string(&entry).unwrap();
+        assert_eq!(
+            serde_json::from_str::<HistoryEntry>(&encoded).unwrap(),
+            entry
+        );
+    }
+
+    #[test]
+    fn history_file_is_private_bounded_and_deletable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mumbl/history.jsonl");
+        assert!(load_from(&path).is_empty());
+        let entry = |at| HistoryEntry {
+            at,
+            text: format!("entry {at}"),
+            raw: String::new(),
+            app: None,
+        };
+        append_to(&path, &entry(1)).unwrap();
+        append_to(&path, &entry(2)).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(load_from(&path), vec![entry(1), entry(2)]);
+
+        let entries: Vec<_> = (0..=MAX_ENTRIES as i64).map(entry).collect();
+        rewrite_to(&path, &entries).unwrap();
+        assert_eq!(load_from(&path), entries[1..]);
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"not json\n")
+            .unwrap();
+        assert_eq!(load_from(&path), entries[1..]);
+        rewrite_to(&path, &entries[1..]).unwrap();
+        assert_eq!(load_from(&path), entries[1..]);
+        assert!(!path.with_extension("jsonl.tmp").exists());
+        delete_at(&path).unwrap();
+        delete_at(&path).unwrap();
+        assert!(!path.exists());
+    }
+}

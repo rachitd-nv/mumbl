@@ -282,6 +282,37 @@ fn transcribe(engine: &mut Engine, request: &WorkerRequest) -> Result<String> {
         .tokenize(style, 256)
         .context("tokenize style prompt")?;
     prompt_tokens.truncate(budget);
+    let terms: Vec<&str> = request
+        .vocabulary
+        .iter()
+        .map(|term| term.trim())
+        .filter(|term| !term.is_empty())
+        .collect();
+    if !terms.is_empty() {
+        // Whisper continues the prompt's spelling, so listing terms biases
+        // recognition toward them. Keep a third of the budget for context.
+        let glossary = format!("{}. ", terms.join(", "));
+        let mut glossary_tokens = engine
+            .ctx
+            .tokenize(&glossary, 1024)
+            .context("tokenize vocabulary")?;
+        glossary_tokens.truncate((budget * 2 / 3).saturating_sub(prompt_tokens.len()));
+        prompt_tokens.extend(glossary_tokens);
+    }
+    if let Some(screen) = request
+        .screen_context
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        // Names on screen help like vocabulary; recent speech keeps priority
+        // for the final sixth of the budget.
+        let mut screen_tokens = engine
+            .ctx
+            .tokenize(&format!("{} ", screen.trim()), 1024)
+            .context("tokenize screen context")?;
+        screen_tokens.truncate((budget * 5 / 6).saturating_sub(prompt_tokens.len()));
+        prompt_tokens.extend(screen_tokens);
+    }
     if let Some(prompt) = request
         .initial_prompt
         .as_deref()
@@ -346,6 +377,27 @@ fn append_recent_context(prompt: &mut Vec<i32>, context: &[i32], budget: usize) 
 #[cfg(test)]
 mod prompt_tests {
     use super::*;
+    #[test]
+    fn chunk_reads_complete_samples_within_capture_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture.raw");
+        fs::write(&path, [1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        let mut request = WorkerRequest::whole_file(1, path, None);
+        assert_eq!(
+            read_audio_range(&request).unwrap(),
+            [1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        request.byte_offset = Some(2);
+        request.byte_length = Some(3);
+        assert_eq!(read_audio_range(&request).unwrap(), [3, 4]);
+        request.byte_length = Some(99);
+        assert_eq!(read_audio_range(&request).unwrap(), [3, 4, 5, 6, 7, 8]);
+        request.byte_offset = Some(3);
+        assert!(read_audio_range(&request).is_err());
+        request.byte_offset = Some(10);
+        assert!(read_audio_range(&request).is_err());
+    }
+
     #[test]
     fn long_context_keeps_style_and_recent_words() {
         let mut prompt = vec![1000, 1001];

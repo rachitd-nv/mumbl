@@ -49,7 +49,7 @@ impl SettingsPage {
 
     pub(crate) fn subtitle(self) -> &'static str {
         match self {
-            Self::Overview => "Dictation state, controls, and your last transcript.",
+            Self::Overview => "Dictation status and your past transcripts.",
             Self::Audio => "Which microphone Mumbl listens to and how it segments speech.",
             Self::Model => "The local Whisper model used for recognition.",
             Self::Text => "How the transcript is delivered and cleaned up.",
@@ -257,27 +257,41 @@ impl MumblApp {
 
         egui::CentralPanel::default()
             .frame(
-                egui::Frame::new()
-                    .fill(theme::WINDOW)
-                    .inner_margin(egui::Margin::symmetric(28, 24)),
+                // No panel margin: the scroll bar belongs at the window edge,
+                // so the page padding lives inside the scrolled content.
+                egui::Frame::new().fill(theme::WINDOW),
             )
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        let page = self.settings_page;
-                        ui.label(egui::RichText::new(page.title()).size(24.0).strong());
-                        ui.label(muted(page.subtitle()));
-                        ui.add_space(16.0);
-                        match page {
-                            SettingsPage::Overview => self.settings_overview(ui, phase),
-                            SettingsPage::Audio => self.settings_audio(ui),
-                            SettingsPage::Model => self.settings_model(ui),
-                            SettingsPage::Text => self.settings_text(ui),
-                            SettingsPage::Diagnostics => self.settings_diagnostics(ui),
-                        }
-                        ui.add_space(12.0);
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin {
+                                left: 28,
+                                right: 28,
+                                top: 24,
+                                bottom: 12,
+                            })
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let page = self.settings_page;
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(page.title()).size(24.0).strong());
+                                    if page == SettingsPage::Overview {
+                                        self.status_badge(ui, phase);
+                                    }
+                                });
+                                ui.label(muted(page.subtitle()));
+                                ui.add_space(16.0);
+                                match page {
+                                    SettingsPage::Overview => self.settings_overview(ui, phase),
+                                    SettingsPage::Audio => self.settings_audio(ui),
+                                    SettingsPage::Model => self.settings_model(ui),
+                                    SettingsPage::Text => self.settings_text(ui),
+                                    SettingsPage::Diagnostics => self.settings_diagnostics(ui),
+                                }
+                                ui.add_space(12.0);
+                            });
                     });
             });
         false

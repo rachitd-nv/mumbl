@@ -26,12 +26,12 @@ mumblctl install-model silero-vad
 
 1. Start **Mumbl** from the application menu, or run `mumblctl show`.
 2. A small dash appears at the bottom of the monitor containing your focused window.
-3. Right-click the dash or open **Mumbl** from the application menu to open Settings. On the Audio page choose the microphone nearest to you. On the Model page keep the recommended Best (compact) model, or pick a smaller English-only one on a slow machine. On the Text page confirm automatic paste is enabled.
+3. Right-click the dash or open **Mumbl** from the application menu to open Settings. On the Audio page choose the microphone nearest to you. On the Model page keep the recommended Best (compact) model, or pick a smaller English-only one on a slow machine. On the Text page confirm automatic paste is enabled and choose whether to keep transcripts after quitting.
 4. Focus a text field. Hold the left mouse button on the dash while speaking, then release it. You can instead hold **Windows-logo key + Ctrl** and release either key. Linux calls the Windows-logo key `Super` internally. On Wayland, first [enable keyboard access](#enable-wayland-hold-to-talk), or use the dash, Settings controls, or a desktop-configured toggle shortcut.
 5. The dash expands into a live volume waveform while recording and a small pulsing indicator while transcribing. Mumbl then copies the cleaned text and attempts automatic paste when the current desktop supports it.
 6. If insertion is unavailable, open Settings and use **Copy** next to the last transcript on the Overview page.
 
-Mumbl never presses Enter. It does not permanently save transcripts or recorded audio.
+Mumbl never presses Enter. Recent transcripts appear in Overview while the app runs. **Keep transcripts** is off by default; enabling it saves the newest 500 transcripts locally until you clear them or turn the setting off. Recorded audio is saved only if you enable **Save audio snippets**.
 
 The installed app starts automatically when you sign in. Use the **Quit** button in settings to stop it for the current session.
 
@@ -87,7 +87,7 @@ Choose a key combination that is not already assigned. Mumbl must be running.
 
 **Manual mode** copies the completed transcript; you decide when and where to paste it. Enable it by turning off automatic delivery in Settings.
 
-**Automatic mode** copies the transcript and sends a paste shortcut to the application focused at delivery time. Test it in a disposable text editor first. Automatic delivery reports an attempt because arbitrary applications do not acknowledge receipt.
+**Automatic mode** copies the transcript and sends a paste shortcut to the application focused at delivery time. Test it in a disposable text editor first. Mumbl reports a paste attempt because arbitrary applications do not acknowledge receipt. Check the target field; if the text is missing, copy it from Overview and paste manually.
 
 Terminals should use manual mode. Review multiline text before pasting it into a shell.
 

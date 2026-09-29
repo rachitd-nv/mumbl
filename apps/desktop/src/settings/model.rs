@@ -5,6 +5,7 @@ impl MumblApp {
         let model = lock(&self.shared.config).model.clone();
         let installing = self.shared.model_installing.load(Ordering::SeqCst);
         card(ui, |ui| {
+            card_title(ui, "Models");
             ui.add(
                 egui::Label::new(muted(
                     "Larger models recognise names, punctuation, and long phrases more reliably. Models download once and stay on this machine.",
@@ -148,6 +149,54 @@ impl MumblApp {
                     ))
                     .size(12.5),
                 );
+            }
+        });
+        ui.add_space(14.0);
+
+        card(ui, |ui| {
+            card_title(ui, "Language");
+            let english_only = model.ends_with(".en");
+            let mut language = lock(&self.shared.config).language.clone();
+            let label = |code: &Option<String>| {
+                code.as_deref()
+                    .and_then(|code| mumbl_asr::LANGUAGES.iter().find(|(c, _)| *c == code))
+                    .map_or("Detect automatically", |(_, name)| *name)
+            };
+            let changed = setting_row(
+                ui,
+                "Recognition language",
+                if english_only {
+                    "The active model only recognises English. Choose an Any language model to use another language."
+                } else {
+                    "Choosing your language avoids misdetection on short phrases."
+                },
+                |ui| {
+                    ui.add_enabled_ui(!english_only, |ui| {
+                        let before = language.clone();
+                        egui::ComboBox::from_id_salt("language")
+                            .width(ui.available_width().min(220.0))
+                            .selected_text(if english_only {
+                                "English"
+                            } else {
+                                label(&language)
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut language, None, "Detect automatically");
+                                for (code, name) in mumbl_asr::LANGUAGES {
+                                    ui.selectable_value(&mut language, Some(code.to_owned()), name);
+                                }
+                            });
+                        language != before
+                    })
+                    .inner
+                },
+            );
+            if changed {
+                let mut config = lock(&self.shared.config);
+                config.language = language;
+                let snapshot = config.clone();
+                drop(config);
+                self.save_config_or_report(&snapshot);
             }
         });
     }

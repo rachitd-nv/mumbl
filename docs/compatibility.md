@@ -39,3 +39,19 @@ This file separates observed results from intended support. A blank or proposed 
 | Development host GNOME X11 | Pending | Pending | Pending | Pending | Pending |
 
 Record the exact image, desktop, compositor, portal backend, app version, session type, and result for every certification run. Do not convert a pending row to supported from a VM-only result.
+
+## Desktop test procedure
+
+Use a physical machine in each declared desktop session. Keep the app and target version fixed for a run, and save an environment record with the OS image, desktop/compositor, X11 or Wayland session, portal backend, Mumbl build, model, microphone, and available paste helpers. Run `mumblctl doctor` and record its output before testing.
+
+For each matrix cell above, focus a disposable text field and first run `mumblctl test-insert "Mumbl insertion test"`. Then dictate short, long, non-ASCII, and multiline text. Count an attempt as successful only when the exact text appears once in the intended field. Record missing text, wrong-field text, duplicate text, and manual fallback separately. Test a native Wayland target and an XWayland target separately where both exist. Use manual mode for terminals.
+
+Exercise the failure cases that affect delivery: change focus during transcription, copy something else while transcription runs, hold shortcut modifiers through release, cancel after stopping, deny or revoke a permission, and restart Mumbl and the target app. Test microphone mute and disconnect separately. For any failure, confirm the transcript remains available to copy from Overview and no automatic retry inserts it later.
+
+Log each attempt with the following fields (omit dictated content if it is sensitive):
+
+| Date | Environment and build | Target app/version | Session and helper | Scenario | Attempts | Exact intended insertions | Wrong target | Duplicates | Manual fallbacks | Notes |
+|---|---|---|---|---|---:|---:|---:|---:|---:|---|
+| | | | | | | | | | | |
+
+Run at least 200 attempts per desktop/application pair before claiming the proposed insertion reliability target. Report the numerator and denominator, including failures; a passing fixed-text smoke test alone does not certify a cell.

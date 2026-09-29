@@ -103,6 +103,15 @@ impl Recorder {
             bail!("parec is required for microphone capture")
         }
         let dir = mumbl_platform::ensure_runtime_dir()?;
+        Self::start_with_capture(source, segmenter, Path::new("parec"), &dir)
+    }
+
+    fn start_with_capture(
+        source: Option<&str>,
+        segmenter: SegmenterConfig,
+        executable: &Path,
+        dir: &Path,
+    ) -> Result<Self> {
         let raw_path = dir.join(format!("recording-{}.raw", std::process::id()));
         let output = fs::File::create(&raw_path).context("create protected recording buffer")?;
         #[cfg(unix)]
@@ -110,7 +119,7 @@ impl Recorder {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&raw_path, fs::Permissions::from_mode(0o600))?;
         }
-        let mut command = Command::new("parec");
+        let mut command = Command::new(executable);
         command.args([
             "--raw",
             "--format=s16le",
@@ -582,6 +591,54 @@ impl Drop for Recording {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_process_stop_and_cancel_clean_up_raw_audio() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let capture = dir.path().join("fake-parec");
+        fs::write(
+            &capture,
+            "#!/bin/sh\ndd if=/dev/zero bs=6400 count=1 2>/dev/null\nexec sleep 5\n",
+        )
+        .unwrap();
+        fs::set_permissions(&capture, fs::Permissions::from_mode(0o700)).unwrap();
+        let raw = dir
+            .path()
+            .join(format!("recording-{}.raw", std::process::id()));
+
+        let mut recorder = Recorder::start_with_capture(
+            None,
+            SegmenterConfig::streaming(true),
+            &capture,
+            dir.path(),
+        )
+        .unwrap();
+        let chunks = recorder.take_chunks().unwrap();
+        for _ in 0..100 {
+            if fs::metadata(&raw).is_ok_and(|m| m.len() == 6400) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let recording = recorder.stop().unwrap();
+        assert_eq!(recording.bytes, 6400);
+        assert_eq!(chunks.into_iter().count(), 1);
+        assert!(raw.exists());
+        drop(recording);
+        assert!(!raw.exists());
+
+        let recorder = Recorder::start_with_capture(
+            None,
+            SegmenterConfig::streaming(true),
+            &capture,
+            dir.path(),
+        )
+        .unwrap();
+        recorder.cancel();
+        assert!(!raw.exists());
+    }
 
     #[test]
     fn wav_export_preserves_samples_and_survives_recording_cleanup() {

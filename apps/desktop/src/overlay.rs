@@ -13,6 +13,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// History entries shown per page in Settings.
+pub(crate) const HISTORY_PAGE: usize = 30;
+
 /// How long a real failure stays on screen before the overlay returns to idle.
 pub(crate) const ERROR_DISPLAY_SECS: f32 = 3.0;
 
@@ -20,6 +23,18 @@ pub(crate) struct MumblApp {
     pub(crate) shared: Arc<Shared>,
     pub(crate) replacement_from: String,
     pub(crate) replacement_to: String,
+    /// Vocabulary being edited; loaded from the config on first display.
+    pub(crate) vocabulary_draft: Option<String>,
+    pub(crate) replacement_whole_word: bool,
+    pub(crate) profile_app: String,
+    pub(crate) profile_style: mumbl_core::AppStyle,
+    pub(crate) history_query: String,
+    /// Entries shown before "Show older".
+    pub(crate) history_limit: usize,
+    /// The entry whose Copy button shows "Copied", and since when.
+    pub(crate) history_copied: Option<(i64, Instant)>,
+    /// Clear asks for a second click within a few seconds.
+    pub(crate) history_clear_armed: Option<Instant>,
     pub(crate) settings_open: bool,
     pub(crate) mouse_recording: bool,
     pub(crate) overlay_mode: OverlayMode,
