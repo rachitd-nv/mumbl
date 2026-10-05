@@ -38,6 +38,12 @@ pub(crate) struct MumblApp {
     pub(crate) settings_open: bool,
     pub(crate) hover_left_at: Option<Instant>,
     pub(crate) hover_expanded: bool,
+    pub(crate) hover_motion: crate::hover::HoverMotion,
+    pub(crate) hover_buttons: [crate::hover::HoverMotion; 3],
+    pub(crate) hover_label: Option<usize>,
+    pub(crate) hover_label_motion: crate::hover::HoverMotion,
+    pub(crate) recording_from_hover: f32,
+    pub(crate) recording_close_at: f32,
     pub(crate) scratchpad_open: bool,
     pub(crate) scratchpad_focus: bool,
     pub(crate) scratchpad_text: String,
@@ -331,6 +337,11 @@ impl eframe::App for MumblApp {
             self.error_shown_at = None;
         }
         let target_mode = OverlayMode::from_phase(phase);
+        if target_mode == OverlayMode::Recording && !self.wave.target {
+            self.recording_from_hover = self.hover_motion.value;
+        } else if target_mode != OverlayMode::Recording && self.wave.target {
+            self.recording_close_at = emath::easing::cubic_in_out(self.wave.value);
+        }
         // 0.0 = idle dash, 1.0 = full waveform pill.
         let wave_progress = self.wave.tick(target_mode == OverlayMode::Recording);
         if self.wave.in_progress() {
@@ -407,12 +418,8 @@ impl MumblApp {
             egui::pos2(window.left(), window.bottom() - 54.0),
             window.max,
         );
-        if self.overlay_mode == OverlayMode::Idle && self.hover_toolbar(ui, rect) {
+        if self.hover_toolbar(ui, rect, wave_progress) {
             return;
-        }
-        if self.overlay_mode != OverlayMode::Idle {
-            self.hover_expanded = false;
-            self.hover_left_at = None;
         }
         // Only the visible pill reacts to the pointer; the transparent margin of
         // the fixed-size window is inert.
@@ -462,9 +469,10 @@ impl MumblApp {
                 let t = wave_progress.clamp(0.0, 1.0);
                 // The pill grows out of the idle dash footprint and fades in.
                 let full = visual.shrink(2.0);
+                let from_hover = self.recording_hover_origin(t);
                 let pill_size = egui::vec2(
-                    emath::lerp(44.0..=full.width(), t),
-                    emath::lerp(9.0..=full.height(), t),
+                    emath::lerp(emath::lerp(44.0..=88.0, from_hover)..=full.width(), t),
+                    emath::lerp(emath::lerp(9.0..=40.0, from_hover)..=full.height(), t),
                 );
                 let pill = egui::Rect::from_center_size(rect.center(), pill_size);
                 let radius = (pill_size.y / 2.0).min(24.0) as u8;
@@ -550,6 +558,9 @@ impl MumblApp {
         elapsed: f32,
         t: f32,
     ) {
+        // A recording started from hover fades in over its microphone instead
+        // of immediately placing the opaque idle dash across the icon.
+        let opacity = 1.0 - self.recording_hover_origin(t) * (1.0 - t);
         // The ribbon is the only recording indicator: no record dot, so red
         // never competes with the ribbon and the pill can hug the content.
         let margin = 12.0;
@@ -637,8 +648,8 @@ impl MumblApp {
                 } else {
                     base_color
                 };
-                mesh.colored_vertex(*a, color);
-                mesh.colored_vertex(*b, color);
+                mesh.colored_vertex(*a, color.gamma_multiply(opacity));
+                mesh.colored_vertex(*b, color.gamma_multiply(opacity));
             }
             for index in 0..steps as u32 {
                 let base = index * 2;
@@ -674,7 +685,10 @@ impl MumblApp {
                 .collect();
             painter.add(egui::Shape::line(
                 highlight,
-                egui::Stroke::new(1.0, egui::Color32::WHITE.gamma_multiply(highlight_alpha)),
+                egui::Stroke::new(
+                    1.0,
+                    egui::Color32::WHITE.gamma_multiply(highlight_alpha * opacity),
+                ),
             ));
         }
     }
@@ -714,6 +728,15 @@ impl MumblApp {
     pub(crate) fn open_settings(&mut self, ctx: &egui::Context) {
         self.settings_open = true;
         ctx.request_repaint();
+    }
+
+    fn recording_hover_origin(&self, progress: f32) -> f32 {
+        let closing = if self.wave.target {
+            1.0
+        } else {
+            (progress / self.recording_close_at.max(0.001)).clamp(0.0, 1.0)
+        };
+        self.recording_from_hover * closing
     }
 
     pub(crate) fn set_overlay_mode(&mut self, ctx: &egui::Context, mode: OverlayMode) {

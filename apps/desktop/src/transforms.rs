@@ -55,6 +55,22 @@ pub(crate) fn apply_scratchpad_result(
     }
 }
 
+/// Cleanup owns insertion boundaries (continuation spaces and spoken line
+/// breaks). Model output owns only the substantive passage between them.
+pub(crate) fn preserve_delivery_boundaries(source: &str, transformed: &str) -> String {
+    if source.trim().is_empty() {
+        return source.to_owned();
+    }
+    let start = source.len() - source.trim_start().len();
+    let end = source.trim_end().len();
+    format!(
+        "{}{}{}",
+        &source[..start],
+        transformed.trim(),
+        &source[end..]
+    )
+}
+
 fn request_body(config: &TransformConfig, text: &str) -> serde_json::Value {
     let custom = match config.mode {
         TransformMode::Polish => &config.polish_prompt,
@@ -395,6 +411,27 @@ impl MumblApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transformed_followup_dictations_keep_spaces_and_list_breaks() {
+        let options = mumbl_core::TextCleanupOptions::default();
+        let prose = mumbl_core::clean_text_after("next sentence", &[], &options, Some("Hello."));
+        assert_eq!(
+            format!(
+                "Hello.{}",
+                preserve_delivery_boundaries(&prose, "A polished follow-up.")
+            ),
+            "Hello. A polished follow-up."
+        );
+        let list =
+            mumbl_core::clean_text_after("bullet point eggs", &[], &options, Some("List:\n- Milk"));
+        assert_eq!(preserve_delivery_boundaries(&list, "- Eggs"), "\n- Eggs");
+        assert_eq!(
+            preserve_delivery_boundaries("\n\nText\n", "Polished"),
+            "\n\nPolished\n"
+        );
+        assert_eq!(preserve_delivery_boundaries("\n\n", ""), "\n\n");
+    }
     #[test]
     fn failed_scratchpad_transform_preserves_text_and_previous_undo() {
         let mut text = "Previously polished text".to_owned();
