@@ -64,6 +64,15 @@ metadata before sending text and rejects remote or cloud-backed models, includin
 renamed aliases. You can also change the instructions for each transform there.
 Blank instructions use the defaults.
 
+For example, after installing Ollama from <https://ollama.com/download>, start
+its service and run `ollama pull qwen2.5:7b`. Enter `qwen2.5:7b` as the model
+name. An instruction model is a good fit for these short edits; check that your
+chosen model returns the finished text without a reasoning trace.
+
+Choosing **Prompt Engineer** in the overlay menu selects the mode. To transform
+text now, open Scratchpad, enter your text, and click **Prompt Engineer**. To
+transform each new dictation, enable **Auto Apply After Dictation** in the menu.
+
 Auto-apply is off by default. When enabled, the selected transform runs after
 recognition and cleanup, before delivery. Cancellation prevents late output from
 being pasted. If Ollama is unavailable or a transform fails, the original text
