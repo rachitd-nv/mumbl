@@ -95,6 +95,7 @@ impl MumblApp {
         let toolbar = egui::Rect::from_center_size(rect.center(), egui::vec2(184.0, 42.0));
         let idle = egui::Rect::from_center_size(rect.center(), OverlayMode::Idle.size());
         let hovered = can_interact
+            && !self.transform_menu_open
             && ui.input(|input| {
                 input.pointer.hover_pos().is_some_and(|pos| {
                     if self.hover_expanded || self.hover_motion.value > 0.01 {
@@ -274,8 +275,11 @@ impl MumblApp {
                     self.start_mouse_recording()
                 }
                 2 if enabled && response.clicked() => {
-                    self.transform_menu_open = !self.transform_menu_open;
-                    ui.ctx().request_repaint();
+                    if self.transform_menu_open {
+                        self.close_transform_menu(ui.ctx(), false);
+                    } else {
+                        self.open_transform_menu(ui.ctx());
+                    }
                 }
                 _ => {}
             }
@@ -433,7 +437,7 @@ impl MumblApp {
                                 self.scratchpad_focus = true;
                             }
                             if ui.button("Transforms…").clicked() {
-                                self.transform_menu_open = true;
+                                self.open_transform_menu(ctx);
                             }
                             if busy {
                                 ui.spinner();

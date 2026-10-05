@@ -51,6 +51,7 @@ pub(crate) struct MumblApp {
     pub(crate) scratchpad_job: Option<crate::transforms::ScratchpadJob>,
     pub(crate) scratchpad_error: Option<String>,
     pub(crate) transform_menu_open: bool,
+    pub(crate) transform_menu_focused: bool,
     pub(crate) mouse_recording: bool,
     pub(crate) overlay_mode: OverlayMode,
     pub(crate) error_shown_at: Option<Instant>,

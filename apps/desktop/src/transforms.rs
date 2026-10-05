@@ -320,8 +320,29 @@ impl MumblApp {
         }
     }
 
+    pub(crate) fn open_transform_menu(&mut self, ctx: &egui::Context) {
+        self.transform_menu_open = true;
+        self.transform_menu_focused = false;
+        self.hover_expanded = false;
+        self.hover_left_at = None;
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn close_transform_menu(&mut self, ctx: &egui::Context, restore_scratchpad: bool) {
+        self.transform_menu_open = false;
+        self.transform_menu_focused = false;
+        self.hover_expanded = false;
+        self.hover_left_at = None;
+        self.scratchpad_focus = restore_scratchpad && self.scratchpad_open;
+        ctx.request_repaint();
+    }
+
     pub(crate) fn transform_menu_ui(&mut self, ctx: &egui::Context) {
         if !self.transform_menu_open {
+            return;
+        }
+        if self.overlay_mode != crate::overlay::OverlayMode::Idle {
+            self.close_transform_menu(ctx, false);
             return;
         }
         let viewport = egui::ViewportId::from_hash_of("mumbl-transforms");
@@ -329,6 +350,7 @@ impl MumblApp {
             .with_title("Mumbl Transforms")
             .with_inner_size([310.0, 260.0])
             .with_resizable(false)
+            .with_active(true)
             .with_decorations(false)
             .with_always_on_top()
             .with_taskbar(false);
@@ -336,56 +358,64 @@ impl MumblApp {
             builder =
                 builder.with_position(egui::pos2(root.center().x - 155.0, root.top() - 240.0));
         }
-        let close = ctx.show_viewport_immediate(viewport, builder, |ui, _| {
-            if ui.input(|input| {
-                input.viewport().close_requested() || input.key_pressed(egui::Key::Escape)
-            }) {
-                ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::CancelClose);
-                return true;
-            }
-            apply_settings_style(ui.style_mut());
-            let mut config = lock(&self.shared.config).clone();
-            let before = serde_json::to_string(&config.transforms).unwrap_or_default();
-            let mut close = false;
-            egui::CentralPanel::default()
-                .frame(
-                    egui::Frame::new()
-                        .fill(crate::settings::theme::WINDOW)
-                        .inner_margin(16),
-                )
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Auto Apply After Dictation");
-                        toggle(ui, &mut config.transforms.auto_apply);
-                    });
-                    ui.separator();
-                    for mode in [TransformMode::Polish, TransformMode::PromptEngineer] {
-                        if ui
-                            .selectable_value(&mut config.transforms.mode, mode, mode.label())
-                            .clicked()
-                        {
+        let (close, restore_scratchpad) =
+            ctx.show_viewport_immediate(viewport, builder, |ui, _| {
+                let focused = ui.input(|input| input.focused);
+                if focused {
+                    self.transform_menu_focused = true;
+                } else if self.transform_menu_focused {
+                    // Wait until this native popup has received focus before
+                    // treating a loss as dismissal; creation can start unfocused.
+                    return (true, false);
+                }
+                if ui.input(|input| {
+                    input.viewport().close_requested() || input.key_pressed(egui::Key::Escape)
+                }) {
+                    ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::CancelClose);
+                    return (true, true);
+                }
+                apply_settings_style(ui.style_mut());
+                let mut config = lock(&self.shared.config).clone();
+                let before = serde_json::to_string(&config.transforms).unwrap_or_default();
+                let mut close = false;
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::new()
+                            .fill(crate::settings::theme::WINDOW)
+                            .inner_margin(16),
+                    )
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Auto Apply After Dictation");
+                            toggle(ui, &mut config.transforms.auto_apply);
+                        });
+                        ui.separator();
+                        for mode in [TransformMode::Polish, TransformMode::PromptEngineer] {
+                            if ui
+                                .selectable_value(&mut config.transforms.mode, mode, mode.label())
+                                .clicked()
+                            {
+                                close = true;
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("Configure transforms").clicked() {
+                            self.settings_page = SettingsPage::Transforms;
+                            self.open_settings(ctx);
                             close = true;
                         }
-                    }
-                    ui.separator();
-                    if ui.button("Configure transforms").clicked() {
-                        self.settings_page = SettingsPage::Transforms;
-                        self.open_settings(ctx);
-                        close = true;
-                    }
-                    if ui.button("Close").clicked() {
-                        close = true;
-                    }
-                });
-            if before != serde_json::to_string(&config.transforms).unwrap_or_default() {
-                *lock(&self.shared.config) = config.clone();
-                self.save_config_or_report(&config);
-            }
-            close
-        });
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                if before != serde_json::to_string(&config.transforms).unwrap_or_default() {
+                    *lock(&self.shared.config) = config.clone();
+                    self.save_config_or_report(&config);
+                }
+                (close, true)
+            });
         if close {
-            self.transform_menu_open = false;
-            self.scratchpad_focus = self.scratchpad_open;
+            self.close_transform_menu(ctx, restore_scratchpad);
         }
     }
 

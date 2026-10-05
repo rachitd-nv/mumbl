@@ -95,6 +95,7 @@ fn main() -> Result<()> {
                 scratchpad_job: None,
                 scratchpad_error: None,
                 transform_menu_open: false,
+                transform_menu_focused: false,
                 mouse_recording: false,
                 overlay_mode: OverlayMode::Idle,
                 error_shown_at: None,
