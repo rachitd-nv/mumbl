@@ -35,6 +35,46 @@ Mumbl never presses Enter. Recent transcripts appear in Overview while the app r
 
 The installed app starts automatically when you sign in. Use the **Quit** button in settings to stop it for the current session.
 
+## Overlay hover controls and Scratchpad
+
+Hover over the idle dash to reveal Scratchpad, the hold-to-talk microphone, and
+the transform button. The microphone stays centered over the dash. Moving away
+collapses the controls after a short delay; recording uses the usual waveform.
+Right-click the overlay to open Settings.
+
+Scratchpad opens an editable window. Write or dictate into its focused editor,
+copy everything, or insert your last transcript. Its contents survive closing
+and reopening the window while Mumbl runs, but are not saved when you quit.
+Automatic paste must be enabled for dictation to insert directly into the editor;
+otherwise paste from the clipboard or use **Insert last transcript**.
+
+## Local text transforms
+
+The **PR** (Prompt Engineer) / **PL** (Polish) overlay button opens a menu with
+both transforms, **Auto Apply After Dictation**, and **Configure transforms**.
+Prompt Engineer converts a rough request into an actionable AI prompt. Polish
+edits grammar, clarity, and repetition while preserving the original meaning.
+Neither mode is intended to answer or execute the dictated request.
+
+Transforms use a separately installed Ollama service at `127.0.0.1:11434`.
+Start Ollama, install a text-generation model, and enter its exact name under
+**Settings → Transforms**. Mumbl does not install Ollama or download its models.
+Requests stay on this computer; there is no cloud fallback. Mumbl checks model
+metadata before sending text and rejects remote or cloud-backed models, including
+renamed aliases. You can also change the instructions for each transform there.
+Blank instructions use the defaults.
+
+Auto-apply is off by default. When enabled, the selected transform runs after
+recognition and cleanup, before delivery. Cancellation prevents late output from
+being pasted. If Ollama is unavailable or a transform fails, the original text
+remains in history and no automatic paste occurs. Original recognition text is
+retained separately from successful transformed output.
+
+In Scratchpad, click the selected transform to edit the whole passage, then use
+**Undo transform** to restore the previous text. Editing is disabled while the
+request runs. Requests time out after 90 seconds; incomplete model output is
+rejected rather than replacing your text.
+
 ## Add the GNOME shortcut
 
 Run this once after installing the package:

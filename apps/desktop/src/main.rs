@@ -1,11 +1,13 @@
 mod control;
 mod history;
+mod hover;
 mod icon;
 mod input;
 mod overlay;
 mod palette;
 mod session;
 mod settings;
+mod transforms;
 
 use crate::control::start_control_server;
 use crate::input::{InputShape, start_push_to_talk};
@@ -78,6 +80,15 @@ fn main() -> Result<()> {
                 history_copied: None,
                 history_clear_armed: None,
                 settings_open: false,
+                hover_left_at: None,
+                hover_expanded: false,
+                scratchpad_open: false,
+                scratchpad_focus: false,
+                scratchpad_text: String::new(),
+                scratchpad_undo: None,
+                scratchpad_job: None,
+                scratchpad_error: None,
+                transform_menu_open: false,
                 mouse_recording: false,
                 overlay_mode: OverlayMode::Idle,
                 error_shown_at: None,

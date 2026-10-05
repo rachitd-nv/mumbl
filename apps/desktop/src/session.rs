@@ -129,11 +129,12 @@ impl Shared {
     pub(crate) fn start_recording_with_id(self: &Arc<Self>) -> Result<u64> {
         let _session = lock(&self.session_gate);
         let focus = mumbl_platform::focused_window();
+        // A rejected start must not change the target of an in-flight result.
+        let id = lock(&self.machine).start()?;
         if let Some(app) = focus.as_ref().and_then(|f| f.app_name.clone()) {
             *lock(&self.last_app) = Some(app);
         }
         *lock(&self.focus_target) = focus;
-        let id = lock(&self.machine).start()?;
         let config = lock(&self.config).clone();
         match Recorder::start_with(
             config.microphone.as_deref(),
@@ -353,6 +354,29 @@ impl Shared {
                 transcript.cleaned = style.finish(transcript.cleaned);
                 if transcript.cleaned.is_empty() {
                     return Err(NoSpeechDetected.into());
+                }
+                if config.transforms.auto_apply {
+                    lock(&shared.machine).transition(id, SessionPhase::Transforming)?;
+                    shared.set_status(format!(
+                        "Applying {} locally…",
+                        config.transforms.mode.label()
+                    ));
+                    match crate::transforms::transform(
+                        &config.transforms,
+                        &transcript.cleaned,
+                        || lock(&shared.machine).id() == id,
+                    ) {
+                        Ok(text) => {
+                            lock(&shared.machine).finish_transform(id, text.clone())?;
+                            transcript.cleaned = text;
+                        }
+                        Err(error) => {
+                            if lock(&shared.machine).id() == id {
+                                shared.remember(&transcript, app, config.keep_history);
+                            }
+                            return Err(error);
+                        }
+                    }
                 }
                 shared.remember(&transcript, app, config.keep_history);
                 shared.set_status("Transcript ready");
@@ -597,6 +621,32 @@ mod tests {
             raw: format!("raw {id}"),
             cleaned: format!("clean {id}"),
         }
+    }
+
+    #[test]
+    fn busy_start_preserves_the_existing_delivery_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = isolated_shared(dir.path().join("history.jsonl"));
+        let id = lock(&shared.machine).start().unwrap();
+        lock(&shared.machine)
+            .transition(id, SessionPhase::Finalizing)
+            .unwrap();
+        lock(&shared.machine)
+            .transition(id, SessionPhase::Transcribing)
+            .unwrap();
+        lock(&shared.machine)
+            .transition(id, SessionPhase::Transforming)
+            .unwrap();
+        let original = mumbl_platform::FocusTarget {
+            window_id: "original-window".into(),
+            app_name: Some("Original app".into()),
+        };
+        *lock(&shared.focus_target) = Some(original.clone());
+        *lock(&shared.last_app) = original.app_name.clone();
+        assert!(shared.start_recording().is_err());
+        assert_eq!(*lock(&shared.focus_target), Some(original.clone()));
+        assert_eq!(*lock(&shared.last_app), original.app_name);
+        assert_eq!(lock(&shared.machine).id(), id);
     }
 
     #[test]

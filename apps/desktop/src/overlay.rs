@@ -36,6 +36,15 @@ pub(crate) struct MumblApp {
     /// Clear asks for a second click within a few seconds.
     pub(crate) history_clear_armed: Option<Instant>,
     pub(crate) settings_open: bool,
+    pub(crate) hover_left_at: Option<Instant>,
+    pub(crate) hover_expanded: bool,
+    pub(crate) scratchpad_open: bool,
+    pub(crate) scratchpad_focus: bool,
+    pub(crate) scratchpad_text: String,
+    pub(crate) scratchpad_undo: Option<String>,
+    pub(crate) scratchpad_job: Option<crate::transforms::ScratchpadJob>,
+    pub(crate) scratchpad_error: Option<String>,
+    pub(crate) transform_menu_open: bool,
     pub(crate) mouse_recording: bool,
     pub(crate) overlay_mode: OverlayMode,
     pub(crate) error_shown_at: Option<Instant>,
@@ -237,10 +246,12 @@ impl LevelMeter {
     }
 }
 
-/// The window is always this large (the recording pill's footprint). Every state
-/// is drawn inside it, so state changes never resize or move the X11 window,
-/// which is what caused the flicker and clipping at the start of the morph.
-pub(crate) const OVERLAY_WINDOW_SIZE: [f32; 2] = [196.0, 54.0];
+/// A fixed footprint for the recording pill, hover controls and their labels.
+/// State changes never resize or move the native window, avoiding flicker and
+/// clipping at the start of a morph.
+// The extra transparent space above the controls holds hover labels. The
+// bottom 54 points retain the original dash/recording position.
+pub(crate) const OVERLAY_WINDOW_SIZE: [f32; 2] = [196.0, 94.0];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OverlayMode {
@@ -347,6 +358,8 @@ impl eframe::App for MumblApp {
         }
         self.enforce_window_size(ui);
         self.overlay_ui(ui, wave_progress);
+        self.transform_menu_ui(&ctx);
+        self.scratchpad_ui(&ctx);
         if !self.settings_open {
             return;
         }
@@ -378,6 +391,7 @@ impl eframe::App for MumblApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.scratchpad_job = None;
         self.shared.cancel();
     }
 
@@ -388,7 +402,18 @@ impl eframe::App for MumblApp {
 
 impl MumblApp {
     pub(crate) fn overlay_ui(&mut self, ui: &mut egui::Ui, wave_progress: f32) {
-        let rect = ui.max_rect();
+        let window = ui.max_rect();
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(window.left(), window.bottom() - 54.0),
+            window.max,
+        );
+        if self.overlay_mode == OverlayMode::Idle && self.hover_toolbar(ui, rect) {
+            return;
+        }
+        if self.overlay_mode != OverlayMode::Idle {
+            self.hover_expanded = false;
+            self.hover_left_at = None;
+        }
         // Only the visible pill reacts to the pointer; the transparent margin of
         // the fixed-size window is inert.
         let visual = egui::Rect::from_center_size(rect.center(), self.overlay_mode.size());
@@ -409,22 +434,7 @@ impl MumblApp {
             && ui.input(|input| input.pointer.button_pressed(egui::PointerButton::Primary))
             && !matches!(self.overlay_mode, OverlayMode::Processing)
         {
-            match self.shared.start_recording() {
-                Ok(()) => {
-                    // The X11 input thread sees the button release even when the
-                    // pointer has left the dash; otherwise rely on egui's events.
-                    if std::env::var("XDG_SESSION_TYPE").ok().as_deref() != Some("wayland")
-                        && self.shared.push_to_talk_ready.load(Ordering::SeqCst)
-                    {
-                        self.shared
-                            .mouse_release_pending
-                            .store(true, Ordering::SeqCst);
-                    } else {
-                        self.mouse_recording = true;
-                    }
-                }
-                Err(error) => self.shared.set_error(format!("{error:#}")),
-            }
+            self.start_mouse_recording();
         }
         let painter = ui.painter();
         match self.overlay_mode {

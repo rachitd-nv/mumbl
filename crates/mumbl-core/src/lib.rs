@@ -96,6 +96,8 @@ pub fn style_for(profiles: &[AppProfile], app: Option<&str>) -> AppStyle {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserConfig {
+    #[serde(default)]
+    pub transforms: TransformConfig,
     pub microphone: Option<String>,
     pub model: String,
     pub automatic_delivery: bool,
@@ -136,6 +138,7 @@ fn default_true() -> bool {
 impl Default for UserConfig {
     fn default() -> Self {
         Self {
+            transforms: TransformConfig::default(),
             microphone: None,
             model: "large-v3-turbo-q5_0".into(),
             automatic_delivery: true,
@@ -151,6 +154,33 @@ impl Default for UserConfig {
             has_dictated: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TransformMode {
+    Polish,
+    #[default]
+    PromptEngineer,
+}
+
+impl TransformMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Polish => "Polish",
+            Self::PromptEngineer => "Prompt Engineer",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TransformConfig {
+    pub mode: TransformMode,
+    pub auto_apply: bool,
+    pub model: String,
+    pub polish_prompt: String,
+    pub engineer_prompt: String,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -222,6 +252,7 @@ impl SessionMachine {
                 | (SessionPhase::Finalizing, SessionPhase::Transcribing)
                 | (SessionPhase::Transcribing, SessionPhase::Transforming)
                 | (SessionPhase::Transforming, SessionPhase::Ready)
+                | (SessionPhase::Ready, SessionPhase::Transforming)
                 | (SessionPhase::Ready, SessionPhase::DeliveryAttempted)
                 | (SessionPhase::DeliveryAttempted, SessionPhase::Idle)
                 | (SessionPhase::Ready, SessionPhase::Idle)
@@ -268,6 +299,15 @@ impl SessionMachine {
         self.phase = SessionPhase::Cancelled;
         self.started_at = None;
         self.id
+    }
+
+    /// Commit model output only while this session is still transforming.
+    pub fn finish_transform(&mut self, id: u64, text: String) -> Result<(), SessionError> {
+        self.transition(id, SessionPhase::Ready)?;
+        if let Some(last) = &mut self.last {
+            last.cleaned = text;
+        }
+        Ok(())
     }
 
     pub fn fail(&mut self, id: u64) -> Result<(), SessionError> {
@@ -375,6 +415,42 @@ pub struct ControlResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transforms_preserve_raw_and_reject_cancelled_results() {
+        let mut machine = SessionMachine::default();
+        let id = machine.start().unwrap();
+        machine.transition(id, SessionPhase::Finalizing).unwrap();
+        machine.transition(id, SessionPhase::Transcribing).unwrap();
+        machine
+            .finish(
+                id,
+                "rough request".into(),
+                &[],
+                &TextCleanupOptions::default(),
+            )
+            .unwrap();
+        machine.transition(id, SessionPhase::Transforming).unwrap();
+        assert_eq!(machine.start(), Err(SessionError::Busy));
+        machine
+            .finish_transform(id, "Improved prompt".into())
+            .unwrap();
+        assert_eq!(machine.last().unwrap().raw, "rough request");
+        assert_eq!(machine.last().unwrap().cleaned, "Improved prompt");
+        machine.transition(id, SessionPhase::Transforming).unwrap();
+        machine.cancel();
+        assert_eq!(
+            machine.finish_transform(id, "Late output".into()),
+            Err(SessionError::Stale)
+        );
+        assert_eq!(machine.last().unwrap().cleaned, "Improved prompt");
+        let config: UserConfig = serde_json::from_str(
+            r#"{"microphone":null,"model":"tiny.en","automatic_delivery":false}"#,
+        )
+        .unwrap();
+        assert!(!config.transforms.auto_apply);
+        assert!(config.transforms.model.is_empty());
+    }
 
     #[test]
     fn cancellation_invalidates_late_results() {

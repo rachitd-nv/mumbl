@@ -25,15 +25,17 @@ pub(crate) enum SettingsPage {
     Audio,
     Model,
     Text,
+    Transforms,
     Diagnostics,
 }
 
 impl SettingsPage {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Overview,
         Self::Audio,
         Self::Model,
         Self::Text,
+        Self::Transforms,
         Self::Diagnostics,
     ];
 
@@ -43,6 +45,7 @@ impl SettingsPage {
             Self::Audio => "Audio",
             Self::Model => "Model",
             Self::Text => "Text",
+            Self::Transforms => "Transforms",
             Self::Diagnostics => "Diagnostics",
         }
     }
@@ -53,6 +56,7 @@ impl SettingsPage {
             Self::Audio => "Which microphone Mumbl listens to and how it segments speech.",
             Self::Model => "The local Whisper model used for recognition.",
             Self::Text => "How the transcript is delivered and cleaned up.",
+            Self::Transforms => "Polish writing or turn it into a prompt with local Ollama.",
             Self::Diagnostics => "What this desktop session supports.",
         }
     }
@@ -288,6 +292,7 @@ impl MumblApp {
                                     SettingsPage::Audio => self.settings_audio(ui),
                                     SettingsPage::Model => self.settings_model(ui),
                                     SettingsPage::Text => self.settings_text(ui),
+                                    SettingsPage::Transforms => self.settings_transforms(ui),
                                     SettingsPage::Diagnostics => self.settings_diagnostics(ui),
                                 }
                                 ui.add_space(12.0);
