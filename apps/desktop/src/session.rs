@@ -353,7 +353,10 @@ impl Shared {
                 if transcript.cleaned.is_empty() {
                     return Err(NoSpeechDetected.into());
                 }
-                if config.transforms.auto_apply && !transcript.cleaned.trim().is_empty() {
+                if config.transforms.enabled
+                    && config.transforms.auto_apply
+                    && !transcript.cleaned.trim().is_empty()
+                {
                     lock(&shared.machine).transition(id, SessionPhase::Transforming)?;
                     shared.set_status(format!(
                         "Applying {} locally…",

@@ -173,14 +173,28 @@ impl TransformMode {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TransformConfig {
+    pub enabled: bool,
     pub mode: TransformMode,
     pub auto_apply: bool,
     pub model: String,
     pub polish_prompt: String,
     pub engineer_prompt: String,
+}
+
+impl Default for TransformConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mode: TransformMode::default(),
+            auto_apply: false,
+            model: String::new(),
+            polish_prompt: String::new(),
+            engineer_prompt: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -450,6 +464,21 @@ mod tests {
         .unwrap();
         assert!(!config.transforms.auto_apply);
         assert!(config.transforms.model.is_empty());
+    }
+
+    #[test]
+    fn transform_bypass_preserves_existing_preferences() {
+        let mut config: TransformConfig =
+            serde_json::from_str(r#"{"auto_apply":true,"mode":"polish","model":"local-model"}"#)
+                .unwrap();
+        assert!(config.enabled);
+        config.enabled = false;
+        let saved = serde_json::to_string(&config).unwrap();
+        let restored: TransformConfig = serde_json::from_str(&saved).unwrap();
+        assert!(!restored.enabled);
+        assert!(restored.auto_apply);
+        assert_eq!(restored.mode, TransformMode::Polish);
+        assert_eq!(restored.model, "local-model");
     }
 
     #[test]

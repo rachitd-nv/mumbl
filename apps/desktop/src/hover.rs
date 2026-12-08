@@ -239,11 +239,13 @@ impl MumblApp {
                 egui::StrokeKind::Inside,
             );
             if index == 2 {
-                let mode = lock(&self.shared.config).transforms.mode;
+                let config = lock(&self.shared.config);
                 painter.text(
                     button.center(),
                     egui::Align2::CENTER_CENTER,
-                    if mode == mumbl_core::TransformMode::Polish {
+                    if !config.transforms.enabled {
+                        "OFF"
+                    } else if config.transforms.mode == mumbl_core::TransformMode::Polish {
                         "PL"
                     } else {
                         "PR"
@@ -414,11 +416,13 @@ impl MumblApp {
                             });
                         });
                         ui.horizontal_wrapped(|ui| {
-                            let mode = lock(&self.shared.config).transforms.mode;
+                            let transforms = lock(&self.shared.config).transforms.clone();
                             if ui
                                 .add_enabled(
-                                    !busy && !self.scratchpad_text.trim().is_empty(),
-                                    egui::Button::new(mode.label()),
+                                    transforms.enabled
+                                        && !busy
+                                        && !self.scratchpad_text.trim().is_empty(),
+                                    egui::Button::new(transforms.mode.label()),
                                 )
                                 .clicked()
                             {

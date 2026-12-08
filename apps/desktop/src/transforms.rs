@@ -132,6 +132,9 @@ fn transform_at(
     url: &str,
     is_current: impl Fn() -> bool,
 ) -> Result<String> {
+    if !config.enabled {
+        bail!("Transforms are off. Enable them in the overlay menu or Settings → Transforms.");
+    }
     if config.model.trim().is_empty() {
         bail!("Choose an installed Ollama model in Settings → Transforms first.");
     }
@@ -278,6 +281,15 @@ impl MumblApp {
         let mut config = lock(&self.shared.config).clone();
         let before = serde_json::to_string(&config.transforms).unwrap_or_default();
         card(ui, |ui| {
+            setting_row(
+                ui,
+                "Enable transforms",
+                "Turn off to dictate without Prompt Engineer or Polish. Your mode and auto-apply preference are remembered.",
+                |ui| toggle(ui, &mut config.transforms.enabled),
+            );
+        });
+        ui.add_space(14.0);
+        card(ui, |ui| {
             card_title(ui, "Local Ollama");
             ui.label("Uses Ollama on this computer (127.0.0.1:11434). Choose a model you have already installed. Models are never downloaded automatically.");
             ui.add_space(8.0);
@@ -287,12 +299,12 @@ impl MumblApp {
             for mode in [TransformMode::Polish, TransformMode::PromptEngineer] {
                 ui.radio_value(&mut config.transforms.mode, mode, mode.label());
             }
-            setting_row(
+            ui.add_enabled_ui(config.transforms.enabled, |ui| setting_row(
                 ui,
                 "Auto Apply After Dictation",
                 "Transforms the transcript before delivery. On failure, the original remains in history and is not pasted automatically.",
                 |ui| toggle(ui, &mut config.transforms.auto_apply),
-            );
+            ));
         });
         ui.add_space(14.0);
         card(ui, |ui| {
@@ -348,7 +360,7 @@ impl MumblApp {
         let viewport = egui::ViewportId::from_hash_of("mumbl-transforms");
         let mut builder = egui::ViewportBuilder::default()
             .with_title("Mumbl Transforms")
-            .with_inner_size([310.0, 260.0])
+            .with_inner_size([310.0, 340.0])
             .with_resizable(false)
             .with_active(true)
             .with_decorations(false)
@@ -356,7 +368,7 @@ impl MumblApp {
             .with_taskbar(false);
         if let Some(root) = ctx.input(|input| input.viewport().outer_rect) {
             builder =
-                builder.with_position(egui::pos2(root.center().x - 155.0, root.top() - 240.0));
+                builder.with_position(egui::pos2(root.center().x - 155.0, root.top() - 320.0));
         }
         let (close, restore_scratchpad) =
             ctx.show_viewport_immediate(viewport, builder, |ui, _| {
@@ -386,8 +398,22 @@ impl MumblApp {
                     )
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label("Auto Apply After Dictation");
-                            toggle(ui, &mut config.transforms.auto_apply);
+                            ui.label("Enable transforms");
+                            if toggle(ui, &mut config.transforms.enabled) {
+                                close = true;
+                            }
+                        });
+                        ui.label(if config.transforms.enabled {
+                            "On: transforms are available."
+                        } else {
+                            "Off: dictate without transforms."
+                        });
+                        ui.separator();
+                        ui.add_enabled_ui(config.transforms.enabled, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Auto Apply After Dictation");
+                                toggle(ui, &mut config.transforms.auto_apply);
+                            })
                         });
                         ui.separator();
                         for mode in [TransformMode::Polish, TransformMode::PromptEngineer] {
@@ -424,6 +450,9 @@ impl MumblApp {
             return;
         }
         let config = lock(&self.shared.config).transforms.clone();
+        if !config.enabled {
+            return;
+        }
         let original = self.scratchpad_text.clone();
         self.scratchpad_error = None;
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -449,6 +478,18 @@ impl MumblApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabled_transforms_never_contact_ollama() {
+        let config = TransformConfig {
+            enabled: false,
+            model: "local-model".into(),
+            auto_apply: true,
+            ..Default::default()
+        };
+        let error = transform_at(&config, "Keep this text", "invalid URL", || true).unwrap_err();
+        assert!(error.to_string().starts_with("Transforms are off."));
+    }
 
     /// Run explicitly after installing a local model:
     /// MUMBL_TEST_OLLAMA_MODEL=qwen2.5:7b cargo test -p mumbl live_ollama_transforms -- --ignored --nocapture
