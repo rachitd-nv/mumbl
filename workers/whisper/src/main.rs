@@ -266,22 +266,14 @@ fn transcribe(engine: &mut Engine, request: &WorkerRequest) -> Result<String> {
     if let Some(language) = request.language.as_deref() {
         params.set_language(Some(language));
     }
-    // Budget actual tokens. Keep the style example and the newest raw context;
-    // do not let character-based truncation silently discard the style example.
+    // Budget actual tokens for vocabulary, screen text and recent raw speech.
+    // Do not seed recognition with invented speech: Whisper can emit the
+    // example itself instead of transcribing the recording.
     // whisper.cpp reserves one slot for the previous-context marker.
     let budget = (engine.ctx.n_text_ctx() as usize / 2)
         .min(224)
         .saturating_sub(1);
-    let style = if request.clean_style_bias {
-        "Hello. I would like to share an update. The meeting starts this afternoon. "
-    } else {
-        ""
-    };
-    let mut prompt_tokens = engine
-        .ctx
-        .tokenize(style, 256)
-        .context("tokenize style prompt")?;
-    prompt_tokens.truncate(budget);
+    let mut prompt_tokens = Vec::new();
     let terms: Vec<&str> = request
         .vocabulary
         .iter()

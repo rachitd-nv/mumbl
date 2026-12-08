@@ -221,9 +221,7 @@ impl Shared {
                 byte_offset: Some(chunk.byte_offset),
                 byte_length: Some(chunk.byte_length),
                 initial_prompt: (!committed.is_empty()).then_some(committed),
-                clean_style_bias: config.text_cleanup.english
-                    && config.text_cleanup.remove_fillers
-                    && config.text_cleanup.experimental_prompt_bias,
+                clean_style_bias: false,
                 vocabulary: config.vocabulary.clone(),
                 screen_context: screen_context.clone(),
             };

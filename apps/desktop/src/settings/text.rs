@@ -90,7 +90,6 @@ impl MumblApp {
                 ui.add_enabled_ui(options.normalize_numbers_dates, |ui| {
                     changed |= setting_row(ui, "Always use digits", "Writes every spoken number as digits, e.g. one becomes 1. Keeps pronoun uses such as no one.", |ui| toggle(ui, &mut options.numbers_as_digits));
                 });
-                changed |= setting_row(ui, "Experimental clean speech bias", "Adds a clean-style example to recognition context. May affect recognized words; off by default.", |ui| toggle(ui, &mut options.experimental_prompt_bias));
             });
             if changed {
                 *lock(&self.shared.config) = config.clone();

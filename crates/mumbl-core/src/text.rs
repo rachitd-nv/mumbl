@@ -15,7 +15,8 @@ pub struct TextCleanupOptions {
     pub normalize_numbers_dates: bool,
     /// Write every spelled-out cardinal as digits, not just unambiguous quantities.
     pub numbers_as_digits: bool,
-    /// Experimental recognition bias; disabled until evaluated on recorded speech.
+    /// Legacy setting, ignored: example speech can leak into recognition output.
+    #[serde(skip_serializing)]
     pub experimental_prompt_bias: bool,
 }
 impl Default for TextCleanupOptions {
@@ -1897,6 +1898,23 @@ mod tests {
             all()
         );
     }
+    #[test]
+    fn legacy_speech_bias_is_accepted_but_not_saved_or_applied() {
+        let options: TextCleanupOptions =
+            serde_json::from_str(r#"{"experimental_prompt_bias":true}"#).unwrap();
+        assert!(options.experimental_prompt_bias);
+        assert!(
+            !serde_json::to_string(&options)
+                .unwrap()
+                .contains("experimental_prompt_bias")
+        );
+        let source = "please open the blue notebook";
+        assert_eq!(
+            clean_text_with_options(source, &[], &options),
+            clean_text_with_options(source, &[], &TextCleanupOptions::default())
+        );
+    }
+
     #[test]
     fn joined_chunks_match_whole_transcript() {
         let words = "um hello comma world period new paragraph meet at three pm"

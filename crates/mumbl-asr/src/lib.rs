@@ -357,7 +357,7 @@ pub struct WorkerRequest {
     /// punctuation consistent across chunk boundaries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_prompt: Option<String>,
-    /// Opt-in experiment, separate from deterministic post-processing.
+    /// Legacy flag accepted for protocol compatibility; workers ignore it.
     #[serde(default)]
     pub clean_style_bias: bool,
     /// User terms placed in the recognition prompt.
