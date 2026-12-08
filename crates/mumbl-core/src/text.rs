@@ -893,6 +893,13 @@ fn number(ts: &[Token], i: usize, ord: bool) -> Option<(u32, usize)> {
     }
     Some((n, i + 1))
 }
+/// Minutes spoken as "oh five" after a clock hour.
+fn oh_minute(ts: &[Token], i: usize) -> Option<(u32, usize)> {
+    if !ts.get(i)?.text.eq_ignore_ascii_case("oh") {
+        return None;
+    }
+    number(ts, next_word(ts, i + 1)?, false).filter(|&(d, _)| (1..10).contains(&d))
+}
 fn next_word(ts: &[Token], i: usize) -> Option<usize> {
     (ts.get(i)?.kind == Kind::Space && ts.get(i + 1)?.kind == Kind::Word).then_some(i + 1)
 }
@@ -1462,7 +1469,9 @@ fn normalize(ts: Vec<Token>, digits: bool) -> Vec<Token> {
                         let mut time = None;
                         if matches!(ts[j].text.to_ascii_lowercase().as_str(), "am" | "pm") {
                             time = Some((0, j));
-                        } else if let Some((minute, stop)) = number(&ts, j, false) {
+                        } else if let Some((minute, stop)) =
+                            oh_minute(&ts, j).or_else(|| number(&ts, j, false))
+                        {
                             if let Some(k) = next_word(&ts, stop).filter(|&k| {
                                 matches!(ts[k].text.to_ascii_lowercase().as_str(), "am" | "pm")
                             }) {
@@ -1698,6 +1707,19 @@ mod tests {
             ("five dollars and twenty cents", "$5.20."),
             ("twenty euros", "€20."),
             ("see you at three thirty", "See you at 3:30."),
+            ("nine oh five am", "9:05am."),
+            ("nine oh 5 am", "9:05am."),
+            ("at nine oh five pm", "At 9:05pm."),
+            ("room three oh five", "Room 305."),
+            // Without am or pm, "oh" minutes stay ambiguous with addresses.
+            (
+                "I live at four oh two Elm Street",
+                "I live at 402 Elm Street.",
+            ),
+            (
+                "meet at three thirty oh I forgot",
+                "Meet at 3:30 oh I forgot.",
+            ),
             ("email john at example dot com", "Email john@example.com."),
             ("visit example dot com today", "Visit example.com today."),
             ("visit example.com.", "Visit example.com."),
