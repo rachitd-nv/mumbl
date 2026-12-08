@@ -898,10 +898,7 @@ fn oh_minute(ts: &[Token], i: usize) -> Option<(u32, usize)> {
     if !ts.get(i)?.text.eq_ignore_ascii_case("oh") {
         return None;
     }
-    let j = next_word(ts, i + 1)?;
-    small_number(&ts[j].text.to_ascii_lowercase())
-        .filter(|d| (1..10).contains(d))
-        .map(|d| (d, j + 1))
+    number(ts, next_word(ts, i + 1)?, false).filter(|&(d, _)| (1..10).contains(&d))
 }
 fn next_word(ts: &[Token], i: usize) -> Option<usize> {
     (ts.get(i)?.kind == Kind::Space && ts.get(i + 1)?.kind == Kind::Word).then_some(i + 1)
@@ -1711,6 +1708,7 @@ mod tests {
             ("twenty euros", "€20."),
             ("see you at three thirty", "See you at 3:30."),
             ("nine oh five am", "9:05am."),
+            ("nine oh 5 am", "9:05am."),
             ("at nine oh five pm", "At 9:05pm."),
             ("room three oh five", "Room 305."),
             // Without am or pm, "oh" minutes stay ambiguous with addresses.
