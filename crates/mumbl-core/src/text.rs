@@ -910,7 +910,10 @@ fn meridiem(ts: &[Token], i: usize) -> Option<(String, usize)> {
     }
     let dotted = matches!(first.as_str(), "a" | "p")
         && ts.get(i + 1)?.text == "."
-        && ts.get(i + 2)?.text.eq_ignore_ascii_case("m");
+        && ts.get(i + 2)?.text.eq_ignore_ascii_case("m")
+        // Not an initialism such as "A.M.E.".
+        && !(ts.get(i + 3).is_some_and(|t| t.text == ".")
+            && ts.get(i + 4).is_some_and(|t| t.kind == Kind::Word));
     dotted.then(|| {
         let text: String = ts[i..i + 3].iter().map(|t| t.text.as_str()).collect();
         (format!(" {text}"), i + 3)
@@ -1492,11 +1495,16 @@ fn normalize(ts: Vec<Token>, digits: bool) -> Vec<Token> {
                                     .map(|m| (minute, m));
                             }
                         }
-                        // The minutes of a written `10:05` or `3.05` are not an hour.
-                        let written_minutes = ts[i].text.starts_with('0')
-                            || (i >= 2
-                                && matches!(ts[i - 1].text.as_str(), ":" | ".")
-                                && ts[i - 2].text.bytes().all(|b| b.is_ascii_digit()));
+                        // The minutes of a written `10:05`, `10: 05` or `3.05` are not an hour.
+                        let digits_only = |t: &Token| t.text.bytes().all(|b| b.is_ascii_digit());
+                        let mut k = i;
+                        if k > 0 && ts[k - 1].kind == Kind::Space {
+                            k -= 1;
+                        }
+                        let written_minutes = digits_only(&ts[i])
+                            && k >= 2
+                            && matches!(ts[k - 1].text.as_str(), ":" | ".")
+                            && digits_only(&ts[k - 2]);
                         if let Some((minute, (suffix, stop))) = time {
                             if (1..=12).contains(&n) && minute < 60 && !written_minutes {
                                 let clock = if minute == 0 {
@@ -1734,6 +1742,9 @@ mod tests {
             ("at 10:05 am today", "At 10:05 am today."),
             ("at 10:05 a.m. today", "At 10:05 a.m. today."),
             ("at 3.05 p.m.", "At 3.05 p.m."),
+            ("at 10: 05 a.m.", "At 10: 05 a.m."),
+            ("at 07 pm", "At 7pm."),
+            ("option 2:three thirty pm", "Option 2:3:30pm."),
             ("agenda:three thirty pm", "Agenda:3:30pm."),
             (
                 "meet at three thirty p.m. period bring the forms",
@@ -1796,6 +1807,10 @@ mod tests {
             ("literal period", "period."),
             ("meet at three pm", "Meet at 3pm."),
             ("three thirty pm", "3:30pm."),
+            (
+                "we need three a.m.e. churches",
+                "We need three a.m.e. churches.",
+            ),
             ("twenty three items", "23 items."),
             ("one hundred three items", "One hundred three items."),
             ("September twenty second", "September 22."),
