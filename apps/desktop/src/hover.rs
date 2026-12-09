@@ -92,7 +92,9 @@ impl MumblApp {
         wave_progress: f32,
     ) -> bool {
         let can_interact = self.overlay_mode == OverlayMode::Idle;
-        let toolbar = egui::Rect::from_center_size(rect.center(), egui::vec2(184.0, 42.0));
+        // Mic centred; Scratchpad on the left, PL/PR and Rephrase on the right.
+        let mut toolbar = egui::Rect::from_center_size(rect.center(), egui::vec2(184.0, 42.0));
+        toolbar.max.x += 72.0;
         let idle = egui::Rect::from_center_size(rect.center(), OverlayMode::Idle.size());
         let hovered = can_interact
             && !self.transform_menu_open
@@ -117,6 +119,9 @@ impl MumblApp {
             if left.elapsed() >= LEAVE_GRACE {
                 self.hover_expanded = false;
                 self.hover_left_at = None;
+                if !self.shared.rephrasing.load(Ordering::SeqCst) {
+                    *lock(&self.shared.rephrase_note) = None;
+                }
             } else {
                 ui.ctx()
                     .request_repaint_after(LEAVE_GRACE.saturating_sub(left.elapsed()));
@@ -126,25 +131,24 @@ impl MumblApp {
         if self.hover_motion.in_progress() {
             ui.ctx().request_repaint();
         }
-        let c = toolbar.center();
+        let c = rect.center();
         let side_t = smoothstep(((t - 0.18) / 0.82).clamp(0.0, 1.0));
         let side_size = egui::lerp(30.0..=40.0, t);
         let offset = egui::lerp(50.0..=72.0, t);
         if can_interact && let Some(shape) = &mut self.input_shape {
-            shape.apply(
+            let height = egui::lerp(22.0..=42.0, t);
+            let region = if side_t > 0.65 {
+                egui::Rect::from_x_y_ranges(
+                    c.x - offset - side_size / 2.0..=c.x + offset * 2.0 + side_size / 2.0,
+                    c.y - height / 2.0..=c.y + height / 2.0,
+                )
+            } else {
                 egui::Rect::from_center_size(
                     c,
-                    egui::vec2(
-                        if side_t > 0.65 {
-                            offset * 2.0 + side_size
-                        } else {
-                            egui::lerp(36.0..=88.0, t).max(72.0)
-                        },
-                        egui::lerp(22.0..=42.0, t),
-                    ),
-                ),
-                ui.ctx().pixels_per_point(),
-            );
+                    egui::vec2(egui::lerp(36.0..=88.0, t).max(72.0), height),
+                )
+            };
+            shape.apply(region, ui.ctx().pixels_per_point());
         }
         let central_alpha = if can_interact {
             1.0
@@ -186,6 +190,13 @@ impl MumblApp {
                 "Transforms",
                 egui::Rect::from_center_size(
                     c + egui::vec2(offset, 0.0),
+                    egui::vec2(side_size, side_size),
+                ),
+            ),
+            (
+                "Rephrase selection",
+                egui::Rect::from_center_size(
+                    c + egui::vec2(offset * 2.0, 0.0),
                     egui::vec2(side_size, side_size),
                 ),
             ),
@@ -253,6 +264,18 @@ impl MumblApp {
                     egui::FontId::proportional(14.0),
                     egui::Color32::WHITE.gamma_multiply(alpha),
                 );
+            } else if index == 3 {
+                painter.text(
+                    button.center(),
+                    egui::Align2::CENTER_CENTER,
+                    if self.shared.rephrasing.load(Ordering::SeqCst) {
+                        "…"
+                    } else {
+                        "RE"
+                    },
+                    egui::FontId::proportional(14.0),
+                    egui::Color32::WHITE.gamma_multiply(alpha),
+                );
             } else {
                 paint_icon(painter, button.center(), index, alpha);
             }
@@ -283,6 +306,9 @@ impl MumblApp {
                         self.open_transform_menu(ui.ctx());
                     }
                 }
+                3 if enabled && response.clicked() => {
+                    crate::transforms::rephrase_selection(&self.shared);
+                }
                 _ => {}
             }
         }
@@ -299,7 +325,10 @@ impl MumblApp {
         }
         if let Some(index) = self.hover_label {
             let alpha = label_t * t;
-            let label = buttons[index].0;
+            let note = (index == 3)
+                .then(|| lock(&self.shared.rephrase_note).clone())
+                .flatten();
+            let label = note.as_deref().unwrap_or(buttons[index].0);
             let painter = ui.painter();
             let color = egui::Color32::WHITE.gamma_multiply(alpha);
             let text =

@@ -39,7 +39,7 @@ pub(crate) struct MumblApp {
     pub(crate) hover_left_at: Option<Instant>,
     pub(crate) hover_expanded: bool,
     pub(crate) hover_motion: crate::hover::HoverMotion,
-    pub(crate) hover_buttons: [crate::hover::HoverMotion; 3],
+    pub(crate) hover_buttons: [crate::hover::HoverMotion; 4],
     pub(crate) hover_label: Option<usize>,
     pub(crate) hover_label_motion: crate::hover::HoverMotion,
     pub(crate) recording_from_hover: f32,
@@ -258,7 +258,8 @@ impl LevelMeter {
 /// clipping at the start of a morph.
 // The extra transparent space above the controls holds hover labels. The
 // bottom 54 points retain the original dash/recording position.
-pub(crate) const OVERLAY_WINDOW_SIZE: [f32; 2] = [196.0, 94.0];
+// Wide enough for the Rephrase button right of PL/PR with the mic centred.
+pub(crate) const OVERLAY_WINDOW_SIZE: [f32; 2] = [340.0, 94.0];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OverlayMode {

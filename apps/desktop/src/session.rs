@@ -66,6 +66,10 @@ pub(crate) struct Shared {
     /// it when the left button is released anywhere on screen.
     pub(crate) mouse_release_pending: AtomicBool,
     pub(crate) show_settings_requested: AtomicBool,
+    /// A Rephrase-selection request is running.
+    pub(crate) rephrasing: AtomicBool,
+    /// Progress or outcome of the latest rephrase, shown on its hover label.
+    pub(crate) rephrase_note: Mutex<Option<String>>,
 }
 
 impl Shared {
@@ -103,6 +107,8 @@ impl Shared {
             push_to_talk_ready: AtomicBool::new(false),
             mouse_release_pending: AtomicBool::new(false),
             show_settings_requested: AtomicBool::new(false),
+            rephrasing: AtomicBool::new(false),
+            rephrase_note: Mutex::new(None),
         }
     }
     pub(crate) fn set_context(&self, ctx: egui::Context) {
