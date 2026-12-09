@@ -259,7 +259,7 @@ impl LevelMeter {
 // The extra transparent space above the controls holds hover labels. The
 // bottom 54 points retain the original dash/recording position.
 // Wide enough for the Rephrase button right of PL/PR with the mic centred.
-pub(crate) const OVERLAY_WINDOW_SIZE: [f32; 2] = [340.0, 94.0];
+pub(crate) const OVERLAY_WINDOW_SIZE: [f32; 2] = [296.0, 94.0];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OverlayMode {

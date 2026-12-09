@@ -94,7 +94,8 @@ impl MumblApp {
         let can_interact = self.overlay_mode == OverlayMode::Idle;
         // Mic centred; Scratchpad on the left, PL/PR and Rephrase on the right.
         let mut toolbar = egui::Rect::from_center_size(rect.center(), egui::vec2(184.0, 42.0));
-        toolbar.max.x += 72.0;
+        // Fully expanded, Rephrase ends 140pt right of centre (PL/PR ends at 92).
+        toolbar.max.x += 48.0;
         let idle = egui::Rect::from_center_size(rect.center(), OverlayMode::Idle.size());
         let hovered = can_interact
             && !self.transform_menu_open
@@ -135,11 +136,13 @@ impl MumblApp {
         let side_t = smoothstep(((t - 0.18) / 0.82).clamp(0.0, 1.0));
         let side_size = egui::lerp(30.0..=40.0, t);
         let offset = egui::lerp(50.0..=72.0, t);
+        // Rephrase sits beside PL/PR with the same 8pt gap the mic has.
+        let rephrase_x = offset + side_size + 8.0;
         if can_interact && let Some(shape) = &mut self.input_shape {
             let height = egui::lerp(22.0..=42.0, t);
             let region = if side_t > 0.65 {
                 egui::Rect::from_x_y_ranges(
-                    c.x - offset - side_size / 2.0..=c.x + offset * 2.0 + side_size / 2.0,
+                    c.x - offset - side_size / 2.0..=c.x + rephrase_x + side_size / 2.0,
                     c.y - height / 2.0..=c.y + height / 2.0,
                 )
             } else {
@@ -196,7 +199,7 @@ impl MumblApp {
             (
                 "Rephrase selection",
                 egui::Rect::from_center_size(
-                    c + egui::vec2(offset * 2.0, 0.0),
+                    c + egui::vec2(rephrase_x, 0.0),
                     egui::vec2(side_size, side_size),
                 ),
             ),
