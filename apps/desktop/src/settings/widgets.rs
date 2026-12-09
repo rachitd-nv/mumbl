@@ -8,8 +8,8 @@ pub(crate) fn card<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui
     egui::Frame::new()
         .fill(theme::CARD)
         .stroke(egui::Stroke::new(1.0, theme::CARD_STROKE))
-        .corner_radius(egui::CornerRadius::same(12))
-        .inner_margin(egui::Margin::symmetric(18, 16))
+        .corner_radius(egui::CornerRadius::same(14))
+        .inner_margin(egui::Margin::symmetric(20, 18))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add_contents(ui)
@@ -18,8 +18,12 @@ pub(crate) fn card<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui
 }
 
 pub(crate) fn card_title(ui: &mut egui::Ui, title: &str) {
-    ui.label(egui::RichText::new(title).size(16.5).strong());
-    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new(title)
+            .size(15.5)
+            .family(crate::fonts::semibold()),
+    );
+    ui.add_space(6.0);
 }
 
 pub(crate) fn muted(text: impl Into<String>) -> egui::RichText {
@@ -43,30 +47,45 @@ pub(crate) fn setting_row<R>(
     ui: &mut egui::Ui,
     title: &str,
     description: &str,
-    control: impl FnOnce(&mut egui::Ui) -> R,
+    control_ui: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
-    // Text gets the width the control leaves. The control's width is measured
-    // each frame and reused on the next, so there is no fixed reservation.
+    // Text gets the width the control leaves, and short text is centred on a
+    // taller control. Both sizes are measured each frame and reused on the
+    // next, so there is no fixed reservation.
     let id = ui.id().with(("setting-row", title));
-    let control_width = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(48.0);
-    ui.horizontal(|ui| {
-        let text_width = (ui.available_width() - control_width - 24.0).max(160.0);
-        ui.vertical(|ui| {
+    let (control, text_height) = ui
+        .data(|d| d.get_temp::<(egui::Vec2, f32)>(id))
+        .unwrap_or((egui::vec2(48.0, 0.0), 0.0));
+    // Consecutive rows read as one grouped list: a divider goes between rows
+    // that directly follow each other, wherever their parent Ui is nested.
+    let follows_row = egui::Id::new("setting-row-end");
+    let pass = ui.ctx().cumulative_pass_nr();
+    if ui.data(|d| d.get_temp::<(u64, f32)>(follows_row)) == Some((pass, ui.cursor().top())) {
+        hairline(ui);
+    }
+    let row = ui.horizontal(|ui| {
+        let text_width = (ui.available_width() - control.x - 24.0).max(160.0);
+        let text = ui.vertical(|ui| {
             ui.set_width(text_width);
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.add_space(((control.y - text_height) / 2.0).max(0.0));
+            let top = ui.cursor().top();
             ui.label(egui::RichText::new(title).size(14.5));
             if !description.is_empty() {
                 ui.add(egui::Label::new(muted(description).size(13.0)).wrap());
             }
+            ui.min_rect().bottom() - top
         });
-        let inner = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
-        let measured = inner.response.rect.width();
-        if (measured - control_width).abs() > 0.5 {
+        let inner = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control_ui);
+        let measured = (inner.response.rect.size(), text.inner);
+        if (measured.0 - control).length() > 0.5 || (measured.1 - text_height).abs() > 0.5 {
             ui.data_mut(|d| d.insert_temp(id, measured));
             ui.ctx().request_repaint();
         }
         inner.inner
-    })
-    .inner
+    });
+    ui.data_mut(|d| d.insert_temp(follows_row, (pass, ui.cursor().top())));
+    row.inner
 }
 
 /// A single-line field `width` wide, with the standard padding.
@@ -142,6 +161,47 @@ pub(crate) fn command_cap(ui: &mut egui::Ui, text: &str) {
         });
 }
 
+/// Mutually exclusive options drawn as one pill, replacing a radio group.
+pub(crate) fn segmented<T: PartialEq + Copy, const N: usize>(
+    ui: &mut egui::Ui,
+    value: &mut T,
+    options: [(T, &str); N],
+) {
+    egui::Frame::new()
+        .fill(theme::FIELD)
+        .stroke(egui::Stroke::new(1.0, theme::CARD_STROKE))
+        .corner_radius(egui::CornerRadius::same(9))
+        .inner_margin(egui::Margin::same(3))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let mut options = options.to_vec();
+            // Keep reading order when placed in a right-to-left setting row.
+            if ui.layout().prefer_right_to_left() {
+                options.reverse();
+            }
+            for (option, label) in options {
+                let selected = *value == option;
+                let text = egui::RichText::new(label).size(13.5).color(if selected {
+                    theme::ACCENT_INK
+                } else {
+                    theme::MUTED
+                });
+                let button = egui::Button::new(text)
+                    .fill(if selected {
+                        theme::ACCENT
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    })
+                    .stroke(egui::Stroke::NONE)
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .min_size(egui::vec2(0.0, 28.0));
+                if ui.add(button).clicked() {
+                    *value = option;
+                }
+            }
+        });
+}
+
 /// An animated on/off switch. Returns true when toggled this frame.
 pub(crate) fn toggle(ui: &mut egui::Ui, on: &mut bool) -> bool {
     let size = egui::vec2(42.0, 24.0);
@@ -180,11 +240,15 @@ pub(crate) fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> eg
     };
     ui.add_enabled(
         enabled,
-        egui::Button::new(egui::RichText::new(text).color(theme::ACCENT_INK).strong())
-            .fill(fill)
-            .stroke(egui::Stroke::NONE)
-            .corner_radius(egui::CornerRadius::same(8))
-            .min_size(egui::vec2(0.0, 34.0)),
+        egui::Button::new(
+            egui::RichText::new(text)
+                .color(theme::ACCENT_INK)
+                .family(crate::fonts::semibold()),
+        )
+        .fill(fill)
+        .stroke(egui::Stroke::NONE)
+        .corner_radius(egui::CornerRadius::same(8))
+        .min_size(egui::vec2(0.0, 34.0)),
     )
 }
 
@@ -227,8 +291,8 @@ pub(crate) fn phase_presentation(phase: SessionPhase) -> (&'static str, egui::Co
         SessionPhase::Finalizing | SessionPhase::Transcribing | SessionPhase::Transforming => {
             ("Processing", theme::INFO)
         }
-        SessionPhase::Ready | SessionPhase::DeliveryAttempted => ("Delivered", theme::ACCENT_TEXT),
-        SessionPhase::Error => ("Failed", theme::WARN),
+        SessionPhase::Ready | SessionPhase::DeliveryAttempted => ("Ready", theme::ACCENT_TEXT),
+        SessionPhase::Error => ("Failed", theme::DANGER),
         SessionPhase::Cancelled => ("Cancelled", theme::MUTED),
         SessionPhase::Idle => ("Idle", theme::MUTED),
     }

@@ -1,5 +1,6 @@
 //! Hover actions drawn inside the overlay's native window, including labels.
 use crate::overlay::{MumblApp, OverlayMode};
+use crate::palette;
 use crate::session::lock;
 use crate::settings::{apply_settings_style, theme};
 use eframe::egui;
@@ -9,6 +10,9 @@ use std::{
 };
 
 const LEAVE_GRACE: Duration = Duration::from_millis(180);
+/// The surface shared by the overlay's pills, toolbar and labels.
+/// rgb(23, 24, 29) at alpha 248, premultiplied.
+pub(crate) const PILL: egui::Color32 = egui::Color32::from_rgba_premultiplied(22, 23, 28, 248);
 
 /// A critically damped spring: reversals retain velocity instead of restarting
 /// an easing curve. Like the recording clock, long idle frames are capped and
@@ -167,6 +171,42 @@ impl MumblApp {
                 color.gamma_multiply(1.0 - t),
             );
         }
+        // One capsule holds all three actions; it grows out of the idle dash.
+        let capsule_alpha = t * central_alpha;
+        if capsule_alpha > 0.0 {
+            let capsule = egui::Rect::from_center_size(
+                c,
+                egui::vec2(
+                    egui::lerp(
+                        egui::lerp(36.0..=88.0, t)..=offset * 2.0 + side_size + 8.0,
+                        side_t,
+                    ),
+                    egui::lerp(5.0..=side_size + 8.0, t),
+                ),
+            );
+            let radius = (capsule.height() / 2.0).round() as u8;
+            ui.painter().rect_filled(
+                capsule,
+                egui::CornerRadius::same(radius),
+                PILL.gamma_multiply(capsule_alpha),
+            );
+            crate::overlay::MumblApp::paint_pill_border(
+                ui.painter(),
+                capsule,
+                radius,
+                capsule_alpha,
+            );
+        }
+        let transforms_label = {
+            let config = lock(&self.shared.config);
+            if !config.transforms.enabled {
+                "Transforms off"
+            } else if config.transforms.mode == mumbl_core::TransformMode::Polish {
+                "Polish"
+            } else {
+                "Prompt Engineer"
+            }
+        };
         let buttons = [
             (
                 "Scratchpad",
@@ -183,7 +223,7 @@ impl MumblApp {
                 ),
             ),
             (
-                "Transforms",
+                transforms_label,
                 egui::Rect::from_center_size(
                     c + egui::vec2(offset, 0.0),
                     egui::vec2(side_size, side_size),
@@ -222,40 +262,25 @@ impl MumblApp {
             } else {
                 side_t
             };
-            let fill = egui::Color32::from_rgb(12, 13, 16)
-                .lerp_to_gamma(egui::Color32::from_rgb(48, 49, 53), highlight)
-                .gamma_multiply(alpha);
+            let fill = if index == 1 {
+                palette::BRAND.lerp_to_gamma(palette::BRAND_TEXT, highlight * 0.35)
+            } else {
+                egui::Color32::WHITE.gamma_multiply(0.10 * highlight)
+            };
             let radius = (button.height() / 2.0).round() as u8;
             let painter = ui.painter();
-            painter.rect_filled(button, egui::CornerRadius::same(radius), fill);
-            painter.rect_stroke(
+            painter.rect_filled(
                 button,
                 egui::CornerRadius::same(radius),
-                egui::Stroke::new(
-                    1.0,
-                    egui::Color32::from_gray(egui::lerp(60.0..=110.0, highlight) as u8)
-                        .gamma_multiply(alpha),
-                ),
-                egui::StrokeKind::Inside,
+                fill.gamma_multiply(alpha),
             );
-            if index == 2 {
-                let config = lock(&self.shared.config);
-                painter.text(
-                    button.center(),
-                    egui::Align2::CENTER_CENTER,
-                    if !config.transforms.enabled {
-                        "OFF"
-                    } else if config.transforms.mode == mumbl_core::TransformMode::Polish {
-                        "PL"
-                    } else {
-                        "PR"
-                    },
-                    egui::FontId::proportional(14.0),
-                    egui::Color32::WHITE.gamma_multiply(alpha),
-                );
+            // A disabled transform keeps its place but reads as switched off.
+            let icon_alpha = if index == 2 && transforms_label == "Transforms off" {
+                alpha * 0.4
             } else {
-                paint_icon(painter, button.center(), index, alpha);
-            }
+                alpha
+            };
+            paint_icon(painter, button.center(), index, icon_alpha);
             if active {
                 desired_label = Some(index);
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -303,27 +328,29 @@ impl MumblApp {
             let painter = ui.painter();
             let color = egui::Color32::WHITE.gamma_multiply(alpha);
             let text =
-                painter.layout_no_wrap(label.to_owned(), egui::FontId::proportional(14.0), color);
-            let size = text.size() + egui::vec2(24.0, 14.0);
-            let x = buttons[index].1.center().x.clamp(
+                painter.layout_no_wrap(label.to_owned(), egui::FontId::proportional(13.0), color);
+            let size = text.size() + egui::vec2(22.0, 12.0);
+            let (min_x, max_x) = (
                 ui.max_rect().left() + size.x / 2.0 + 2.0,
                 ui.max_rect().right() - size.x / 2.0 - 2.0,
             );
+            // A label wider than the window is centred instead of panicking in clamp.
+            let x = if min_x <= max_x {
+                buttons[index].1.center().x.clamp(min_x, max_x)
+            } else {
+                ui.max_rect().center().x
+            };
             let bubble = egui::Rect::from_center_size(
                 egui::pos2(x, toolbar.top() - 22.0 + 3.0 * (1.0 - label_t)),
                 size,
             );
+            let radius = (bubble.height() / 2.0).round() as u8;
             painter.rect_filled(
                 bubble,
-                egui::CornerRadius::same(18),
-                egui::Color32::from_rgb(8, 9, 11).gamma_multiply(alpha),
+                egui::CornerRadius::same(radius),
+                PILL.gamma_multiply(alpha),
             );
-            painter.rect_stroke(
-                bubble,
-                egui::CornerRadius::same(18),
-                egui::Stroke::new(1.0, egui::Color32::from_gray(60).gamma_multiply(alpha)),
-                egui::StrokeKind::Inside,
-            );
+            crate::overlay::MumblApp::paint_pill_border(painter, bubble, radius, alpha);
             painter.galley(bubble.center() - text.size() / 2.0, text, color);
         }
         can_interact
@@ -518,13 +545,30 @@ fn paint_icon(painter: &egui::Painter, center: egui::Pos2, icon: usize, alpha: f
             painter.line_segment([p(0.0, 8.0), p(0.0, 12.0)], stroke);
         }
         _ => {
-            painter.circle_stroke(center, 6.0, stroke);
-            painter.circle_stroke(center, 2.0, stroke);
-            for index in 0..8 {
-                let angle = index as f32 * std::f32::consts::TAU / 8.0;
-                let dir = egui::vec2(angle.cos(), angle.sin());
-                painter.line_segment([center + dir * 7.0, center + dir * 10.0], stroke);
-            }
+            // Sparkles: a large four-point star and a small one above right.
+            let star = |c: egui::Pos2, r: f32| {
+                let w = r * 0.28;
+                vec![
+                    c + egui::vec2(0.0, -r),
+                    c + egui::vec2(w, -w),
+                    c + egui::vec2(r, 0.0),
+                    c + egui::vec2(w, w),
+                    c + egui::vec2(0.0, r),
+                    c + egui::vec2(-w, w),
+                    c + egui::vec2(-r, 0.0),
+                    c + egui::vec2(-w, -w),
+                ]
+            };
+            painter.add(egui::Shape::convex_polygon(
+                star(p(-2.0, 2.0), 8.0),
+                color,
+                egui::Stroke::NONE,
+            ));
+            painter.add(egui::Shape::convex_polygon(
+                star(p(6.0, -6.0), 4.0),
+                color,
+                egui::Stroke::NONE,
+            ));
         }
     }
 }

@@ -42,7 +42,9 @@ impl MumblApp {
                                 );
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        egui::RichText::new(profile.label).size(15.0).strong(),
+                                        egui::RichText::new(profile.label)
+                                            .size(15.0)
+                                            .family(crate::fonts::semibold()),
                                     );
                                     if active {
                                         chip(ui, "Active", theme::ACCENT_TEXT);
