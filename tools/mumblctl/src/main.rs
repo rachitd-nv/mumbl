@@ -224,10 +224,16 @@ fn bind_gnome_shortcut(id: &str, name: &str, command: &str, binding: &str) -> Re
             &new_value,
         ])?;
     }
-    run_gsettings(&["set", &prefix, "name", name])?;
-    run_gsettings(&["set", &prefix, "command", command])?;
-    run_gsettings(&["set", &prefix, "binding", binding])?;
+    for (key, value) in [("name", name), ("command", command), ("binding", binding)] {
+        run_gsettings(&["set", &prefix, key, &gvariant_string(value)])?;
+    }
     Ok(())
+}
+
+/// `gsettings set` parses its value as GVariant text, so a command such as
+/// `'/path/mumblctl' toggle` must be wrapped as one string literal.
+fn gvariant_string(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 fn run_gsettings(args: &[&str]) -> Result<()> {
@@ -276,6 +282,15 @@ mod tests {
         assert!(response.ok);
         assert_eq!(response.phase, Some(mumbl_core::SessionPhase::Idle));
         assert_eq!(response.message, "Idle: Ready");
+    }
+
+    #[test]
+    fn gsettings_values_are_single_gvariant_strings() {
+        assert_eq!(
+            gvariant_string("'/home/me/mumblctl' toggle"),
+            "\"'/home/me/mumblctl' toggle\""
+        );
+        assert_eq!(gvariant_string(r#"a"b\c"#), r#""a\"b\\c""#);
     }
 
     #[test]
