@@ -58,7 +58,7 @@ pub(crate) fn setting_row<R>(
         .unwrap_or((egui::vec2(48.0, 0.0), 0.0));
     // Consecutive rows read as one grouped list: a divider goes between rows
     // that directly follow each other, wherever their parent Ui is nested.
-    let follows_row = egui::Id::new("setting-row-end");
+    let follows_row = egui::Id::new(("setting-row-end", ui.ctx().viewport_id()));
     let pass = ui.ctx().cumulative_pass_nr();
     if ui.data(|d| d.get_temp::<(u64, f32)>(follows_row)) == Some((pass, ui.cursor().top())) {
         hairline(ui);
@@ -80,6 +80,9 @@ pub(crate) fn setting_row<R>(
         let measured = (inner.response.rect.size(), text.inner);
         if (measured.0 - control).length() > 0.5 || (measured.1 - text_height).abs() > 0.5 {
             ui.data_mut(|d| d.insert_temp(id, measured));
+            // Redo the pass with the new sizes before anything is shown; the
+            // repaint covers a change measured in egui's last allowed pass.
+            ui.ctx().request_discard("setting row measured");
             ui.ctx().request_repaint();
         }
         inner.inner
@@ -195,7 +198,26 @@ pub(crate) fn segmented<T: PartialEq + Copy, const N: usize>(
                     .stroke(egui::Stroke::NONE)
                     .corner_radius(egui::CornerRadius::same(6))
                     .min_size(egui::vec2(0.0, 28.0));
-                if ui.add(button).clicked() {
+                let response = ui.add(button);
+                // Like the popup's mode_option: report radio state, show focus.
+                let enabled = ui.is_enabled();
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::RadioButton,
+                        enabled,
+                        selected,
+                        label,
+                    )
+                });
+                if response.has_focus() {
+                    ui.painter().rect_stroke(
+                        response.rect,
+                        egui::CornerRadius::same(6),
+                        egui::Stroke::new(1.5, theme::ACCENT_TEXT),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if response.clicked() {
                     *value = option;
                 }
             }

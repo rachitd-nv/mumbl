@@ -490,6 +490,8 @@ impl MumblApp {
             ui.add(egui::Label::new(muted("Uses Ollama on this computer (127.0.0.1:11434). Choose a model you have already installed. Models are never downloaded automatically.")).wrap());
             ui.add_space(8.0);
             setting_row(ui, "Model name", "", |ui| {
+                // Claim the width up front; a TextEdit shrinks to whatever is left.
+                ui.set_min_width(220.0);
                 text_field(ui, &mut config.transforms.model, "e.g. llama3.2", 220.0)
             });
             setting_row(ui, "Mode", "", |ui| {
@@ -510,7 +512,7 @@ impl MumblApp {
         ui.add_space(14.0);
         card(ui, |ui| {
             card_title(ui, "Transform highlighted text");
-            ui.label("Highlight text in any app, then press Windows key+R, or choose Transform highlighted text in the PL/PR menu. The selected mode (Polish or Prompt Engineer) rewrites it: the dash pulses while your model works, then the result replaces the highlighted text.");
+            ui.label("Highlight text in any app, then press Windows key+R, or choose Transform highlighted text in the overlay's sparkle menu. The selected mode (Polish or Prompt Engineer) rewrites it: the dash pulses while your model works, then the result replaces the highlighted text.");
             ui.label("Add the Windows key+R and Windows key+T (start/stop dictation) shortcuts on GNOME by running: mumblctl bind-gnome");
         });
         ui.add_space(14.0);

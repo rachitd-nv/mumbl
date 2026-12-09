@@ -103,7 +103,7 @@ impl MumblApp {
             && ui.input(|input| {
                 input.pointer.hover_pos().is_some_and(|pos| {
                     if self.hover_expanded || self.hover_motion.value > 0.01 {
-                        toolbar.expand(2.0)
+                        toolbar.expand2(egui::vec2(4.0, 3.0))
                     } else {
                         idle
                     }
@@ -139,12 +139,13 @@ impl MumblApp {
                 egui::Rect::from_center_size(
                     c,
                     egui::vec2(
+                        // The input region adds 2 per side, matching the capsule.
                         if side_t > 0.65 {
-                            offset * 2.0 + side_size
+                            offset * 2.0 + side_size + 4.0
                         } else {
                             egui::lerp(36.0..=88.0, t).max(72.0)
                         },
-                        egui::lerp(22.0..=42.0, t),
+                        egui::lerp(22.0..=side_size + 4.0, t),
                     ),
                 ),
                 ui.ctx().pixels_per_point(),
@@ -197,15 +198,16 @@ impl MumblApp {
                 capsule_alpha,
             );
         }
-        let transforms_label = {
+        let (transforms_on, transforms_label) = {
             let config = lock(&self.shared.config);
-            if !config.transforms.enabled {
+            let label = if !config.transforms.enabled {
                 "Transforms off"
             } else if config.transforms.mode == mumbl_core::TransformMode::Polish {
                 "Polish"
             } else {
                 "Prompt Engineer"
-            }
+            };
+            (config.transforms.enabled, label)
         };
         let buttons = [
             (
@@ -223,7 +225,7 @@ impl MumblApp {
                 ),
             ),
             (
-                transforms_label,
+                "Transforms",
                 egui::Rect::from_center_size(
                     c + egui::vec2(offset, 0.0),
                     egui::vec2(side_size, side_size),
@@ -275,7 +277,7 @@ impl MumblApp {
                 fill.gamma_multiply(alpha),
             );
             // A disabled transform keeps its place but reads as switched off.
-            let icon_alpha = if index == 2 && transforms_label == "Transforms off" {
+            let icon_alpha = if index == 2 && !transforms_on {
                 alpha * 0.4
             } else {
                 alpha
@@ -324,22 +326,18 @@ impl MumblApp {
         }
         if let Some(index) = self.hover_label {
             let alpha = label_t * t;
-            let label = buttons[index].0;
+            // The transforms bubble names the mode; the button itself stays "Transforms".
+            let label = if index == 2 {
+                transforms_label
+            } else {
+                buttons[index].0
+            };
             let painter = ui.painter();
             let color = egui::Color32::WHITE.gamma_multiply(alpha);
             let text =
                 painter.layout_no_wrap(label.to_owned(), egui::FontId::proportional(13.0), color);
             let size = text.size() + egui::vec2(22.0, 12.0);
-            let (min_x, max_x) = (
-                ui.max_rect().left() + size.x / 2.0 + 2.0,
-                ui.max_rect().right() - size.x / 2.0 - 2.0,
-            );
-            // A label wider than the window is centred instead of panicking in clamp.
-            let x = if min_x <= max_x {
-                buttons[index].1.center().x.clamp(min_x, max_x)
-            } else {
-                ui.max_rect().center().x
-            };
+            let x = bubble_center_x(buttons[index].1.center().x, size.x, ui.max_rect().x_range());
             let bubble = egui::Rect::from_center_size(
                 egui::pos2(x, toolbar.top() - 22.0 + 3.0 * (1.0 - label_t)),
                 size,
@@ -507,6 +505,20 @@ impl MumblApp {
     }
 }
 
+/// Centre of a hover label: over its button, kept inside the window. A label
+/// wider than the window is centred instead of panicking in `f32::clamp`.
+fn bubble_center_x(anchor: f32, width: f32, bounds: egui::Rangef) -> f32 {
+    let (min, max) = (
+        bounds.min + width / 2.0 + 2.0,
+        bounds.max - width / 2.0 - 2.0,
+    );
+    if min <= max {
+        anchor.clamp(min, max)
+    } else {
+        bounds.center()
+    }
+}
+
 fn paint_icon(painter: &egui::Painter, center: egui::Pos2, icon: usize, alpha: f32) {
     let color = egui::Color32::WHITE.gamma_multiply(alpha);
     let stroke = egui::Stroke::new(1.8, color);
@@ -546,29 +558,24 @@ fn paint_icon(painter: &egui::Painter, center: egui::Pos2, icon: usize, alpha: f
         }
         _ => {
             // Sparkles: a large four-point star and a small one above right.
-            let star = |c: egui::Pos2, r: f32| {
-                let w = r * 0.28;
-                vec![
-                    c + egui::vec2(0.0, -r),
-                    c + egui::vec2(w, -w),
-                    c + egui::vec2(r, 0.0),
-                    c + egui::vec2(w, w),
-                    c + egui::vec2(0.0, r),
-                    c + egui::vec2(-w, w),
-                    c + egui::vec2(-r, 0.0),
-                    c + egui::vec2(-w, -w),
-                ]
-            };
-            painter.add(egui::Shape::convex_polygon(
-                star(p(-2.0, 2.0), 8.0),
-                color,
-                egui::Stroke::NONE,
-            ));
-            painter.add(egui::Shape::convex_polygon(
-                star(p(6.0, -6.0), 4.0),
-                color,
-                egui::Stroke::NONE,
-            ));
+            // A concave star cannot be one convex_polygon, so each is a tall
+            // and a wide diamond in a single mesh (no double blending).
+            let mut mesh = egui::Mesh::default();
+            for (c, r) in [(p(-2.0, 2.0), 8.0), (p(6.0, -6.0), 4.0)] {
+                let w = r * 0.32;
+                for (a, b) in [
+                    (egui::vec2(0.0, r), egui::vec2(w, 0.0)),
+                    (egui::vec2(r, 0.0), egui::vec2(0.0, w)),
+                ] {
+                    let base = mesh.vertices.len() as u32;
+                    for v in [c - a, c + b, c + a, c - b] {
+                        mesh.colored_vertex(v, color);
+                    }
+                    mesh.add_triangle(base, base + 1, base + 2);
+                    mesh.add_triangle(base, base + 2, base + 3);
+                }
+            }
+            painter.add(mesh);
         }
     }
 }
@@ -576,6 +583,15 @@ fn paint_icon(painter: &egui::Painter, center: egui::Pos2, icon: usize, alpha: f
 #[cfg(test)]
 mod animation_tests {
     use super::*;
+
+    #[test]
+    fn hover_label_stays_inside_the_window_and_centres_when_too_wide() {
+        let window = egui::Rangef::new(0.0, 196.0);
+        assert_eq!(bubble_center_x(190.0, 80.0, window), 154.0);
+        assert_eq!(bubble_center_x(98.0, 80.0, window), 98.0);
+        // Wider than the window: used to panic with min > max.
+        assert_eq!(bubble_center_x(170.0, 230.0, window), 98.0);
+    }
 
     #[test]
     fn long_idle_frame_never_skips_the_reveal() {
