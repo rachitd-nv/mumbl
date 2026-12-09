@@ -51,7 +51,8 @@ otherwise paste from the clipboard or use **Insert last transcript**.
 ## Local text transforms
 
 The **PR** (Prompt Engineer) / **PL** (Polish) overlay button opens a menu with
-both transforms, **Auto Apply After Dictation**, and **Configure transforms**.
+both transforms, **Auto-apply to dictation**, **Transform highlighted text**,
+and **More settings…**.
 Prompt Engineer converts a rough request into an actionable AI prompt. Polish
 edits grammar, clarity, and repetition while preserving the original meaning.
 Neither mode is intended to answer or execute the dictated request.
@@ -71,7 +72,7 @@ chosen model returns the finished text without a reasoning trace.
 
 Choosing **Prompt Engineer** in the overlay menu selects the mode. To transform
 text now, open Scratchpad, enter your text, and click **Prompt Engineer**. To
-transform each new dictation, enable **Auto Apply After Dictation** in the menu.
+transform each new dictation, enable **Auto-apply to dictation** in the menu.
 
 Auto-apply is off by default. When enabled, the selected transform runs after
 recognition and cleanup, before delivery. Cancellation prevents late output from

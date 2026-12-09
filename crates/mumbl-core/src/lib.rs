@@ -159,6 +159,8 @@ impl Default for UserConfig {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TransformMode {
+    /// `rephrase` was a short-lived separate mode; read it as Polish.
+    #[serde(alias = "rephrase")]
     Polish,
     #[default]
     PromptEngineer,
@@ -466,6 +468,15 @@ mod tests {
         .unwrap();
         assert!(!config.transforms.auto_apply);
         assert!(config.transforms.model.is_empty());
+    }
+
+    #[test]
+    fn retired_rephrase_mode_loads_as_polish() {
+        let config: TransformConfig =
+            serde_json::from_str(r#"{"mode":"rephrase","rephrase_prompt":"x","model":"m"}"#)
+                .unwrap();
+        assert_eq!(config.mode, TransformMode::Polish);
+        assert_eq!(config.model, "m");
     }
 
     #[test]

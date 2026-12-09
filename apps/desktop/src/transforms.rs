@@ -330,22 +330,48 @@ fn short_note(error: &str) -> String {
     format!("{cut}…")
 }
 
+/// A dictation is recording or being processed. `Ready`, `Cancelled` and the
+/// other resting phases are idle, as they are for `SessionMachine::start`.
+fn dictating(phase: SessionPhase) -> bool {
+    matches!(
+        phase,
+        SessionPhase::Recording
+            | SessionPhase::Finalizing
+            | SessionPhase::Transcribing
+            | SessionPhase::Transforming
+    )
+}
+
 fn transform_highlighted(shared: &Shared, target: Option<FocusTarget>) -> Result<&'static str> {
-    if lock(&shared.machine).phase() != SessionPhase::Idle {
-        bail!("Finish dictating first.");
-    }
+    let session = {
+        let machine = lock(&shared.machine);
+        if dictating(machine.phase()) {
+            bail!("Finish dictating first.");
+        }
+        machine.id()
+    };
     let selection = mumbl_platform::primary_selection()
         .filter(|text| !text.trim().is_empty())
         .context("Highlight some text first.")?;
-    let session = lock(&shared.machine).id();
+    // The reader stops at 64 KiB; transforming a cut-off prefix and pasting it
+    // over the whole selection would delete the rest.
+    if selection.len() >= 64 * 1024 {
+        bail!("Selection is too long.");
+    }
     // A dictation started meanwhile owns the focused field; do not paste into it.
     let idle = || {
         let machine = lock(&shared.machine);
-        machine.id() == session && machine.phase() == SessionPhase::Idle
+        machine.id() == session && !dictating(machine.phase())
     };
     let config = lock(&shared.config).transforms.clone();
     let text = preserve_delivery_boundaries(&selection, &transform(&config, &selection, idle)?);
     let _delivery = lock(&shared.delivery_gate);
+    // If the highlight moved while the model ran, Ctrl+V would replace the
+    // wrong text. Leave the result on the clipboard instead.
+    if mumbl_platform::primary_selection().as_deref() != Some(selection.as_str()) {
+        mumbl_platform::copy_text(&text)?;
+        return Ok("Selection changed; copied.");
+    }
     match mumbl_platform::deliver_text_to_checked(&text, target.as_ref(), idle)? {
         DeliveryOutcome::Attempted => {
             // The paste replaced a selection, not continued an earlier dictation.
@@ -804,6 +830,18 @@ mod tests {
             assert!(response_text(response).is_err());
         }
     }
+    #[test]
+    fn only_active_dictation_blocks_transforming_highlighted_text() {
+        use SessionPhase::*;
+        for phase in [Recording, Finalizing, Transcribing, Transforming] {
+            assert!(dictating(phase), "{phase:?}");
+        }
+        // Resting phases left by cancel, copy-only delivery or a failed paste.
+        for phase in [Idle, Ready, DeliveryAttempted, Cancelled, Error] {
+            assert!(!dictating(phase), "{phase:?}");
+        }
+    }
+
     #[test]
     fn prompts_keep_user_text_separate_and_allow_custom_instructions() {
         let mut config = TransformConfig {

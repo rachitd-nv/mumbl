@@ -65,8 +65,8 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
             // The overlay never takes focus, so this is the window holding the selection.
             crate::transforms::transform_selection(&shared, mumbl_platform::focused_window());
             // Report the outcome, so the CLI and the desktop's shortcut log say what happened.
-            // The Ollama request itself is capped at 90 seconds.
-            for _ in 0..2000 {
+            // Two Ollama requests (model check, then the rewrite) of up to 90 s each.
+            for _ in 0..3700 {
                 if !shared.selection_busy.load(Ordering::SeqCst) {
                     break;
                 }

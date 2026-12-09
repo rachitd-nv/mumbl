@@ -177,8 +177,22 @@ fn print_doctor(report: &mumbl_platform::CapabilityReport) {
 
 fn bind_gnome() -> Result<()> {
     let mumblctl = std::env::current_exe()?.canonicalize()?;
-    let settings = Command::new("gsettings").arg("list-recursively").output()?;
-    let settings = String::from_utf8_lossy(&settings.stdout);
+    let mut settings = gsettings_output(&["list-recursively"])?;
+    // That listing leaves out custom shortcuts, so read those one by one.
+    let paths = gsettings_output(&["get", MEDIA_KEYS, "custom-keybindings"])?;
+    for path in custom_shortcut_paths(&paths) {
+        if path.ends_with("/mumbl/") || path.ends_with("/mumbl-transform/") {
+            continue;
+        }
+        let key = format!("{MEDIA_KEYS}.custom-keybinding:{path}");
+        let name = gsettings_output(&["get", &key, "name"])?;
+        let binding = gsettings_output(&["get", &key, "binding"])?;
+        settings.push_str(&format!(
+            "custom shortcut \"{}\" [{}]\n",
+            name.trim().trim_matches('\''),
+            binding.trim()
+        ));
+    }
     for binding in ["<Super>t", "<Super>r"] {
         if let Some(owner) = binding_owner(&settings, binding) {
             bail!(
@@ -204,19 +218,30 @@ fn bind_gnome() -> Result<()> {
     Ok(())
 }
 
-/// The GNOME setting already bound to `binding`, from `gsettings list-recursively`
-/// output. That listing leaves out custom shortcuts, including Mumbl's own.
+const MEDIA_KEYS: &str = "org.gnome.settings-daemon.plugins.media-keys";
+
+/// The setting already bound to `binding`, from lines shaped like
+/// `gsettings list-recursively` output: `<schema> <key> <value>`.
 fn binding_owner(settings: &str, binding: &str) -> Option<String> {
     let quoted = format!("'{}'", binding.to_lowercase());
     let line = settings
         .lines()
         .find(|line| line.to_lowercase().contains(&quoted))?;
-    Some(
-        line.split_whitespace()
-            .take(2)
-            .collect::<Vec<_>>()
-            .join(" "),
-    )
+    let value_start = line.find(['[', '\'']).unwrap_or(line.len());
+    Some(line[..value_start].trim().to_owned())
+}
+
+/// The paths in a `custom-keybindings` value such as `['/a/', '/b/']`.
+fn custom_shortcut_paths(value: &str) -> Vec<&str> {
+    value.split('\'').skip(1).step_by(2).collect()
+}
+
+fn gsettings_output(args: &[&str]) -> Result<String> {
+    let output = Command::new("gsettings").args(args).output()?;
+    if !output.status.success() {
+        bail!("gsettings failed: {}", args.join(" "))
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn bind_gnome_shortcut(id: &str, name: &str, command: &str, binding: &str) -> Result<()> {
@@ -318,6 +343,20 @@ mod tests {
         );
         // `<Super>Tab` must not count as `<Super>t`.
         assert_eq!(binding_owner(settings, "<Super>t"), None);
+        let custom = "custom shortcut \"Launch notes\" ['<Super>r']\n";
+        assert_eq!(
+            binding_owner(custom, "<Super>r").as_deref(),
+            Some("custom shortcut \"Launch notes\"")
+        );
+    }
+
+    #[test]
+    fn reads_custom_shortcut_paths() {
+        assert_eq!(
+            custom_shortcut_paths("['/a/custom0/', '/a/mumbl/']\n"),
+            ["/a/custom0/", "/a/mumbl/"]
+        );
+        assert!(custom_shortcut_paths("@as []").is_empty());
     }
 
     #[test]
