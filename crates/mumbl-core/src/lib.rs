@@ -162,8 +162,6 @@ pub enum TransformMode {
     Polish,
     #[default]
     PromptEngineer,
-    /// Rewords highlighted text from the overlay; never a dictation mode.
-    Rephrase,
 }
 
 impl TransformMode {
@@ -171,7 +169,6 @@ impl TransformMode {
         match self {
             Self::Polish => "Polish",
             Self::PromptEngineer => "Prompt Engineer",
-            Self::Rephrase => "Rephrase",
         }
     }
 }
@@ -185,7 +182,6 @@ pub struct TransformConfig {
     pub model: String,
     pub polish_prompt: String,
     pub engineer_prompt: String,
-    pub rephrase_prompt: String,
 }
 
 impl Default for TransformConfig {
@@ -197,7 +193,6 @@ impl Default for TransformConfig {
             model: String::new(),
             polish_prompt: String::new(),
             engineer_prompt: String::new(),
-            rephrase_prompt: String::new(),
         }
     }
 }
@@ -422,8 +417,8 @@ pub enum ControlCommand {
     Show,
     Status,
     CopyLast,
-    /// Reword the highlighted text in the focused window (the overlay's RE).
-    Rephrase,
+    /// Apply the selected transform to the highlighted text in the focused window.
+    TransformSelection,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

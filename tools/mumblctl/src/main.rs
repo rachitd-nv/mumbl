@@ -43,10 +43,10 @@ fn main() -> Result<()> {
         Some("show") => send(ControlCommand::Show)?,
         Some("status") => send(ControlCommand::Status)?,
         Some("copy-last") => send(ControlCommand::CopyLast)?,
-        Some("rephrase") => send(ControlCommand::Rephrase)?,
+        Some("transform") => send(ControlCommand::TransformSelection)?,
         _ => {
             println!(
-                "mumblctl <doctor [--json]|install-model [NAME|silero-vad]|bind-gnome|test-insert TEXT|toggle|start|stop|cancel|show|status|copy-last|rephrase>"
+                "mumblctl <doctor [--json]|install-model [NAME|silero-vad]|bind-gnome|test-insert TEXT|toggle|start|stop|cancel|show|status|copy-last|transform>"
             );
         }
     }
@@ -193,13 +193,13 @@ fn bind_gnome() -> Result<()> {
         "<Super>t",
     )?;
     bind_gnome_shortcut(
-        "mumbl-rephrase",
-        "Mumbl: rephrase selection",
-        &format!("{} rephrase", shell_quote(&mumblctl)),
+        "mumbl-transform",
+        "Mumbl: transform highlighted text",
+        &format!("{} transform", shell_quote(&mumblctl)),
         "<Super>r",
     )?;
     println!(
-        "Shortcuts added:\n  Windows key+T  start/stop dictation\n  Windows key+R  rephrase highlighted text\nChange them in GNOME Settings → Keyboard → Custom Shortcuts."
+        "Shortcuts added:\n  Windows key+T  start/stop dictation\n  Windows key+R  transform highlighted text (selected Polish/Prompt Engineer mode)\nChange them in GNOME Settings → Keyboard → Custom Shortcuts."
     );
     Ok(())
 }

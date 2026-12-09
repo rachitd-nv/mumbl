@@ -61,23 +61,26 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
             Ok(())
         }
         ControlCommand::Status => Ok(()),
-        ControlCommand::Rephrase => {
-            crate::transforms::rephrase_selection(&shared);
+        ControlCommand::TransformSelection => {
+            // The overlay never takes focus, so this is the window holding the selection.
+            crate::transforms::transform_selection(&shared, mumbl_platform::focused_window());
             // Report the outcome, so the CLI and the desktop's shortcut log say what happened.
             // The Ollama request itself is capped at 90 seconds.
             for _ in 0..2000 {
-                if !shared.rephrasing.load(Ordering::SeqCst) {
+                if !shared.selection_busy.load(Ordering::SeqCst) {
                     break;
                 }
                 thread::sleep(std::time::Duration::from_millis(50));
             }
-            match lock(&shared.rephrase_note).clone() {
+            match lock(&shared.selection_note).clone() {
                 Some(note) if note.failed => Err(anyhow::anyhow!(note.text)),
                 Some(note) => {
                     message = Some(note.text);
                     Ok(())
                 }
-                None => Err(anyhow::anyhow!("Rephrase is still running.")),
+                None => Err(anyhow::anyhow!(
+                    "The highlighted text is still being transformed."
+                )),
             }
         }
     };
@@ -127,14 +130,14 @@ mod tests {
     }
 
     #[test]
-    fn rephrase_over_control_socket_waits_for_dictation_to_finish() {
+    fn transform_selection_over_control_socket_waits_for_dictation() {
         let shared = Arc::new(Shared::new());
         lock(&shared.machine).start().unwrap();
-        let response = exchange(shared.clone(), ControlCommand::Rephrase);
+        let response = exchange(shared.clone(), ControlCommand::TransformSelection);
         assert!(!response.ok);
         assert_eq!(response.message, "Finish dictating first.");
         assert!(
-            lock(&shared.rephrase_note)
+            lock(&shared.selection_note)
                 .as_ref()
                 .is_some_and(|n| n.failed)
         );

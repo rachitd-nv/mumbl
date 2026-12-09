@@ -66,14 +66,14 @@ pub(crate) struct Shared {
     /// it when the left button is released anywhere on screen.
     pub(crate) mouse_release_pending: AtomicBool,
     pub(crate) show_settings_requested: AtomicBool,
-    /// A Rephrase-selection request is running.
-    pub(crate) rephrasing: AtomicBool,
-    /// Outcome of the latest rephrase, shown on the overlay until `until`.
-    pub(crate) rephrase_note: Mutex<Option<RephraseNote>>,
+    /// The selected transform is rewriting highlighted text.
+    pub(crate) selection_busy: AtomicBool,
+    /// Outcome of the latest highlighted-text transform, shown on the overlay until `until`.
+    pub(crate) selection_note: Mutex<Option<SelectionNote>>,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct RephraseNote {
+pub(crate) struct SelectionNote {
     pub(crate) text: String,
     pub(crate) failed: bool,
     pub(crate) until: Instant,
@@ -114,8 +114,8 @@ impl Shared {
             push_to_talk_ready: AtomicBool::new(false),
             mouse_release_pending: AtomicBool::new(false),
             show_settings_requested: AtomicBool::new(false),
-            rephrasing: AtomicBool::new(false),
-            rephrase_note: Mutex::new(None),
+            selection_busy: AtomicBool::new(false),
+            selection_note: Mutex::new(None),
         }
     }
     pub(crate) fn set_context(&self, ctx: egui::Context) {

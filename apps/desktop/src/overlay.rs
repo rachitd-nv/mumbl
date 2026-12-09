@@ -39,7 +39,7 @@ pub(crate) struct MumblApp {
     pub(crate) hover_left_at: Option<Instant>,
     pub(crate) hover_expanded: bool,
     pub(crate) hover_motion: crate::hover::HoverMotion,
-    pub(crate) hover_buttons: [crate::hover::HoverMotion; 4],
+    pub(crate) hover_buttons: [crate::hover::HoverMotion; 3],
     pub(crate) hover_label: Option<usize>,
     pub(crate) hover_label_motion: crate::hover::HoverMotion,
     pub(crate) recording_from_hover: f32,
@@ -52,6 +52,9 @@ pub(crate) struct MumblApp {
     pub(crate) scratchpad_error: Option<String>,
     pub(crate) transform_menu_open: bool,
     pub(crate) transform_menu_focused: bool,
+    /// The window focused when the transform menu opened, which holds any
+    /// highlighted text the menu is asked to transform.
+    pub(crate) transform_menu_target: Option<mumbl_platform::FocusTarget>,
     pub(crate) mouse_recording: bool,
     pub(crate) overlay_mode: OverlayMode,
     pub(crate) error_shown_at: Option<Instant>,
@@ -258,8 +261,7 @@ impl LevelMeter {
 /// clipping at the start of a morph.
 // The extra transparent space above the controls holds hover labels. The
 // bottom 54 points retain the original dash/recording position.
-// Wide enough for the Rephrase button right of PL/PR with the mic centred.
-pub(crate) const OVERLAY_WINDOW_SIZE: [f32; 2] = [296.0, 94.0];
+pub(crate) const OVERLAY_WINDOW_SIZE: [f32; 2] = [196.0, 94.0];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OverlayMode {
@@ -267,7 +269,7 @@ pub(crate) enum OverlayMode {
     Recording,
     Processing,
     Error,
-    /// A short message, such as the outcome of a rephrase.
+    /// A short message, such as the outcome of transforming highlighted text.
     Notice,
 }
 
@@ -289,7 +291,7 @@ impl OverlayMode {
             Self::Recording => egui::vec2(116.0, 40.0),
             Self::Processing => egui::vec2(112.0, 42.0),
             Self::Error => egui::vec2(148.0, 44.0),
-            Self::Notice => egui::vec2(272.0, 44.0),
+            Self::Notice => egui::vec2(192.0, 44.0),
         }
     }
 }
@@ -343,9 +345,10 @@ impl eframe::App for MumblApp {
         }
         let mut target_mode = OverlayMode::from_phase(phase);
         if target_mode == OverlayMode::Idle {
-            if self.shared.rephrasing.load(Ordering::SeqCst) {
+            if self.shared.selection_busy.load(Ordering::SeqCst) {
                 target_mode = OverlayMode::Processing;
-            } else if let Some(until) = lock(&self.shared.rephrase_note).as_ref().map(|n| n.until) {
+            } else if let Some(until) = lock(&self.shared.selection_note).as_ref().map(|n| n.until)
+            {
                 let left = until.saturating_duration_since(Instant::now());
                 if !left.is_zero() {
                     target_mode = OverlayMode::Notice;
@@ -561,7 +564,7 @@ impl MumblApp {
                 );
             }
             OverlayMode::Notice => {
-                let note = lock(&self.shared.rephrase_note).clone();
+                let note = lock(&self.shared.selection_note).clone();
                 let failed = note.as_ref().is_some_and(|n| n.failed);
                 painter.rect_filled(
                     visual.shrink(2.0),
@@ -577,7 +580,7 @@ impl MumblApp {
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
                     note.map_or_else(String::new, |n| n.text),
-                    egui::FontId::proportional(14.0),
+                    egui::FontId::proportional(13.0),
                     if failed {
                         egui::Color32::from_rgb(255, 145, 145)
                     } else {
