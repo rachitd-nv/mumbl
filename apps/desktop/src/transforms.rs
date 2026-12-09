@@ -1,7 +1,10 @@
 //! Optional text transforms. Requests are confined to the local Ollama service.
 use crate::overlay::MumblApp;
 use crate::session::{SelectionNote, Shared, lock};
-use crate::settings::{SettingsPage, apply_settings_style, card, card_title, setting_row, toggle};
+use crate::settings::{
+    SettingsPage, apply_settings_style, card, card_title, hairline, key_cap, muted, setting_row,
+    subtle_button, theme, toggle,
+};
 use anyhow::{Context, Result, bail};
 use eframe::egui;
 use mumbl_core::{SessionPhase, TransformConfig, TransformMode};
@@ -357,6 +360,75 @@ fn transform_highlighted(shared: &Shared, target: Option<FocusTarget>) -> Result
     }
 }
 
+/// A full-width, selectable card for one transform mode.
+fn mode_option(
+    ui: &mut egui::Ui,
+    selected: bool,
+    title: &str,
+    description: &str,
+) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 50.0), egui::Sense::click());
+    let enabled = ui.is_enabled();
+    let hovered = enabled && response.hovered();
+    let (fill, stroke) = if selected {
+        (theme::ACCENT.gamma_multiply(0.18), theme::ACCENT)
+    } else if hovered {
+        (theme::FIELD_HOVER, theme::CARD_STROKE)
+    } else {
+        (theme::CARD, theme::CARD_STROKE)
+    };
+    let fade = if enabled { 1.0 } else { 0.45 };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        egui::CornerRadius::same(10),
+        fill.gamma_multiply(fade),
+        egui::Stroke::new(1.0, stroke.gamma_multiply(fade)),
+        egui::StrokeKind::Inside,
+    );
+    // A radio mark on the left: a ring, filled when selected.
+    let dot = egui::pos2(rect.left() + 20.0, rect.center().y);
+    painter.circle_stroke(
+        dot,
+        7.0,
+        egui::Stroke::new(
+            1.5,
+            if selected {
+                theme::ACCENT_TEXT
+            } else {
+                theme::MUTED
+            }
+            .gamma_multiply(fade),
+        ),
+    );
+    if selected {
+        painter.circle_filled(dot, 3.5, theme::ACCENT_TEXT.gamma_multiply(fade));
+    }
+    let x = rect.left() + 38.0;
+    painter.text(
+        egui::pos2(x, rect.top() + 9.0),
+        egui::Align2::LEFT_TOP,
+        title,
+        egui::FontId::proportional(14.5),
+        theme::TEXT.gamma_multiply(fade),
+    );
+    painter.text(
+        egui::pos2(x, rect.top() + 28.0),
+        egui::Align2::LEFT_TOP,
+        description,
+        egui::FontId::proportional(12.5),
+        theme::MUTED.gamma_multiply(fade),
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::RadioButton, enabled, selected, title)
+    });
+    response
+}
+
 impl MumblApp {
     pub(crate) fn settings_transforms(&mut self, ui: &mut egui::Ui) {
         let mut config = lock(&self.shared.config).clone();
@@ -447,17 +519,20 @@ impl MumblApp {
             return;
         }
         let viewport = egui::ViewportId::from_hash_of("mumbl-transforms");
+        let size = egui::vec2(300.0, 382.0);
         let mut builder = egui::ViewportBuilder::default()
             .with_title("Mumbl Transforms")
-            .with_inner_size([310.0, 380.0])
+            .with_inner_size(size)
             .with_resizable(false)
             .with_active(true)
             .with_decorations(false)
             .with_always_on_top()
             .with_taskbar(false);
         if let Some(root) = ctx.input(|input| input.viewport().outer_rect) {
-            builder =
-                builder.with_position(egui::pos2(root.center().x - 155.0, root.top() - 360.0));
+            builder = builder.with_position(egui::pos2(
+                root.center().x - size.x / 2.0,
+                root.top() - size.y + 24.0,
+            ));
         }
         let (close, restore_scratchpad) =
             ctx.show_viewport_immediate(viewport, builder, |ui, _| {
@@ -482,56 +557,84 @@ impl MumblApp {
                 egui::CentralPanel::default()
                     .frame(
                         egui::Frame::new()
-                            .fill(crate::settings::theme::WINDOW)
-                            .inner_margin(16),
+                            .fill(theme::WINDOW)
+                            .stroke(egui::Stroke::new(1.0, theme::CARD_STROKE))
+                            .inner_margin(egui::Margin::symmetric(16, 14)),
                     )
                     .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 8.0;
                         ui.horizontal(|ui| {
-                            ui.label("Enable transforms");
-                            if toggle(ui, &mut config.transforms.enabled) {
-                                close = true;
-                            }
+                            ui.label(egui::RichText::new("Transforms").size(16.5).strong());
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    toggle(ui, &mut config.transforms.enabled);
+                                },
+                            );
                         });
-                        ui.label(if config.transforms.enabled {
-                            "On: transforms are available."
-                        } else {
-                            "Off: dictate without transforms."
-                        });
-                        ui.separator();
                         ui.add_enabled_ui(config.transforms.enabled, |ui| {
+                            ui.label(muted("Mode").size(12.5));
+                            for (mode, description) in [
+                                (TransformMode::Polish, "Fix grammar and remove filler words"),
+                                (
+                                    TransformMode::PromptEngineer,
+                                    "Turn a request into an AI prompt",
+                                ),
+                            ] {
+                                let selected = config.transforms.mode == mode;
+                                if mode_option(ui, selected, mode.label(), description).clicked() {
+                                    config.transforms.mode = mode;
+                                }
+                            }
+                            hairline(ui);
                             ui.horizontal(|ui| {
-                                ui.label("Auto Apply After Dictation");
-                                toggle(ui, &mut config.transforms.auto_apply);
-                            })
-                        });
-                        ui.separator();
-                        for mode in [TransformMode::Polish, TransformMode::PromptEngineer] {
-                            if ui
-                                .selectable_value(&mut config.transforms.mode, mode, mode.label())
-                                .clicked()
-                            {
+                                ui.label(egui::RichText::new("Auto-apply to dictation").size(14.5));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| toggle(ui, &mut config.transforms.auto_apply),
+                                );
+                            });
+                            ui.add_space(4.0);
+                            let action = ui.add_sized(
+                                [ui.available_width(), 36.0],
+                                egui::Button::new(
+                                    egui::RichText::new("Transform highlighted text")
+                                        .color(theme::ACCENT_INK)
+                                        .strong(),
+                                )
+                                .fill(theme::ACCENT)
+                                .stroke(egui::Stroke::NONE)
+                                .corner_radius(egui::CornerRadius::same(8)),
+                            );
+                            if action.clicked() {
+                                transform_selection(
+                                    &self.shared,
+                                    self.transform_menu_target.take(),
+                                );
                                 close = true;
                             }
-                        }
-                        if ui
-                            .add_enabled(
-                                config.transforms.enabled,
-                                egui::Button::new("Transform highlighted text (Windows key+R)"),
-                            )
-                            .clicked()
-                        {
-                            transform_selection(&self.shared, self.transform_menu_target.take());
-                            close = true;
-                        }
-                        ui.separator();
-                        if ui.button("Configure transforms").clicked() {
-                            self.settings_page = SettingsPage::Transforms;
-                            self.open_settings(ctx);
-                            close = true;
-                        }
-                        if ui.button("Close").clicked() {
-                            close = true;
-                        }
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(muted("or press").size(12.5));
+                                key_cap(ui, "Win");
+                                ui.label(muted("+").size(12.5));
+                                key_cap(ui, "R");
+                            });
+                        });
+                        hairline(ui);
+                        ui.horizontal(|ui| {
+                            ui.label(muted("Esc to close").size(12.5));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if subtle_button(ui, "More settings…").clicked() {
+                                        self.settings_page = SettingsPage::Transforms;
+                                        self.open_settings(ctx);
+                                        close = true;
+                                    }
+                                },
+                            );
+                        });
                     });
                 if before != serde_json::to_string(&config.transforms).unwrap_or_default() {
                     *lock(&self.shared.config) = config.clone();
