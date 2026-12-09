@@ -283,9 +283,10 @@ fn ollama_request(
 /// Applies the selected transform to the highlighted text in `target` and
 /// pastes the result over it. Runs in the background: the overlay shows
 /// progress while `selection_busy` is set, then the outcome from `selection_note`.
-pub(crate) fn transform_selection(shared: &Arc<Shared>, target: Option<FocusTarget>) {
+/// Returns false when an earlier transform is still running.
+pub(crate) fn transform_selection(shared: &Arc<Shared>, target: Option<FocusTarget>) -> bool {
     if shared.selection_busy.swap(true, Ordering::SeqCst) {
-        return;
+        return false;
     }
     *lock(&shared.selection_note) = None;
     shared.repaint();
@@ -307,6 +308,7 @@ pub(crate) fn transform_selection(shared: &Arc<Shared>, target: Option<FocusTarg
         shared.selection_busy.store(false, Ordering::SeqCst);
         shared.repaint();
     });
+    true
 }
 
 /// The first sentence of an error, short enough for the overlay pill.
@@ -342,6 +344,10 @@ fn dictating(phase: SessionPhase) -> bool {
     )
 }
 
+/// About 1,500 tokens: with the prompt and an equally long reply, this fits
+/// Ollama's default 4,096-token context.
+const MAX_SELECTION_CHARS: usize = 6_000;
+
 fn transform_highlighted(shared: &Shared, target: Option<FocusTarget>) -> Result<&'static str> {
     let session = {
         let machine = lock(&shared.machine);
@@ -353,9 +359,9 @@ fn transform_highlighted(shared: &Shared, target: Option<FocusTarget>) -> Result
     let selection = mumbl_platform::primary_selection()
         .filter(|text| !text.trim().is_empty())
         .context("Highlight some text first.")?;
-    // The reader stops at 64 KiB; transforming a cut-off prefix and pasting it
-    // over the whole selection would delete the rest.
-    if selection.len() >= 64 * 1024 {
+    // Past this, the reader's 64 KiB cap or Ollama's default context window
+    // can cut the input, and pasting a rewritten fragment would delete the rest.
+    if selection.chars().count() > MAX_SELECTION_CHARS {
         bail!("Selection is too long.");
     }
     // A dictation started meanwhile owns the focused field; do not paste into it.
@@ -363,14 +369,25 @@ fn transform_highlighted(shared: &Shared, target: Option<FocusTarget>) -> Result
         let machine = lock(&shared.machine);
         machine.id() == session && !dictating(machine.phase())
     };
-    let config = lock(&shared.config).transforms.clone();
+    let (config, paste) = {
+        let config = lock(&shared.config);
+        (config.transforms.clone(), config.automatic_delivery)
+    };
     let text = preserve_delivery_boundaries(&selection, &transform(&config, &selection, idle)?);
-    let _delivery = lock(&shared.delivery_gate);
     // If the highlight moved while the model ran, Ctrl+V would replace the
     // wrong text. Leave the result on the clipboard instead.
-    if mumbl_platform::primary_selection().as_deref() != Some(selection.as_str()) {
+    let moved = mumbl_platform::primary_selection().as_deref() != Some(selection.as_str());
+    let _delivery = lock(&shared.delivery_gate);
+    if !idle() {
+        bail!("Dictation started.");
+    }
+    if moved || !paste {
         mumbl_platform::copy_text(&text)?;
-        return Ok("Selection changed; copied.");
+        return Ok(if moved {
+            "Selection changed; copied."
+        } else {
+            "Copied; paste it in."
+        });
     }
     match mumbl_platform::deliver_text_to_checked(&text, target.as_ref(), idle)? {
         DeliveryOutcome::Attempted => {

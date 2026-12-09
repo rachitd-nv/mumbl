@@ -97,8 +97,11 @@ some text first.” Full errors appear in Settings. `mumblctl transform` does th
 same from a terminal and prints the outcome.
 
 It uses the same automatic paste path as dictation: on X11 it returns focus to
-the window and pastes; where automatic paste is unavailable the result is
-copied for you to paste. Reading the selection needs `xclip` on X11 or
+the window and pastes; where automatic paste is off or unavailable the result
+is copied for you to paste. Selections over about 6,000 characters are refused
+so the local model sees all of the text. On X11 some apps keep their last
+highlight after you click away, so highlight the text right before pressing
+<kbd>Super</kbd>+<kbd>R</kbd>. Reading the selection needs `xclip` on X11 or
 `wl-paste` on Wayland, and the clipboard is overwritten with the result.
 Starting a dictation while a transform runs cancels the paste. Terminals do not
 paste with Ctrl+V, so the highlighted text is not replaced there.
@@ -131,7 +134,7 @@ sudo ./scripts/enable-wayland-hold.sh
 
 Restart Mumbl afterward. The rule survives reboots and applies to newly connected keyboards. If Diagnostics still says keyboard access is not enabled, reconnect your keyboard or sign out and back in. To disable the rule, remove `/etc/udev/rules.d/71-mumbl-keyboard.rules`, reload udev rules, and sign out and back in.
 
-Normal shortcut workflow:
+Normal shortcut workflow (after `mumblctl bind-gnome`, or your own shortcut running `mumblctl toggle`):
 
 1. Focus the application where the text belongs.
 2. Press Windows-logo key + `T` to start recording.

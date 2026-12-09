@@ -61,9 +61,16 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
             Ok(())
         }
         ControlCommand::Status => Ok(()),
+        // The overlay never takes focus, so this is the window holding the selection.
+        ControlCommand::TransformSelection
+            if !crate::transforms::transform_selection(
+                &shared,
+                mumbl_platform::focused_window(),
+            ) =>
+        {
+            Err(anyhow::anyhow!("Already transforming highlighted text."))
+        }
         ControlCommand::TransformSelection => {
-            // The overlay never takes focus, so this is the window holding the selection.
-            crate::transforms::transform_selection(&shared, mumbl_platform::focused_window());
             // Report the outcome, so the CLI and the desktop's shortcut log say what happened.
             // Two Ollama requests (model check, then the rewrite) of up to 90 s each.
             for _ in 0..3700 {
@@ -130,7 +137,7 @@ mod tests {
     }
 
     #[test]
-    fn transform_selection_over_control_socket_waits_for_dictation() {
+    fn transform_selection_over_control_socket_refuses_during_dictation() {
         let shared = Arc::new(Shared::new());
         lock(&shared.machine).start().unwrap();
         let response = exchange(shared.clone(), ControlCommand::TransformSelection);
@@ -141,6 +148,9 @@ mod tests {
                 .as_ref()
                 .is_some_and(|n| n.failed)
         );
+        shared.selection_busy.store(true, Ordering::SeqCst);
+        let response = exchange(shared.clone(), ControlCommand::TransformSelection);
+        assert_eq!(response.message, "Already transforming highlighted text.");
     }
 
     #[test]
