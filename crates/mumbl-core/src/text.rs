@@ -900,6 +900,23 @@ fn oh_minute(ts: &[Token], i: usize) -> Option<(u32, usize)> {
     }
     number(ts, next_word(ts, i + 1)?, false).filter(|&(d, _)| (1..10).contains(&d))
 }
+/// A clock suffix and the index after it. `am`/`pm` joins the time (`3pm`);
+/// Whisper's dotted `a.m.`/`p.m.` is kept verbatim after a space, because its
+/// final dot may also end the sentence.
+fn meridiem(ts: &[Token], i: usize) -> Option<(String, usize)> {
+    let first = ts.get(i)?.text.to_ascii_lowercase();
+    if matches!(first.as_str(), "am" | "pm") {
+        return Some((first, i + 1));
+    }
+    let dotted = matches!(first.as_str(), "a" | "p")
+        && ts.get(i + 1)?.text == "."
+        && ts.get(i + 2)?.text.eq_ignore_ascii_case("m")
+        && ts.get(i + 3)?.text == ".";
+    dotted.then(|| {
+        let text: String = ts[i..i + 4].iter().map(|t| t.text.as_str()).collect();
+        (format!(" {text}"), i + 4)
+    })
+}
 fn next_word(ts: &[Token], i: usize) -> Option<usize> {
     (ts.get(i)?.kind == Kind::Space && ts.get(i + 1)?.kind == Kind::Word).then_some(i + 1)
 }
@@ -1466,30 +1483,27 @@ fn normalize(ts: Vec<Token>, digits: bool) -> Vec<Token> {
             if !preceding_numeric {
                 if let Some((n, end)) = number(&ts, i, false) {
                     if let Some(j) = next_word(&ts, end) {
-                        let mut time = None;
-                        if matches!(ts[j].text.to_ascii_lowercase().as_str(), "am" | "pm") {
-                            time = Some((0, j));
-                        } else if let Some((minute, stop)) =
-                            oh_minute(&ts, j).or_else(|| number(&ts, j, false))
-                        {
-                            if let Some(k) = next_word(&ts, stop).filter(|&k| {
-                                matches!(ts[k].text.to_ascii_lowercase().as_str(), "am" | "pm")
-                            }) {
-                                time = Some((minute, k));
+                        let mut time = meridiem(&ts, j).map(|m| (0, m));
+                        if time.is_none() {
+                            if let Some((minute, stop)) =
+                                oh_minute(&ts, j).or_else(|| number(&ts, j, false))
+                            {
+                                time = next_word(&ts, stop)
+                                    .and_then(|k| meridiem(&ts, k))
+                                    .map(|m| (minute, m));
                             }
                         }
-                        if let Some((minute, stop)) = time {
-                            if (1..=12).contains(&n) && minute < 60 {
-                                let suffix = ts[stop].text.to_ascii_lowercase();
-                                out.push(token(
-                                    if minute == 0 {
-                                        format!("{n}{suffix}")
-                                    } else {
-                                        format!("{n}:{minute:02}{suffix}")
-                                    },
-                                    Kind::Literal,
-                                ));
-                                i = stop + 1;
+                        // The minutes of a written `10:05` are not an hour.
+                        let after_colon = i > 0 && ts[i - 1].text == ":";
+                        if let Some((minute, (suffix, stop))) = time {
+                            if (1..=12).contains(&n) && minute < 60 && !after_colon {
+                                let clock = if minute == 0 {
+                                    n.to_string()
+                                } else {
+                                    format!("{n}:{minute:02}")
+                                };
+                                out.push(token(clock + &suffix, Kind::Literal));
+                                i = stop;
                                 continue;
                             }
                         }
@@ -1711,6 +1725,12 @@ mod tests {
             ("nine oh 5 am", "9:05am."),
             ("at nine oh five pm", "At 9:05pm."),
             ("room three oh five", "Room 305."),
+            // Whisper often writes dotted meridiems; keep them and their final dot.
+            ("three thirty P.M. works", "3:30 P.M. works."),
+            ("it ends at three p.m.", "It ends at 3 p.m."),
+            ("at twelve oh five a.m. sharp", "At 12:05 a.m. sharp."),
+            ("at 10:05 am today", "At 10:05 am today."),
+            ("at 10:05 a.m. today", "At 10:05 a.m. today."),
             // Without am or pm, "oh" minutes stay ambiguous with addresses.
             (
                 "I live at four oh two Elm Street",
