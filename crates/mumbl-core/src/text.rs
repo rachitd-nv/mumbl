@@ -901,8 +901,8 @@ fn oh_minute(ts: &[Token], i: usize) -> Option<(u32, usize)> {
     number(ts, next_word(ts, i + 1)?, false).filter(|&(d, _)| (1..10).contains(&d))
 }
 /// A clock suffix and the index after it. `am`/`pm` joins the time (`3pm`);
-/// Whisper's dotted `a.m.`/`p.m.` is kept verbatim after a space, because its
-/// final dot may also end the sentence.
+/// Whisper's dotted `a.m.`/`p.m.` keeps its spelling after a space, and its
+/// final dot stays a separate token so it can still end a sentence.
 fn meridiem(ts: &[Token], i: usize) -> Option<(String, usize)> {
     let first = ts.get(i)?.text.to_ascii_lowercase();
     if matches!(first.as_str(), "am" | "pm") {
@@ -910,11 +910,10 @@ fn meridiem(ts: &[Token], i: usize) -> Option<(String, usize)> {
     }
     let dotted = matches!(first.as_str(), "a" | "p")
         && ts.get(i + 1)?.text == "."
-        && ts.get(i + 2)?.text.eq_ignore_ascii_case("m")
-        && ts.get(i + 3)?.text == ".";
+        && ts.get(i + 2)?.text.eq_ignore_ascii_case("m");
     dotted.then(|| {
-        let text: String = ts[i..i + 4].iter().map(|t| t.text.as_str()).collect();
-        (format!(" {text}"), i + 4)
+        let text: String = ts[i..i + 3].iter().map(|t| t.text.as_str()).collect();
+        (format!(" {text}"), i + 3)
     })
 }
 fn next_word(ts: &[Token], i: usize) -> Option<usize> {
@@ -1493,10 +1492,13 @@ fn normalize(ts: Vec<Token>, digits: bool) -> Vec<Token> {
                                     .map(|m| (minute, m));
                             }
                         }
-                        // The minutes of a written `10:05` are not an hour.
-                        let after_colon = i > 0 && ts[i - 1].text == ":";
+                        // The minutes of a written `10:05` or `3.05` are not an hour.
+                        let written_minutes = ts[i].text.starts_with('0')
+                            || (i >= 2
+                                && matches!(ts[i - 1].text.as_str(), ":" | ".")
+                                && ts[i - 2].text.bytes().all(|b| b.is_ascii_digit()));
                         if let Some((minute, (suffix, stop))) = time {
-                            if (1..=12).contains(&n) && minute < 60 && !after_colon {
+                            if (1..=12).contains(&n) && minute < 60 && !written_minutes {
                                 let clock = if minute == 0 {
                                     n.to_string()
                                 } else {
@@ -1731,6 +1733,16 @@ mod tests {
             ("at twelve oh five a.m. sharp", "At 12:05 a.m. sharp."),
             ("at 10:05 am today", "At 10:05 am today."),
             ("at 10:05 a.m. today", "At 10:05 a.m. today."),
+            ("at 3.05 p.m.", "At 3.05 p.m."),
+            ("agenda:three thirty pm", "Agenda:3:30pm."),
+            (
+                "meet at three thirty p.m. period bring the forms",
+                "Meet at 3:30 p.m. Bring the forms.",
+            ),
+            (
+                "arrive at three oh five p.m. question mark",
+                "Arrive at 3:05 p.m?",
+            ),
             // Without am or pm, "oh" minutes stay ambiguous with addresses.
             (
                 "I live at four oh two Elm Street",
