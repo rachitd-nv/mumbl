@@ -134,18 +134,31 @@ impl MumblApp {
         let side_t = smoothstep(((t - 0.18) / 0.82).clamp(0.0, 1.0));
         let side_size = egui::lerp(30.0..=40.0, t);
         let offset = egui::lerp(50.0..=72.0, t);
+        // One capsule holds all three actions; it grows out of the idle dash.
+        let capsule = egui::Rect::from_center_size(
+            c,
+            egui::vec2(
+                egui::lerp(
+                    egui::lerp(36.0..=88.0, t)..=offset * 2.0 + side_size + 8.0,
+                    side_t,
+                ),
+                egui::lerp(5.0..=side_size + 8.0, t),
+            ),
+        );
         if can_interact && let Some(shape) = &mut self.input_shape {
+            // Cover the painted capsule (the region adds 2 per side), the side
+            // buttons once clickable, and never less than the idle dash target.
+            let sides = if side_t > 0.65 {
+                offset * 2.0 + side_size
+            } else {
+                0.0
+            };
             shape.apply(
                 egui::Rect::from_center_size(
                     c,
                     egui::vec2(
-                        // The input region adds 2 per side, matching the capsule.
-                        if side_t > 0.65 {
-                            offset * 2.0 + side_size + 4.0
-                        } else {
-                            egui::lerp(36.0..=88.0, t).max(72.0)
-                        },
-                        egui::lerp(22.0..=side_size + 4.0, t),
+                        (capsule.width() - 4.0).max(sides).max(72.0),
+                        (capsule.height() - 4.0).max(22.0),
                     ),
                 ),
                 ui.ctx().pixels_per_point(),
@@ -172,19 +185,8 @@ impl MumblApp {
                 color.gamma_multiply(1.0 - t),
             );
         }
-        // One capsule holds all three actions; it grows out of the idle dash.
         let capsule_alpha = t * central_alpha;
         if capsule_alpha > 0.0 {
-            let capsule = egui::Rect::from_center_size(
-                c,
-                egui::vec2(
-                    egui::lerp(
-                        egui::lerp(36.0..=88.0, t)..=offset * 2.0 + side_size + 8.0,
-                        side_t,
-                    ),
-                    egui::lerp(5.0..=side_size + 8.0, t),
-                ),
-            );
             let radius = (capsule.height() / 2.0).round() as u8;
             ui.painter().rect_filled(
                 capsule,
@@ -558,21 +560,29 @@ fn paint_icon(painter: &egui::Painter, center: egui::Pos2, icon: usize, alpha: f
         }
         _ => {
             // Sparkles: a large four-point star and a small one above right.
-            // A concave star cannot be one convex_polygon, so each is a tall
-            // and a wide diamond in a single mesh (no double blending).
+            // A concave star cannot be one convex_polygon, so each is a
+            // triangle fan from its centre: no overlap, even under fades.
+            // shortcut: a raw mesh is not feathered; add an alpha-0 edge ring if
+            // the star looks jagged at 1x scale.
             let mut mesh = egui::Mesh::default();
             for (c, r) in [(p(-2.0, 2.0), 8.0), (p(6.0, -6.0), 4.0)] {
-                let w = r * 0.32;
-                for (a, b) in [
-                    (egui::vec2(0.0, r), egui::vec2(w, 0.0)),
-                    (egui::vec2(r, 0.0), egui::vec2(0.0, w)),
+                let w = r * 0.28;
+                let base = mesh.vertices.len() as u32;
+                mesh.colored_vertex(c, color);
+                for v in [
+                    egui::vec2(0.0, -r),
+                    egui::vec2(w, -w),
+                    egui::vec2(r, 0.0),
+                    egui::vec2(w, w),
+                    egui::vec2(0.0, r),
+                    egui::vec2(-w, w),
+                    egui::vec2(-r, 0.0),
+                    egui::vec2(-w, -w),
                 ] {
-                    let base = mesh.vertices.len() as u32;
-                    for v in [c - a, c + b, c + a, c - b] {
-                        mesh.colored_vertex(v, color);
-                    }
-                    mesh.add_triangle(base, base + 1, base + 2);
-                    mesh.add_triangle(base, base + 2, base + 3);
+                    mesh.colored_vertex(c + v, color);
+                }
+                for i in 0..8 {
+                    mesh.add_triangle(base, base + 1 + i, base + 1 + (i + 1) % 8);
                 }
             }
             painter.add(mesh);

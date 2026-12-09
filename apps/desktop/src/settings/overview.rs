@@ -231,7 +231,9 @@ impl MumblApp {
                     .fill(egui::Color32::TRANSPARENT)
                     .stroke(egui::Stroke::NONE)
                     .min_size(egui::vec2(64.0, 26.0));
-                if ui.add(button).clicked() {
+                let response = ui.add(button);
+                focus_ring(ui, &response, 8);
+                if response.clicked() {
                     match mumbl_platform::copy_text(&entry.text) {
                         Ok(()) => {
                             self.history_copied = Some((entry.at, Instant::now()));

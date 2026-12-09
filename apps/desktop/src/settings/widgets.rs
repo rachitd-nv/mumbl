@@ -209,19 +209,25 @@ pub(crate) fn segmented<T: PartialEq + Copy, const N: usize>(
                         label,
                     )
                 });
-                if response.has_focus() {
-                    ui.painter().rect_stroke(
-                        response.rect,
-                        egui::CornerRadius::same(6),
-                        egui::Stroke::new(1.5, theme::ACCENT_TEXT),
-                        egui::StrokeKind::Inside,
-                    );
-                }
+                focus_ring(ui, &response, 6);
                 if response.clicked() {
                     *value = option;
                 }
             }
         });
+}
+
+/// Keyboard focus for buttons whose fill and stroke are fixed, which hides
+/// egui's own focus styling.
+pub(crate) fn focus_ring(ui: &egui::Ui, response: &egui::Response, radius: u8) {
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            response.rect,
+            egui::CornerRadius::same(radius),
+            egui::Stroke::new(1.5, theme::ACCENT_TEXT),
+            egui::StrokeKind::Inside,
+        );
+    }
 }
 
 /// An animated on/off switch. Returns true when toggled this frame.
