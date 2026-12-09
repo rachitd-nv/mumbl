@@ -114,6 +114,29 @@ pub(crate) mod theme {
     pub const WARN: Color32 = Color32::from_rgb(255, 176, 46);
 }
 
+/// The packaged app icon as a texture, uploaded once and kept in egui memory.
+fn app_icon_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let id = egui::Id::new("mumbl-app-icon");
+    if let Some(texture) = ctx.data(|data| data.get_temp(id)) {
+        return texture;
+    }
+    // Loaded outside the memory lock: load_texture takes the context lock itself.
+    let icon = crate::icon::app_icon();
+    let texture = ctx.load_texture(
+        "mumbl-app-icon",
+        egui::ColorImage::from_rgba_unmultiplied(
+            [icon.width as usize, icon.height as usize],
+            &icon.rgba,
+        ),
+        egui::TextureOptions {
+            mipmap_mode: Some(egui::TextureFilter::Linear),
+            ..egui::TextureOptions::LINEAR
+        },
+    );
+    ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
+    texture
+}
+
 pub(crate) fn apply_settings_style(style: &mut egui::Style) {
     use egui::{FontFamily, FontId, TextStyle};
     let visuals = &mut style.visuals;
@@ -164,14 +187,14 @@ pub(crate) fn apply_settings_style(style: &mut egui::Style) {
     );
     style
         .text_styles
-        .insert(TextStyle::Body, FontId::new(14.5, FontFamily::Proportional));
+        .insert(TextStyle::Body, FontId::new(14.0, FontFamily::Proportional));
     style.text_styles.insert(
         TextStyle::Button,
-        FontId::new(14.5, FontFamily::Proportional),
+        FontId::new(14.0, FontFamily::Proportional),
     );
     style.text_styles.insert(
         TextStyle::Small,
-        FontId::new(12.5, FontFamily::Proportional),
+        FontId::new(12.0, FontFamily::Proportional),
     );
     style.text_styles.insert(
         TextStyle::Monospace,
@@ -202,31 +225,42 @@ impl MumblApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.add_space(6.0);
-                    ui.label(egui::RichText::new("Mumbl").size(22.0).strong());
                     ui.add_space(4.0);
-                    ui.label(muted(format!("v{}", env!("CARGO_PKG_VERSION"))).size(12.0));
+                    let icon = app_icon_texture(ui.ctx());
+                    ui.add(egui::Image::new(&icon).fit_to_exact_size(egui::vec2(32.0, 32.0)));
+                    ui.add_space(2.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 1.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Mumbl")
+                                    .size(16.0)
+                                    .family(crate::fonts::semibold()),
+                            );
+                            ui.label(muted(format!("v{}", env!("CARGO_PKG_VERSION"))).size(11.0));
+                        });
+                        ui.label(muted("Offline dictation").size(11.5));
+                    });
                 });
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(6.0);
-                    ui.label(muted("Offline dictation").size(12.5));
-                });
-                ui.add_space(18.0);
+                ui.add_space(22.0);
                 for page in SettingsPage::ALL {
                     let selected = self.settings_page == page;
                     let text = egui::RichText::new(page.title())
                         .size(14.5)
                         .color(if selected { theme::TEXT } else { theme::MUTED });
-                    let button = egui::Button::new(if selected { text.strong() } else { text })
-                        .fill(if selected {
-                            theme::ACCENT.gamma_multiply(0.14)
-                        } else {
-                            egui::Color32::TRANSPARENT
-                        })
-                        .stroke(egui::Stroke::NONE)
-                        .corner_radius(egui::CornerRadius::same(8))
-                        .min_size(egui::vec2(ui.available_width(), 34.0));
+                    let button = egui::Button::new(if selected {
+                        text.family(crate::fonts::semibold())
+                    } else {
+                        text
+                    })
+                    .fill(if selected {
+                        theme::ACCENT.gamma_multiply(0.14)
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    })
+                    .stroke(egui::Stroke::NONE)
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .min_size(egui::vec2(ui.available_width(), 34.0));
                     let response = ui.add(button);
                     if selected {
                         let bar = egui::Rect::from_min_size(
@@ -280,7 +314,11 @@ impl MumblApp {
                                 ui.set_width(ui.available_width());
                                 let page = self.settings_page;
                                 ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new(page.title()).size(24.0).strong());
+                                    ui.label(
+                                        egui::RichText::new(page.title())
+                                            .size(24.0)
+                                            .family(crate::fonts::semibold()),
+                                    );
                                     if page == SettingsPage::Overview {
                                         self.status_badge(ui, phase);
                                     }

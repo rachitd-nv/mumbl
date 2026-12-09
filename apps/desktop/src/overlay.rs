@@ -501,7 +501,7 @@ impl MumblApp {
                 painter.rect_filled(
                     pill,
                     egui::CornerRadius::same(radius),
-                    egui::Color32::from_rgba_unmultiplied(23, 24, 29, 248).gamma_multiply(t),
+                    crate::hover::PILL.gamma_multiply(t),
                 );
                 Self::paint_pill_border(painter, pill, radius, t);
                 let recorder = lock(&self.shared.recorder);
@@ -536,7 +536,7 @@ impl MumblApp {
                 painter.rect_filled(
                     visual.shrink(2.0),
                     egui::CornerRadius::same(20),
-                    egui::Color32::from_rgba_unmultiplied(23, 24, 29, 248),
+                    crate::hover::PILL,
                 );
                 Self::paint_pill_border(painter, visual.shrink(2.0), 20, 1.0);
                 let time = ui.input(|input| input.time) as f32;
@@ -555,12 +555,28 @@ impl MumblApp {
                     egui::Color32::from_rgba_unmultiplied(47, 25, 29, 248),
                 );
                 Self::paint_pill_border(painter, visual.shrink(2.0), 20, 1.0);
-                painter.text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "!  Dictation failed",
-                    egui::FontId::proportional(14.0),
-                    egui::Color32::from_rgb(255, 145, 145),
+                // A painted warning disc, then the message, centred as one group.
+                let ink = egui::Color32::from_rgb(255, 145, 145);
+                let text = painter.layout_no_wrap(
+                    "Dictation failed".to_owned(),
+                    egui::FontId::new(13.5, crate::fonts::semibold()),
+                    ink,
+                );
+                let icon = 16.0;
+                let gap = 8.0;
+                let left = rect.center().x - (icon + gap + text.size().x) / 2.0;
+                let disc = egui::pos2(left + icon / 2.0, rect.center().y);
+                painter.circle_filled(disc, icon / 2.0, ink);
+                let mark = egui::Color32::from_rgb(47, 25, 29);
+                painter.line_segment(
+                    [disc + egui::vec2(0.0, -4.0), disc + egui::vec2(0.0, 1.0)],
+                    egui::Stroke::new(2.0, mark),
+                );
+                painter.circle_filled(disc + egui::vec2(0.0, 4.0), 1.2, mark);
+                painter.galley(
+                    egui::pos2(left + icon + gap, rect.center().y - text.size().y / 2.0),
+                    text,
+                    ink,
                 );
             }
             OverlayMode::Notice => {

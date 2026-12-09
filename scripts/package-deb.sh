@@ -23,6 +23,7 @@ install -m 0755 "$project_dir/scripts/enable-wayland-hold.sh" "$package_root/usr
 install -m 0644 "$project_dir/packaging/71-mumbl-keyboard.rules" "$package_root/usr/share/mumbl/71-mumbl-keyboard.rules"
 install -m 0644 "$project_dir/README.md" "$package_root/usr/share/doc/mumbl/README.md"
 install -m 0644 "$project_dir/LICENSE" "$package_root/usr/share/doc/mumbl/copyright"
+install -m 0644 "$project_dir/apps/desktop/assets/fonts/Inter-LICENSE.txt" "$package_root/usr/share/doc/mumbl/Inter-LICENSE.txt"
 
 installed_size="$(du -sk "$package_root/usr" | cut -f1)"
 cat > "$package_root/DEBIAN/control" <<EOF

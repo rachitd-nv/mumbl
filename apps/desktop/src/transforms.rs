@@ -2,8 +2,8 @@
 use crate::overlay::MumblApp;
 use crate::session::{SelectionNote, Shared, lock};
 use crate::settings::{
-    SettingsPage, apply_settings_style, card, card_title, hairline, key_cap, muted, setting_row,
-    subtle_button, theme, toggle,
+    SettingsPage, apply_settings_style, card, card_title, hairline, key_cap, muted, segmented,
+    setting_row, subtle_button, text_field, theme, toggle,
 };
 use anyhow::{Context, Result, bail};
 use eframe::egui;
@@ -487,17 +487,31 @@ impl MumblApp {
         ui.add_space(14.0);
         card(ui, |ui| {
             card_title(ui, "Local Ollama");
-            ui.label("Uses Ollama on this computer (127.0.0.1:11434). Choose a model you have already installed. Models are never downloaded automatically.");
+            ui.add(egui::Label::new(muted("Uses Ollama on this computer (127.0.0.1:11434). Choose a model you have already installed. Models are never downloaded automatically.")).wrap());
             ui.add_space(8.0);
-            ui.label("Model name");
-            ui.text_edit_singleline(&mut config.transforms.model);
-            ui.add_space(8.0);
-            for mode in [TransformMode::Polish, TransformMode::PromptEngineer] {
-                ui.radio_value(&mut config.transforms.mode, mode, mode.label());
-            }
+            // Claim the width up front, since a TextEdit shrinks to whatever is
+            // left, but leave the row's 160 pt label column and gap when narrow.
+            let field_width = (ui.available_width() - 184.0).min(220.0);
+            setting_row(ui, "Model name", "", |ui| {
+                ui.set_min_width(field_width);
+                text_field(
+                    ui,
+                    &mut config.transforms.model,
+                    "e.g. llama3.2",
+                    field_width,
+                )
+            });
+            setting_row(ui, "Mode", "", |ui| {
+                segmented(
+                    ui,
+                    &mut config.transforms.mode,
+                    [TransformMode::Polish, TransformMode::PromptEngineer]
+                        .map(|mode| (mode, mode.label())),
+                )
+            });
             ui.add_enabled_ui(config.transforms.enabled, |ui| setting_row(
                 ui,
-                "Auto Apply After Dictation",
+                "Auto-apply to dictation",
                 "Transforms the transcript before delivery. On failure, the original remains in history and is not pasted automatically.",
                 |ui| toggle(ui, &mut config.transforms.auto_apply),
             ));
@@ -505,27 +519,32 @@ impl MumblApp {
         ui.add_space(14.0);
         card(ui, |ui| {
             card_title(ui, "Transform highlighted text");
-            ui.label("Highlight text in any app, then press Windows key+R, or choose Transform highlighted text in the PL/PR menu. The selected mode (Polish or Prompt Engineer) rewrites it: the dash pulses while your model works, then the result replaces the highlighted text.");
+            ui.label("Highlight text in any app, then press Windows key+R, or choose Transform highlighted text in the overlay's sparkle menu. The selected mode (Polish or Prompt Engineer) rewrites it: the dash pulses while your model works, then the result replaces the highlighted text.");
             ui.label("Add the Windows key+R and Windows key+T (start/stop dictation) shortcuts on GNOME by running: mumblctl bind-gnome");
         });
         ui.add_space(14.0);
         card(ui, |ui| {
             card_title(ui, "Configure transforms");
-            ui.label("Leave instructions blank to use the built-in defaults.");
+            ui.label(muted(
+                "Leave instructions blank to use the built-in defaults.",
+            ));
+            ui.add_space(8.0);
             ui.label("Polish instructions");
             ui.add(
                 egui::TextEdit::multiline(&mut config.transforms.polish_prompt)
                     .hint_text(POLISH)
                     .desired_width(f32::INFINITY)
-                    .desired_rows(4),
+                    .desired_rows(4)
+                    .margin(egui::Margin::symmetric(10, 8)),
             );
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             ui.label("Prompt Engineer instructions");
             ui.add(
                 egui::TextEdit::multiline(&mut config.transforms.engineer_prompt)
                     .hint_text(ENGINEER)
                     .desired_width(f32::INFINITY)
-                    .desired_rows(4),
+                    .desired_rows(4)
+                    .margin(egui::Margin::symmetric(10, 8)),
             );
         });
         if before != serde_json::to_string(&config.transforms).unwrap_or_default() {
@@ -607,7 +626,11 @@ impl MumblApp {
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 8.0;
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Transforms").size(16.5).strong());
+                            ui.label(
+                                egui::RichText::new("Transforms")
+                                    .size(15.5)
+                                    .family(crate::fonts::semibold()),
+                            );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -643,7 +666,7 @@ impl MumblApp {
                                 egui::Button::new(
                                     egui::RichText::new("Transform highlighted text")
                                         .color(theme::ACCENT_INK)
-                                        .strong(),
+                                        .family(crate::fonts::semibold()),
                                 )
                                 .fill(theme::ACCENT)
                                 .stroke(egui::Stroke::NONE)

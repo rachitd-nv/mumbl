@@ -50,7 +50,7 @@ otherwise paste from the clipboard or use **Insert last transcript**.
 
 ## Local text transforms
 
-The **PR** (Prompt Engineer) / **PL** (Polish) overlay button opens a menu with
+Hover the dash and click the sparkle to the right of the microphone to open a menu with
 both transforms, **Auto-apply to dictation**, **Transform highlighted text**,
 and **More settings…**.
 Prompt Engineer converts a rough request into an actionable AI prompt. Polish
@@ -88,7 +88,7 @@ rejected rather than replacing your text.
 ### Transform highlighted text
 
 Highlight text in any app and press Windows-logo key + `R` (see [Add the GNOME
-shortcut](#add-the-gnome-shortcut)), or open the PL/PR menu and choose
+shortcut](#add-the-gnome-shortcut)), or open the sparkle menu on the overlay and choose
 **Transform highlighted text**. The selected mode rewrites it: Polish fixes
 grammar and removes filler, and Prompt Engineer turns a rough request into a
 prompt. The result replaces the highlighted text. The dash pulses while the

@@ -1,4 +1,5 @@
 mod control;
+mod fonts;
 mod history;
 mod hover;
 mod icon;
@@ -58,6 +59,7 @@ fn main() -> Result<()> {
         "Mumbl",
         options,
         Box::new(move |cc| {
+            fonts::install(&cc.egui_ctx);
             shared.set_context(cc.egui_ctx.clone());
             start_push_to_talk(shared.clone());
             shared.prewarm_worker();

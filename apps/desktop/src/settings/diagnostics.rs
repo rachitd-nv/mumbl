@@ -80,7 +80,11 @@ impl MumblApp {
 
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Capabilities").size(16.5).strong());
+                ui.label(
+                    egui::RichText::new("Capabilities")
+                        .size(15.5)
+                        .family(crate::fonts::semibold()),
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if quiet_button(ui, "Copy diagnostics").clicked() {
                         let mut text = format!(
