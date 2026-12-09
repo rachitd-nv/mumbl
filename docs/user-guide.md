@@ -105,7 +105,7 @@ Run this once after installing the package:
 mumblctl bind-gnome
 ```
 
-This optional command adds two shortcuts: Windows-logo key + `Shift+Space` toggles hands-free dictation, and Windows-logo key + `Shift+R` rephrases the highlighted text (`mumblctl rephrase`). Running it again keeps your other custom shortcuts. Super + Ctrl hold-to-talk does not require this command. The GNOME toggle is a separate shortcut. Mumbl must already be running.
+This optional command adds two shortcuts: Windows-logo key + `Shift+Space` toggles hands-free dictation, and Windows-logo key + `R` rephrases the highlighted text (`mumblctl rephrase`). Running it again keeps your other custom shortcuts. Super + Ctrl hold-to-talk does not require this command. The GNOME toggle is a separate shortcut. Mumbl must already be running.
 
 ## Enable Wayland hold-to-talk
 

@@ -187,10 +187,10 @@ fn bind_gnome() -> Result<()> {
         "mumbl-rephrase",
         "Mumbl: rephrase selection",
         &format!("{} rephrase", shell_quote(&mumblctl)),
-        "<Super><Shift>r",
+        "<Super>r",
     )?;
     println!(
-        "Bound Windows key+Shift+Space to toggle dictation and Windows key+Shift+R to rephrase the selection. Use GNOME Settings to change them."
+        "Bound Windows key+Shift+Space to toggle dictation and Windows key+R to rephrase the selection. Use GNOME Settings to change them."
     );
     Ok(())
 }
