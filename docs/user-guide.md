@@ -49,7 +49,8 @@ Automatic paste must be enabled for dictation to insert directly into the editor
 otherwise paste from the clipboard or use **Insert last transcript**.
 
 **Rephrase selection** rewords text you have highlighted in another app. Select
-the text, hover over the dash, and click **RE**. Mumbl reads the highlighted
+the text, hover over the dash, and click **RE**, or press the keyboard shortcut
+(`mumblctl rephrase`; see [Add the GNOME shortcut](#add-the-gnome-shortcut)). Mumbl reads the highlighted
 text, rewrites it with your local Ollama model (see [Local text
 transforms](#local-text-transforms)), and pastes the result over the selection.
 The button's label shows progress and the outcome; full errors appear in
@@ -104,7 +105,7 @@ Run this once after installing the package:
 mumblctl bind-gnome
 ```
 
-This optional command adds Windows-logo key + `Shift+Space` as a hands-free toggle shortcut. Super + Ctrl hold-to-talk does not require this command. The GNOME toggle is a separate shortcut. Mumbl must already be running.
+This optional command adds two shortcuts: Windows-logo key + `Shift+Space` toggles hands-free dictation, and Windows-logo key + `Shift+R` rephrases the highlighted text (`mumblctl rephrase`). Running it again keeps your other custom shortcuts. Super + Ctrl hold-to-talk does not require this command. The GNOME toggle is a separate shortcut. Mumbl must already be running.
 
 ## Enable Wayland hold-to-talk
 
@@ -142,7 +143,9 @@ Open **System Settings → Shortcuts → Custom Shortcuts**, create a command sh
 /usr/bin/mumblctl toggle
 ```
 
-Choose a key combination that is not already assigned. Mumbl must be running.
+Add a second shortcut running `/usr/bin/mumblctl rephrase` to rephrase the
+highlighted text. Choose key combinations that are not already assigned. Mumbl
+must be running.
 
 ## Delivery modes
 
@@ -195,6 +198,7 @@ mumblctl status
 mumblctl toggle
 mumblctl cancel
 mumblctl copy-last
+mumblctl rephrase
 mumblctl show
 ```
 

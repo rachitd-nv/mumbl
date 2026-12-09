@@ -44,7 +44,7 @@ target/release/mumblctl cancel
 
 To verify the desktop insertion adapter without recording, focus a disposable text field and run `mumblctl test-insert "Mumbl insertion test"`. It waits three seconds before attempting the paste.
 
-On GNOME, `mumblctl bind-gnome` creates a Windows-logo key + `Shift+Space` toggle shortcut. It only changes GNOME settings when explicitly invoked. On KDE, add a global shortcut that runs the absolute path to `mumblctl toggle`.
+On GNOME, `mumblctl bind-gnome` creates a Windows-logo key + `Shift+Space` toggle shortcut and a Windows-logo key + `Shift+R` shortcut for `mumblctl rephrase`, which rewrites the highlighted text. It only changes GNOME settings when explicitly invoked. On KDE, add a global shortcut that runs the absolute path to `mumblctl toggle`.
 
 Run the installer again after `git pull` to update. It restarts a running Mumbl so the new build takes effect immediately.
 

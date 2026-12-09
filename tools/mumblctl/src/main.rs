@@ -43,9 +43,10 @@ fn main() -> Result<()> {
         Some("show") => send(ControlCommand::Show)?,
         Some("status") => send(ControlCommand::Status)?,
         Some("copy-last") => send(ControlCommand::CopyLast)?,
+        Some("rephrase") => send(ControlCommand::Rephrase)?,
         _ => {
             println!(
-                "mumblctl <doctor [--json]|install-model [NAME|silero-vad]|bind-gnome|test-insert TEXT|toggle|start|stop|cancel|show|status|copy-last>"
+                "mumblctl <doctor [--json]|install-model [NAME|silero-vad]|bind-gnome|test-insert TEXT|toggle|start|stop|cancel|show|status|copy-last|rephrase>"
             );
         }
     }
@@ -176,7 +177,26 @@ fn print_doctor(report: &mumbl_platform::CapabilityReport) {
 
 fn bind_gnome() -> Result<()> {
     let mumblctl = std::env::current_exe()?.canonicalize()?;
-    let path = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mumbl/";
+    bind_gnome_shortcut(
+        "mumbl",
+        "Mumbl: toggle dictation",
+        &format!("{} toggle", shell_quote(&mumblctl)),
+        "<Super><Shift>space",
+    )?;
+    bind_gnome_shortcut(
+        "mumbl-rephrase",
+        "Mumbl: rephrase selection",
+        &format!("{} rephrase", shell_quote(&mumblctl)),
+        "<Super><Shift>r",
+    )?;
+    println!(
+        "Bound Windows key+Shift+Space to toggle dictation and Windows key+Shift+R to rephrase the selection. Use GNOME Settings to change them."
+    );
+    Ok(())
+}
+
+fn bind_gnome_shortcut(id: &str, name: &str, command: &str, binding: &str) -> Result<()> {
+    let path = format!("/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/{id}/");
     let schema = "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding";
     let prefix = format!("{schema}:{path}");
     let existing = Command::new("gsettings")
@@ -190,7 +210,7 @@ fn bind_gnome() -> Result<()> {
         bail!("GNOME custom shortcuts are unavailable")
     }
     let raw = String::from_utf8_lossy(&existing.stdout);
-    if !raw.contains(path) {
+    if !raw.contains(&format!("'{path}'")) {
         let trimmed = raw.trim();
         let new_value = if trimmed == "@as []" || trimmed == "[]" {
             format!("['{path}']")
@@ -204,15 +224,9 @@ fn bind_gnome() -> Result<()> {
             &new_value,
         ])?;
     }
-    run_gsettings(&["set", &prefix, "name", "Mumbl: toggle dictation"])?;
-    run_gsettings(&[
-        "set",
-        &prefix,
-        "command",
-        &format!("{} toggle", shell_quote(&mumblctl)),
-    ])?;
-    run_gsettings(&["set", &prefix, "binding", "<Super><Shift>space"])?;
-    println!("Bound Windows key+Shift+Space to toggle dictation. Use GNOME Settings to change it.");
+    run_gsettings(&["set", &prefix, "name", name])?;
+    run_gsettings(&["set", &prefix, "command", command])?;
+    run_gsettings(&["set", &prefix, "binding", binding])?;
     Ok(())
 }
 

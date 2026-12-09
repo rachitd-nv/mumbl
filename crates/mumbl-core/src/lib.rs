@@ -422,6 +422,8 @@ pub enum ControlCommand {
     Show,
     Status,
     CopyLast,
+    /// Reword the highlighted text in the focused window (the overlay's RE).
+    Rephrase,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

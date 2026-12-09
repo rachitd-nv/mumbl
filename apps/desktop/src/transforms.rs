@@ -310,6 +310,9 @@ pub(crate) fn rephrase_selection(shared: &Arc<Shared>) {
 }
 
 fn rephrase(shared: &Shared) -> Result<&'static str> {
+    if lock(&shared.machine).phase() != SessionPhase::Idle {
+        bail!("Finish dictating first.");
+    }
     // The overlay never takes focus, so this is the window holding the selection.
     let target = mumbl_platform::focused_window();
     let selection = mumbl_platform::primary_selection()

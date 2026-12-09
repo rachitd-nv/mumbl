@@ -60,6 +60,10 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
             Ok(())
         }
         ControlCommand::Status => Ok(()),
+        ControlCommand::Rephrase => {
+            crate::transforms::rephrase_selection(&shared);
+            Ok(())
+        }
     };
     let phase = lock(&shared.machine).phase();
     let response = match result {
@@ -104,6 +108,23 @@ mod tests {
         let show = exchange(shared.clone(), ControlCommand::Show);
         assert!(show.ok);
         assert!(shared.show_settings_requested.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn rephrase_over_control_socket_waits_for_dictation_to_finish() {
+        let shared = Arc::new(Shared::new());
+        lock(&shared.machine).start().unwrap();
+        assert!(exchange(shared.clone(), ControlCommand::Rephrase).ok);
+        for _ in 0..200 {
+            if !shared.rephrasing.load(Ordering::SeqCst) {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            lock(&shared.rephrase_note).as_deref(),
+            Some("Finish dictating first.")
+        );
     }
 
     #[test]
