@@ -244,8 +244,9 @@ fn quick_output(mut command: Command, timeout: Duration) -> Option<String> {
     let bytes = receiver.recv_timeout(timeout).ok();
     let _ = child.kill();
     let _ = child.wait();
-    let text = String::from_utf8_lossy(&bytes?).trim().to_owned();
-    (!text.is_empty()).then_some(text)
+    // Untrimmed: a selection's leading indentation and trailing newline matter.
+    let text = String::from_utf8_lossy(&bytes?).into_owned();
+    (!text.trim().is_empty()).then_some(text)
 }
 
 /// The title of an X11 window, when available.
@@ -255,11 +256,11 @@ pub fn window_title(window_id: &str) -> Option<String> {
     }
     let mut command = Command::new("xdotool");
     command.args(["getwindowname", window_id]);
-    quick_output(command, Duration::from_millis(300))
+    quick_output(command, Duration::from_millis(300)).map(|title| title.trim().to_owned())
 }
 
 /// The currently highlighted text (the primary selection), when a helper can
-/// read it without changing the clipboard.
+/// read it without changing the clipboard. Reads at most 64 KiB.
 pub fn primary_selection() -> Option<String> {
     let wayland = env::var("XDG_SESSION_TYPE").ok().as_deref() == Some("wayland");
     let command = if wayland && command_exists("wl-paste") {
@@ -690,5 +691,18 @@ mod tests {
         let start = Instant::now();
         assert!(quick_output(command, Duration::from_millis(30)).is_none());
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn helper_output_keeps_selection_whitespace() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf '  indented line\\n'"]);
+        assert_eq!(
+            quick_output(command, Duration::from_secs(2)).as_deref(),
+            Some("  indented line\n")
+        );
+        let mut blank = Command::new("sh");
+        blank.args(["-c", "printf ' \\n'"]);
+        assert!(quick_output(blank, Duration::from_secs(2)).is_none());
     }
 }

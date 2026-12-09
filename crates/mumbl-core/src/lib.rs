@@ -159,11 +159,11 @@ impl Default for UserConfig {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TransformMode {
+    /// `rephrase` was a short-lived separate mode; read it as Polish.
+    #[serde(alias = "rephrase")]
     Polish,
     #[default]
     PromptEngineer,
-    /// Rewords highlighted text from the overlay; never a dictation mode.
-    Rephrase,
 }
 
 impl TransformMode {
@@ -171,7 +171,6 @@ impl TransformMode {
         match self {
             Self::Polish => "Polish",
             Self::PromptEngineer => "Prompt Engineer",
-            Self::Rephrase => "Rephrase",
         }
     }
 }
@@ -185,7 +184,6 @@ pub struct TransformConfig {
     pub model: String,
     pub polish_prompt: String,
     pub engineer_prompt: String,
-    pub rephrase_prompt: String,
 }
 
 impl Default for TransformConfig {
@@ -197,7 +195,6 @@ impl Default for TransformConfig {
             model: String::new(),
             polish_prompt: String::new(),
             engineer_prompt: String::new(),
-            rephrase_prompt: String::new(),
         }
     }
 }
@@ -422,6 +419,8 @@ pub enum ControlCommand {
     Show,
     Status,
     CopyLast,
+    /// Apply the selected transform to the highlighted text in the focused window.
+    TransformSelection,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -469,6 +468,15 @@ mod tests {
         .unwrap();
         assert!(!config.transforms.auto_apply);
         assert!(config.transforms.model.is_empty());
+    }
+
+    #[test]
+    fn retired_rephrase_mode_loads_as_polish() {
+        let config: TransformConfig =
+            serde_json::from_str(r#"{"mode":"rephrase","rephrase_prompt":"x","model":"m"}"#)
+                .unwrap();
+        assert_eq!(config.mode, TransformMode::Polish);
+        assert_eq!(config.model, "m");
     }
 
     #[test]

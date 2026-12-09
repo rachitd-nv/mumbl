@@ -42,6 +42,7 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
     let mut line = String::new();
     BufReader::new(stream.try_clone()?).read_line(&mut line)?;
     let command: ControlCommand = serde_json::from_str(&line)?;
+    let mut message = None;
     let result = match command {
         ControlCommand::Toggle => shared.toggle(),
         ControlCommand::Start => shared.start_recording(),
@@ -60,12 +61,41 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
             Ok(())
         }
         ControlCommand::Status => Ok(()),
+        // The overlay never takes focus, so this is the window holding the selection.
+        ControlCommand::TransformSelection
+            if !crate::transforms::transform_selection(
+                &shared,
+                mumbl_platform::focused_window(),
+            ) =>
+        {
+            Err(anyhow::anyhow!("Already transforming highlighted text."))
+        }
+        ControlCommand::TransformSelection => {
+            // Report the outcome, so the CLI and the desktop's shortcut log say what happened.
+            // Two Ollama requests (model check, then the rewrite) of up to 90 s each.
+            for _ in 0..3700 {
+                if !shared.selection_busy.load(Ordering::SeqCst) {
+                    break;
+                }
+                thread::sleep(std::time::Duration::from_millis(50));
+            }
+            match lock(&shared.selection_note).clone() {
+                Some(note) if note.failed => Err(anyhow::anyhow!(note.text)),
+                Some(note) => {
+                    message = Some(note.text);
+                    Ok(())
+                }
+                None => Err(anyhow::anyhow!(
+                    "The highlighted text is still being transformed."
+                )),
+            }
+        }
     };
     let phase = lock(&shared.machine).phase();
     let response = match result {
         Ok(()) => ControlResponse {
             ok: true,
-            message: format!("{phase:?}: {}", lock(&shared.status)),
+            message: message.unwrap_or_else(|| format!("{phase:?}: {}", lock(&shared.status))),
             phase: Some(phase),
         },
         Err(error) => ControlResponse {
@@ -104,6 +134,23 @@ mod tests {
         let show = exchange(shared.clone(), ControlCommand::Show);
         assert!(show.ok);
         assert!(shared.show_settings_requested.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn transform_selection_over_control_socket_refuses_during_dictation() {
+        let shared = Arc::new(Shared::new());
+        lock(&shared.machine).start().unwrap();
+        let response = exchange(shared.clone(), ControlCommand::TransformSelection);
+        assert!(!response.ok);
+        assert_eq!(response.message, "Finish dictating first.");
+        assert!(
+            lock(&shared.selection_note)
+                .as_ref()
+                .is_some_and(|n| n.failed)
+        );
+        shared.selection_busy.store(true, Ordering::SeqCst);
+        let response = exchange(shared.clone(), ControlCommand::TransformSelection);
+        assert_eq!(response.message, "Already transforming highlighted text.");
     }
 
     #[test]

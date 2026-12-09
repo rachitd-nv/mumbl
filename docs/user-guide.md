@@ -37,8 +37,8 @@ The installed app starts automatically when you sign in. Use the **Quit** button
 
 ## Overlay hover controls and Scratchpad
 
-Hover over the idle dash to reveal Scratchpad, the hold-to-talk microphone, the
-transform button, and **RE** (Rephrase selection). The microphone stays centered over the dash. Moving away
+Hover over the idle dash to reveal Scratchpad, the hold-to-talk microphone, and
+the transform button. The microphone stays centered over the dash. Moving away
 collapses the controls after a short delay; recording uses the usual waveform.
 Right-click the overlay to open Settings.
 
@@ -48,22 +48,11 @@ and reopening the window while Mumbl runs, but are not saved when you quit.
 Automatic paste must be enabled for dictation to insert directly into the editor;
 otherwise paste from the clipboard or use **Insert last transcript**.
 
-**Rephrase selection** rewords text you have highlighted in another app. Select
-the text, hover over the dash, and click **RE**. Mumbl reads the highlighted
-text, rewrites it with your local Ollama model (see [Local text
-transforms](#local-text-transforms)), and pastes the result over the selection.
-The button's label shows progress and the outcome; full errors appear in
-Settings. Edit the instructions under **Settings → Transforms → Rephrase
-selection instructions**. It uses the same automatic paste path as dictation:
-on X11 it returns focus to the window and pastes; where automatic paste is
-unavailable the result is copied for you to paste. Reading the selection needs
-`xclip` on X11 or `wl-paste` on Wayland, and the clipboard is overwritten with
-the rephrased text. Starting a dictation while a rephrase runs cancels the paste.
-
 ## Local text transforms
 
 The **PR** (Prompt Engineer) / **PL** (Polish) overlay button opens a menu with
-both transforms, **Auto Apply After Dictation**, and **Configure transforms**.
+both transforms, **Auto-apply to dictation**, **Transform highlighted text**,
+and **More settings…**.
 Prompt Engineer converts a rough request into an actionable AI prompt. Polish
 edits grammar, clarity, and repetition while preserving the original meaning.
 Neither mode is intended to answer or execute the dictated request.
@@ -83,7 +72,7 @@ chosen model returns the finished text without a reasoning trace.
 
 Choosing **Prompt Engineer** in the overlay menu selects the mode. To transform
 text now, open Scratchpad, enter your text, and click **Prompt Engineer**. To
-transform each new dictation, enable **Auto Apply After Dictation** in the menu.
+transform each new dictation, enable **Auto-apply to dictation** in the menu.
 
 Auto-apply is off by default. When enabled, the selected transform runs after
 recognition and cleanup, before delivery. Cancellation prevents late output from
@@ -96,6 +85,27 @@ In Scratchpad, click the selected transform to edit the whole passage, then use
 request runs. Requests time out after 90 seconds; incomplete model output is
 rejected rather than replacing your text.
 
+### Transform highlighted text
+
+Highlight text in any app and press Windows-logo key + `R` (see [Add the GNOME
+shortcut](#add-the-gnome-shortcut)), or open the PL/PR menu and choose
+**Transform highlighted text**. The selected mode rewrites it: Polish fixes
+grammar and removes filler, and Prompt Engineer turns a rough request into a
+prompt. The result replaces the highlighted text. The dash pulses while the
+model works, then briefly shows the outcome, such as “Polished” or “Highlight
+some text first.” Full errors appear in Settings. `mumblctl transform` does the
+same from a terminal and prints the outcome.
+
+It uses the same automatic paste path as dictation: on X11 it returns focus to
+the window and pastes; where automatic paste is off or unavailable the result
+is copied for you to paste. Selections over about 6,000 characters are refused
+so the local model sees all of the text. On X11 some apps keep their last
+highlight after you click away, so highlight the text right before pressing
+<kbd>Super</kbd>+<kbd>R</kbd>. Reading the selection needs `xclip` on X11 or
+`wl-paste` on Wayland, and the clipboard is overwritten with the result.
+Starting a dictation while a transform runs cancels the paste. Terminals do not
+paste with Ctrl+V, so the highlighted text is not replaced there.
+
 ## Add the GNOME shortcut
 
 Run this once after installing the package:
@@ -104,7 +114,7 @@ Run this once after installing the package:
 mumblctl bind-gnome
 ```
 
-This optional command adds Windows-logo key + `Shift+Space` as a hands-free toggle shortcut. Super + Ctrl hold-to-talk does not require this command. The GNOME toggle is a separate shortcut. Mumbl must already be running.
+This optional command adds two shortcuts: Windows-logo key + `T` starts and stops hands-free dictation (`mumblctl toggle`), and Windows-logo key + `R` transforms the highlighted text with the selected mode (`mumblctl transform`). It refuses a key GNOME already uses and names the setting that has it. Running it again keeps your other custom shortcuts. Super + Ctrl hold-to-talk does not require this command. The GNOME toggle is a separate shortcut. Mumbl must already be running.
 
 ## Enable Wayland hold-to-talk
 
@@ -124,12 +134,12 @@ sudo ./scripts/enable-wayland-hold.sh
 
 Restart Mumbl afterward. The rule survives reboots and applies to newly connected keyboards. If Diagnostics still says keyboard access is not enabled, reconnect your keyboard or sign out and back in. To disable the rule, remove `/etc/udev/rules.d/71-mumbl-keyboard.rules`, reload udev rules, and sign out and back in.
 
-Normal shortcut workflow:
+Normal shortcut workflow (after `mumblctl bind-gnome`, or your own shortcut running `mumblctl toggle`):
 
 1. Focus the application where the text belongs.
-2. Press Windows-logo key + `Shift+Space` to start recording.
+2. Press Windows-logo key + `T` to start recording.
 3. Speak.
-4. Press Windows-logo key + `Shift+Space` again to stop and transcribe.
+4. Press Windows-logo key + `T` again to stop and transcribe.
 5. In manual mode, press `Ctrl+V`. In automatic mode, Mumbl attempts the paste for you.
 
 Change the key later in **GNOME Settings → Keyboard → Keyboard Shortcuts → Custom Shortcuts**.
@@ -142,7 +152,9 @@ Open **System Settings → Shortcuts → Custom Shortcuts**, create a command sh
 /usr/bin/mumblctl toggle
 ```
 
-Choose a key combination that is not already assigned. Mumbl must be running.
+Add a second shortcut running `/usr/bin/mumblctl transform` to transform the
+highlighted text. Choose key combinations that are not already assigned. Mumbl
+must be running.
 
 ## Delivery modes
 
@@ -195,6 +207,7 @@ mumblctl status
 mumblctl toggle
 mumblctl cancel
 mumblctl copy-last
+mumblctl transform
 mumblctl show
 ```
 

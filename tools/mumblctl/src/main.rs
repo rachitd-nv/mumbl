@@ -43,9 +43,10 @@ fn main() -> Result<()> {
         Some("show") => send(ControlCommand::Show)?,
         Some("status") => send(ControlCommand::Status)?,
         Some("copy-last") => send(ControlCommand::CopyLast)?,
+        Some("transform") => send(ControlCommand::TransformSelection)?,
         _ => {
             println!(
-                "mumblctl <doctor [--json]|install-model [NAME|silero-vad]|bind-gnome|test-insert TEXT|toggle|start|stop|cancel|show|status|copy-last>"
+                "mumblctl <doctor [--json]|install-model [NAME|silero-vad]|bind-gnome|test-insert TEXT|toggle|start|stop|cancel|show|status|copy-last|transform>"
             );
         }
     }
@@ -176,7 +177,75 @@ fn print_doctor(report: &mumbl_platform::CapabilityReport) {
 
 fn bind_gnome() -> Result<()> {
     let mumblctl = std::env::current_exe()?.canonicalize()?;
-    let path = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mumbl/";
+    let mut settings = gsettings_output(&["list-recursively"])?;
+    // That listing leaves out custom shortcuts, so read those one by one.
+    let paths = gsettings_output(&["get", MEDIA_KEYS, "custom-keybindings"])?;
+    for path in custom_shortcut_paths(&paths) {
+        if path.ends_with("/mumbl/") || path.ends_with("/mumbl-transform/") {
+            continue;
+        }
+        let key = format!("{MEDIA_KEYS}.custom-keybinding:{path}");
+        let name = gsettings_output(&["get", &key, "name"])?;
+        let binding = gsettings_output(&["get", &key, "binding"])?;
+        settings.push_str(&format!(
+            "custom shortcut \"{}\" [{}]\n",
+            name.trim().trim_matches('\''),
+            binding.trim()
+        ));
+    }
+    for binding in ["<Super>t", "<Super>r"] {
+        if let Some(owner) = binding_owner(&settings, binding) {
+            bail!(
+                "{binding} is already used by {owner}. Free it in GNOME Settings → Keyboard, or add a Mumbl shortcut by hand."
+            );
+        }
+    }
+    bind_gnome_shortcut(
+        "mumbl",
+        "Mumbl: toggle dictation",
+        &format!("{} toggle", shell_quote(&mumblctl)),
+        "<Super>t",
+    )?;
+    bind_gnome_shortcut(
+        "mumbl-transform",
+        "Mumbl: transform highlighted text",
+        &format!("{} transform", shell_quote(&mumblctl)),
+        "<Super>r",
+    )?;
+    println!(
+        "Shortcuts added:\n  Windows key+T  start/stop dictation\n  Windows key+R  transform highlighted text (selected Polish/Prompt Engineer mode)\nChange them in GNOME Settings → Keyboard → Custom Shortcuts."
+    );
+    Ok(())
+}
+
+const MEDIA_KEYS: &str = "org.gnome.settings-daemon.plugins.media-keys";
+
+/// The setting already bound to `binding`, from lines shaped like
+/// `gsettings list-recursively` output: `<schema> <key> <value>`.
+fn binding_owner(settings: &str, binding: &str) -> Option<String> {
+    let quoted = format!("'{}'", binding.to_lowercase());
+    let line = settings
+        .lines()
+        .find(|line| line.to_lowercase().contains(&quoted))?;
+    let value_start = line.find(['[', '\'']).unwrap_or(line.len());
+    Some(line[..value_start].trim().to_owned())
+}
+
+/// The paths in a `custom-keybindings` value such as `['/a/', '/b/']`.
+fn custom_shortcut_paths(value: &str) -> Vec<&str> {
+    value.split('\'').skip(1).step_by(2).collect()
+}
+
+fn gsettings_output(args: &[&str]) -> Result<String> {
+    let output = Command::new("gsettings").args(args).output()?;
+    if !output.status.success() {
+        bail!("gsettings failed: {}", args.join(" "))
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn bind_gnome_shortcut(id: &str, name: &str, command: &str, binding: &str) -> Result<()> {
+    let path = format!("/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/{id}/");
     let schema = "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding";
     let prefix = format!("{schema}:{path}");
     let existing = Command::new("gsettings")
@@ -190,7 +259,7 @@ fn bind_gnome() -> Result<()> {
         bail!("GNOME custom shortcuts are unavailable")
     }
     let raw = String::from_utf8_lossy(&existing.stdout);
-    if !raw.contains(path) {
+    if !raw.contains(&format!("'{path}'")) {
         let trimmed = raw.trim();
         let new_value = if trimmed == "@as []" || trimmed == "[]" {
             format!("['{path}']")
@@ -204,16 +273,16 @@ fn bind_gnome() -> Result<()> {
             &new_value,
         ])?;
     }
-    run_gsettings(&["set", &prefix, "name", "Mumbl: toggle dictation"])?;
-    run_gsettings(&[
-        "set",
-        &prefix,
-        "command",
-        &format!("{} toggle", shell_quote(&mumblctl)),
-    ])?;
-    run_gsettings(&["set", &prefix, "binding", "<Super><Shift>space"])?;
-    println!("Bound Windows key+Shift+Space to toggle dictation. Use GNOME Settings to change it.");
+    for (key, value) in [("name", name), ("command", command), ("binding", binding)] {
+        run_gsettings(&["set", &prefix, key, &gvariant_string(value)])?;
+    }
     Ok(())
+}
+
+/// `gsettings set` parses its value as GVariant text, so a command such as
+/// `'/path/mumblctl' toggle` must be wrapped as one string literal.
+fn gvariant_string(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 fn run_gsettings(args: &[&str]) -> Result<()> {
@@ -262,6 +331,41 @@ mod tests {
         assert!(response.ok);
         assert_eq!(response.phase, Some(mumbl_core::SessionPhase::Idle));
         assert_eq!(response.message, "Idle: Ready");
+    }
+
+    #[test]
+    fn finds_the_gnome_setting_that_owns_a_shortcut() {
+        let settings = "org.gnome.desktop.wm.keybindings switch-input-source-backward ['<Shift><Super>space']\n\
+                        org.gnome.desktop.wm.keybindings switch-applications ['<Super>Tab', '<Alt>Tab']\n";
+        assert_eq!(
+            binding_owner(settings, "<Shift><Super>space").as_deref(),
+            Some("org.gnome.desktop.wm.keybindings switch-input-source-backward")
+        );
+        // `<Super>Tab` must not count as `<Super>t`.
+        assert_eq!(binding_owner(settings, "<Super>t"), None);
+        let custom = "custom shortcut \"Launch notes\" ['<Super>r']\n";
+        assert_eq!(
+            binding_owner(custom, "<Super>r").as_deref(),
+            Some("custom shortcut \"Launch notes\"")
+        );
+    }
+
+    #[test]
+    fn reads_custom_shortcut_paths() {
+        assert_eq!(
+            custom_shortcut_paths("['/a/custom0/', '/a/mumbl/']\n"),
+            ["/a/custom0/", "/a/mumbl/"]
+        );
+        assert!(custom_shortcut_paths("@as []").is_empty());
+    }
+
+    #[test]
+    fn gsettings_values_are_single_gvariant_strings() {
+        assert_eq!(
+            gvariant_string("'/home/me/mumblctl' toggle"),
+            "\"'/home/me/mumblctl' toggle\""
+        );
+        assert_eq!(gvariant_string(r#"a"b\c"#), r#""a\"b\\c""#);
     }
 
     #[test]
