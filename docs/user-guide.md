@@ -37,8 +37,8 @@ The installed app starts automatically when you sign in. Use the **Quit** button
 
 ## Overlay hover controls and Scratchpad
 
-Hover over the idle dash to reveal Scratchpad, the hold-to-talk microphone, and
-the transform button. The microphone stays centered over the dash. Moving away
+Hover over the idle dash to reveal Scratchpad, the hold-to-talk microphone, the
+transform button, and **RE** (Rephrase selection). The microphone stays centered over the dash. Moving away
 collapses the controls after a short delay; recording uses the usual waveform.
 Right-click the overlay to open Settings.
 
@@ -47,6 +47,18 @@ copy everything, or insert your last transcript. Its contents survive closing
 and reopening the window while Mumbl runs, but are not saved when you quit.
 Automatic paste must be enabled for dictation to insert directly into the editor;
 otherwise paste from the clipboard or use **Insert last transcript**.
+
+**Rephrase selection** rewords text you have highlighted in another app. Select
+the text, hover over the dash, and click **RE**. Mumbl reads the highlighted
+text, rewrites it with your local Ollama model (see [Local text
+transforms](#local-text-transforms)), and pastes the result over the selection.
+The button's label shows progress and the outcome; full errors appear in
+Settings. Edit the instructions under **Settings → Transforms → Rephrase
+selection instructions**. It uses the same automatic paste path as dictation:
+on X11 it returns focus to the window and pastes; where automatic paste is
+unavailable the result is copied for you to paste. Reading the selection needs
+`xclip` on X11 or `wl-paste` on Wayland, and the clipboard is overwritten with
+the rephrased text. Starting a dictation while a rephrase runs cancels the paste.
 
 ## Local text transforms
 
