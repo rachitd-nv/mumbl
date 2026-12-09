@@ -177,11 +177,20 @@ fn print_doctor(report: &mumbl_platform::CapabilityReport) {
 
 fn bind_gnome() -> Result<()> {
     let mumblctl = std::env::current_exe()?.canonicalize()?;
+    let settings = Command::new("gsettings").arg("list-recursively").output()?;
+    let settings = String::from_utf8_lossy(&settings.stdout);
+    for binding in ["<Super>t", "<Super>r"] {
+        if let Some(owner) = binding_owner(&settings, binding) {
+            bail!(
+                "{binding} is already used by {owner}. Free it in GNOME Settings → Keyboard, or add a Mumbl shortcut by hand."
+            );
+        }
+    }
     bind_gnome_shortcut(
         "mumbl",
         "Mumbl: toggle dictation",
         &format!("{} toggle", shell_quote(&mumblctl)),
-        "<Super><Shift>space",
+        "<Super>t",
     )?;
     bind_gnome_shortcut(
         "mumbl-rephrase",
@@ -190,9 +199,24 @@ fn bind_gnome() -> Result<()> {
         "<Super>r",
     )?;
     println!(
-        "Bound Windows key+Shift+Space to toggle dictation and Windows key+R to rephrase the selection. Use GNOME Settings to change them."
+        "Shortcuts added:\n  Windows key+T  start/stop dictation\n  Windows key+R  rephrase highlighted text\nChange them in GNOME Settings → Keyboard → Custom Shortcuts."
     );
     Ok(())
+}
+
+/// The GNOME setting already bound to `binding`, from `gsettings list-recursively`
+/// output. That listing leaves out custom shortcuts, including Mumbl's own.
+fn binding_owner(settings: &str, binding: &str) -> Option<String> {
+    let quoted = format!("'{}'", binding.to_lowercase());
+    let line = settings
+        .lines()
+        .find(|line| line.to_lowercase().contains(&quoted))?;
+    Some(
+        line.split_whitespace()
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
 }
 
 fn bind_gnome_shortcut(id: &str, name: &str, command: &str, binding: &str) -> Result<()> {
@@ -282,6 +306,18 @@ mod tests {
         assert!(response.ok);
         assert_eq!(response.phase, Some(mumbl_core::SessionPhase::Idle));
         assert_eq!(response.message, "Idle: Ready");
+    }
+
+    #[test]
+    fn finds_the_gnome_setting_that_owns_a_shortcut() {
+        let settings = "org.gnome.desktop.wm.keybindings switch-input-source-backward ['<Shift><Super>space']\n\
+                        org.gnome.desktop.wm.keybindings switch-applications ['<Super>Tab', '<Alt>Tab']\n";
+        assert_eq!(
+            binding_owner(settings, "<Shift><Super>space").as_deref(),
+            Some("org.gnome.desktop.wm.keybindings switch-input-source-backward")
+        );
+        // `<Super>Tab` must not count as `<Super>t`.
+        assert_eq!(binding_owner(settings, "<Super>t"), None);
     }
 
     #[test]

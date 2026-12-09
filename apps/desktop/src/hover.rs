@@ -120,9 +120,6 @@ impl MumblApp {
             if left.elapsed() >= LEAVE_GRACE {
                 self.hover_expanded = false;
                 self.hover_left_at = None;
-                if !self.shared.rephrasing.load(Ordering::SeqCst) {
-                    *lock(&self.shared.rephrase_note) = None;
-                }
             } else {
                 ui.ctx()
                     .request_repaint_after(LEAVE_GRACE.saturating_sub(left.elapsed()));
@@ -197,7 +194,7 @@ impl MumblApp {
                 ),
             ),
             (
-                "Rephrase selection",
+                "Rephrase highlighted text",
                 egui::Rect::from_center_size(
                     c + egui::vec2(rephrase_x, 0.0),
                     egui::vec2(side_size, side_size),
@@ -271,11 +268,7 @@ impl MumblApp {
                 painter.text(
                     button.center(),
                     egui::Align2::CENTER_CENTER,
-                    if self.shared.rephrasing.load(Ordering::SeqCst) {
-                        "…"
-                    } else {
-                        "RE"
-                    },
+                    "RE",
                     egui::FontId::proportional(14.0),
                     egui::Color32::WHITE.gamma_multiply(alpha),
                 );
@@ -328,10 +321,7 @@ impl MumblApp {
         }
         if let Some(index) = self.hover_label {
             let alpha = label_t * t;
-            let note = (index == 3)
-                .then(|| lock(&self.shared.rephrase_note).clone())
-                .flatten();
-            let label = note.as_deref().unwrap_or(buttons[index].0);
+            let label = buttons[index].0;
             let painter = ui.painter();
             let color = egui::Color32::WHITE.gamma_multiply(alpha);
             let text =

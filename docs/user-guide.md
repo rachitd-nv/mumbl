@@ -49,12 +49,13 @@ Automatic paste must be enabled for dictation to insert directly into the editor
 otherwise paste from the clipboard or use **Insert last transcript**.
 
 **Rephrase selection** rewords text you have highlighted in another app. Select
-the text, hover over the dash, and click **RE**, or press the keyboard shortcut
-(`mumblctl rephrase`; see [Add the GNOME shortcut](#add-the-gnome-shortcut)). Mumbl reads the highlighted
+the text and press Windows-logo key + `R` (see [Add the GNOME
+shortcut](#add-the-gnome-shortcut)), or hover over the dash and click **RE**. Mumbl reads the highlighted
 text, rewrites it with your local Ollama model (see [Local text
 transforms](#local-text-transforms)), and pastes the result over the selection.
-The button's label shows progress and the outcome; full errors appear in
-Settings. Edit the instructions under **Settings → Transforms → Rephrase
+The dash pulses while the model works, then briefly shows the outcome, such as
+“Rephrased” or “Highlight some text first.” Full errors appear in Settings.
+`mumblctl rephrase` does the same from a terminal and prints the outcome. Edit the instructions under **Settings → Transforms → Rephrase
 selection instructions**. It uses the same automatic paste path as dictation:
 on X11 it returns focus to the window and pastes; where automatic paste is
 unavailable the result is copied for you to paste. Reading the selection needs
@@ -105,7 +106,7 @@ Run this once after installing the package:
 mumblctl bind-gnome
 ```
 
-This optional command adds two shortcuts: Windows-logo key + `Shift+Space` toggles hands-free dictation, and Windows-logo key + `R` rephrases the highlighted text (`mumblctl rephrase`). Running it again keeps your other custom shortcuts. Super + Ctrl hold-to-talk does not require this command. The GNOME toggle is a separate shortcut. Mumbl must already be running.
+This optional command adds two shortcuts: Windows-logo key + `T` starts and stops hands-free dictation (`mumblctl toggle`), and Windows-logo key + `R` rephrases the highlighted text (`mumblctl rephrase`). It refuses a key GNOME already uses and names the setting that has it. Running it again keeps your other custom shortcuts. Super + Ctrl hold-to-talk does not require this command. The GNOME toggle is a separate shortcut. Mumbl must already be running.
 
 ## Enable Wayland hold-to-talk
 
@@ -128,9 +129,9 @@ Restart Mumbl afterward. The rule survives reboots and applies to newly connecte
 Normal shortcut workflow:
 
 1. Focus the application where the text belongs.
-2. Press Windows-logo key + `Shift+Space` to start recording.
+2. Press Windows-logo key + `T` to start recording.
 3. Speak.
-4. Press Windows-logo key + `Shift+Space` again to stop and transcribe.
+4. Press Windows-logo key + `T` again to stop and transcribe.
 5. In manual mode, press `Ctrl+V`. In automatic mode, Mumbl attempts the paste for you.
 
 Change the key later in **GNOME Settings → Keyboard → Keyboard Shortcuts → Custom Shortcuts**.

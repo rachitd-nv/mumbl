@@ -267,6 +267,8 @@ pub(crate) enum OverlayMode {
     Recording,
     Processing,
     Error,
+    /// A short message, such as the outcome of a rephrase.
+    Notice,
 }
 
 impl OverlayMode {
@@ -287,6 +289,7 @@ impl OverlayMode {
             Self::Recording => egui::vec2(116.0, 40.0),
             Self::Processing => egui::vec2(112.0, 42.0),
             Self::Error => egui::vec2(148.0, 44.0),
+            Self::Notice => egui::vec2(272.0, 44.0),
         }
     }
 }
@@ -338,7 +341,18 @@ impl eframe::App for MumblApp {
         } else {
             self.error_shown_at = None;
         }
-        let target_mode = OverlayMode::from_phase(phase);
+        let mut target_mode = OverlayMode::from_phase(phase);
+        if target_mode == OverlayMode::Idle {
+            if self.shared.rephrasing.load(Ordering::SeqCst) {
+                target_mode = OverlayMode::Processing;
+            } else if let Some(until) = lock(&self.shared.rephrase_note).as_ref().map(|n| n.until) {
+                let left = until.saturating_duration_since(Instant::now());
+                if !left.is_zero() {
+                    target_mode = OverlayMode::Notice;
+                    ctx.request_repaint_after(left);
+                }
+            }
+        }
         if target_mode == OverlayMode::Recording && !self.wave.target {
             self.recording_from_hover = self.hover_motion.value;
         } else if target_mode != OverlayMode::Recording && self.wave.target {
@@ -441,7 +455,10 @@ impl MumblApp {
         }
         if response.hovered()
             && ui.input(|input| input.pointer.button_pressed(egui::PointerButton::Primary))
-            && !matches!(self.overlay_mode, OverlayMode::Processing)
+            && !matches!(
+                self.overlay_mode,
+                OverlayMode::Processing | OverlayMode::Notice
+            )
         {
             self.start_mouse_recording();
         }
@@ -541,6 +558,31 @@ impl MumblApp {
                     "!  Dictation failed",
                     egui::FontId::proportional(14.0),
                     egui::Color32::from_rgb(255, 145, 145),
+                );
+            }
+            OverlayMode::Notice => {
+                let note = lock(&self.shared.rephrase_note).clone();
+                let failed = note.as_ref().is_some_and(|n| n.failed);
+                painter.rect_filled(
+                    visual.shrink(2.0),
+                    egui::CornerRadius::same(20),
+                    if failed {
+                        egui::Color32::from_rgba_unmultiplied(47, 25, 29, 248)
+                    } else {
+                        egui::Color32::from_rgba_unmultiplied(23, 24, 29, 248)
+                    },
+                );
+                Self::paint_pill_border(painter, visual.shrink(2.0), 20, 1.0);
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    note.map_or_else(String::new, |n| n.text),
+                    egui::FontId::proportional(14.0),
+                    if failed {
+                        egui::Color32::from_rgb(255, 145, 145)
+                    } else {
+                        crate::palette::BRAND_TEXT
+                    },
                 );
             }
         }

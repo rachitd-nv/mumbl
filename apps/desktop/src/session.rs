@@ -68,8 +68,15 @@ pub(crate) struct Shared {
     pub(crate) show_settings_requested: AtomicBool,
     /// A Rephrase-selection request is running.
     pub(crate) rephrasing: AtomicBool,
-    /// Progress or outcome of the latest rephrase, shown on its hover label.
-    pub(crate) rephrase_note: Mutex<Option<String>>,
+    /// Outcome of the latest rephrase, shown on the overlay until `until`.
+    pub(crate) rephrase_note: Mutex<Option<RephraseNote>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RephraseNote {
+    pub(crate) text: String,
+    pub(crate) failed: bool,
+    pub(crate) until: Instant,
 }
 
 impl Shared {
