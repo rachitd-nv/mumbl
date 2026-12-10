@@ -93,6 +93,20 @@ command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$
 "$bin_dir/mumblctl" install-model large-v3-turbo-q5_0
 "$bin_dir/mumblctl" install-model silero-vad || printf 'Optional Silero voice activity model not installed.\n' >&2
 
+# setsid alone leaves Mumbl in the caller's cgroup, so it was killed whenever
+# the terminal or agent session that ran this script was stopped. Its own
+# user scope detaches it, and the journal keeps its output for crash reports
+# (journalctl --user -t mumbl).
+launch_mumbl() {
+    if systemd-run --user --scope --quiet --collect true >/dev/null 2>&1 \
+        && command -v systemd-cat >/dev/null 2>&1; then
+        setsid systemd-run --user --scope --quiet --collect \
+            systemd-cat --identifier=mumbl "$bin_dir/mumbl" >/dev/null 2>&1 < /dev/null &
+    else
+        setsid "$bin_dir/mumbl" >/dev/null 2>&1 < /dev/null &
+    fi
+}
+
 # Pick up the new binaries in a running session instead of waiting for sign-in.
 if pgrep -u "$(id -u)" -x mumbl >/dev/null 2>&1; then
     pkill -u "$(id -u)" -x mumbl || true
@@ -100,10 +114,10 @@ if pgrep -u "$(id -u)" -x mumbl >/dev/null 2>&1; then
         pgrep -u "$(id -u)" -x mumbl >/dev/null 2>&1 || break
         sleep 0.1
     done
-    setsid "$bin_dir/mumbl" >/dev/null 2>&1 < /dev/null &
+    launch_mumbl
     printf 'Restarted Mumbl.\n'
 elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && [ -n "${XDG_RUNTIME_DIR:-}" ]; then
-    setsid "$bin_dir/mumbl" >/dev/null 2>&1 < /dev/null &
+    launch_mumbl
     printf 'Started Mumbl.\n'
 fi
 

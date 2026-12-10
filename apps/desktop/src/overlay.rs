@@ -57,6 +57,8 @@ pub(crate) struct MumblApp {
     pub(crate) transform_menu_target: Option<mumbl_platform::FocusTarget>,
     pub(crate) mouse_recording: bool,
     pub(crate) overlay_mode: OverlayMode,
+    /// When `overlay_mode` last changed; drives its entrance animation.
+    pub(crate) mode_since: Instant,
     pub(crate) error_shown_at: Option<Instant>,
     pub(crate) wave: WaveAnimation,
     pub(crate) meter: LevelMeter,
@@ -533,77 +535,153 @@ impl MumblApp {
                 ui.ctx().request_repaint_after(Duration::from_millis(33));
             }
             OverlayMode::Processing => {
-                painter.rect_filled(
-                    visual.shrink(2.0),
-                    egui::CornerRadius::same(20),
-                    crate::hover::PILL,
+                let enter = emath::easing::cubic_out((self.mode_age() / 0.18).min(1.0));
+                let pill = egui::Rect::from_center_size(
+                    rect.center(),
+                    visual.shrink(2.0).size() * emath::lerp(0.9..=1.0, enter),
                 );
-                Self::paint_pill_border(painter, visual.shrink(2.0), 20, 1.0);
+                painter.rect_filled(
+                    pill,
+                    egui::CornerRadius::same(20),
+                    crate::hover::PILL.gamma_multiply(enter),
+                );
+                Self::paint_pill_border(painter, pill, 20, enter);
                 let time = ui.input(|input| input.time) as f32;
                 for index in 0..3 {
-                    let pulse =
-                        ((time * 5.0 - index as f32 * 0.8).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
-                    let center = rect.center() + egui::vec2((index as f32 - 1.0) * 16.0, 0.0);
-                    painter.circle_filled(center, 3.5 + pulse * 2.5, crate::palette::BRAND_TEXT);
+                    let lift = processing_dot_lift(time, index);
+                    let center =
+                        rect.center() + egui::vec2((index as f32 - 1.0) * 14.0, 2.0 - lift * 6.0);
+                    let color = crate::palette::BRAND_TEXT
+                        .lerp_to_gamma(crate::palette::BRAND_HIGHLIGHT, lift)
+                        .gamma_multiply((0.4 + 0.6 * lift) * enter);
+                    painter.circle_filled(center, 3.4 + lift * 0.8, color);
                 }
-                ui.ctx().request_repaint_after(Duration::from_millis(33));
+                ui.ctx().request_repaint_after(Duration::from_millis(16));
             }
             OverlayMode::Error => {
-                painter.rect_filled(
-                    visual.shrink(2.0),
-                    egui::CornerRadius::same(20),
-                    egui::Color32::from_rgba_unmultiplied(47, 25, 29, 248),
-                );
-                Self::paint_pill_border(painter, visual.shrink(2.0), 20, 1.0);
-                // A painted warning disc, then the message, centred as one group.
-                let ink = egui::Color32::from_rgb(255, 145, 145);
-                let text = painter.layout_no_wrap(
-                    "Dictation failed".to_owned(),
-                    egui::FontId::new(13.5, crate::fonts::semibold()),
-                    ink,
-                );
-                let icon = 16.0;
-                let gap = 8.0;
-                let left = rect.center().x - (icon + gap + text.size().x) / 2.0;
-                let disc = egui::pos2(left + icon / 2.0, rect.center().y);
-                painter.circle_filled(disc, icon / 2.0, ink);
-                let mark = egui::Color32::from_rgb(47, 25, 29);
-                painter.line_segment(
-                    [disc + egui::vec2(0.0, -4.0), disc + egui::vec2(0.0, 1.0)],
-                    egui::Stroke::new(2.0, mark),
-                );
-                painter.circle_filled(disc + egui::vec2(0.0, 4.0), 1.2, mark);
-                painter.galley(
-                    egui::pos2(left + icon + gap, rect.center().y - text.size().y / 2.0),
-                    text,
-                    ink,
+                let shown = self
+                    .error_shown_at
+                    .map_or(0.0, |at| at.elapsed().as_secs_f32());
+                self.paint_alert(
+                    ui,
+                    rect,
+                    visual,
+                    "Dictation failed",
+                    true,
+                    ERROR_DISPLAY_SECS - shown,
                 );
             }
             OverlayMode::Notice => {
                 let note = lock(&self.shared.selection_note).clone();
                 let failed = note.as_ref().is_some_and(|n| n.failed);
-                painter.rect_filled(
-                    visual.shrink(2.0),
-                    egui::CornerRadius::same(20),
-                    if failed {
-                        egui::Color32::from_rgba_unmultiplied(47, 25, 29, 248)
-                    } else {
-                        egui::Color32::from_rgba_unmultiplied(23, 24, 29, 248)
-                    },
-                );
-                Self::paint_pill_border(painter, visual.shrink(2.0), 20, 1.0);
-                painter.text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    note.map_or_else(String::new, |n| n.text),
-                    egui::FontId::proportional(13.0),
-                    if failed {
-                        egui::Color32::from_rgb(255, 145, 145)
-                    } else {
-                        crate::palette::BRAND_TEXT
-                    },
-                );
+                let remaining = note.as_ref().map_or(0.0, |n| {
+                    n.until
+                        .saturating_duration_since(Instant::now())
+                        .as_secs_f32()
+                });
+                let text = note.map_or_else(String::new, |n| n.text);
+                self.paint_alert(ui, rect, visual, &text, failed, remaining);
             }
+        }
+    }
+
+    fn mode_age(&self) -> f32 {
+        self.mode_since.elapsed().as_secs_f32()
+    }
+
+    /// An error or transform-outcome pill: it pops in, a failure shakes its
+    /// content once ("no"), a success draws a check, and both fade out over
+    /// their last moments on screen.
+    fn paint_alert(
+        &self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        visual: egui::Rect,
+        text: &str,
+        failed: bool,
+        remaining: f32,
+    ) {
+        let painter = ui.painter();
+        let age = self.mode_age();
+        let pop = emath::easing::back_out((age / 0.32).min(1.0));
+        let alpha = emath::easing::cubic_out((age / 0.16).min(1.0))
+            * emath::easing::cubic_out((remaining / 0.22).clamp(0.0, 1.0));
+        let pill = egui::Rect::from_center_size(
+            rect.center(),
+            visual.shrink(2.0).size() * emath::lerp(0.86..=1.0, pop),
+        );
+        let (fill, ink) = if failed {
+            (
+                egui::Color32::from_rgba_unmultiplied(47, 25, 29, 248),
+                egui::Color32::from_rgb(255, 145, 145),
+            )
+        } else {
+            (
+                egui::Color32::from_rgba_unmultiplied(23, 24, 29, 248),
+                crate::palette::BRAND_TEXT,
+            )
+        };
+        painter.rect_filled(
+            pill,
+            egui::CornerRadius::same(20),
+            fill.gamma_multiply(alpha),
+        );
+        Self::paint_pill_border(painter, pill, 20, alpha);
+        let ink = ink.gamma_multiply(alpha);
+        let galley = painter.layout_no_wrap(
+            text.to_owned(),
+            egui::FontId::new(13.0, crate::fonts::semibold()),
+            ink,
+        );
+        let icon = 15.0;
+        let gap = 7.0;
+        // Long notes keep the whole pill for their text.
+        let with_icon = icon + gap + galley.size().x <= visual.width() - 20.0;
+        let group = galley.size().x + if with_icon { icon + gap } else { 0.0 };
+        let shake = if failed { alert_shake(age) } else { 0.0 };
+        let left = rect.center().x - group / 2.0 + shake;
+        if with_icon {
+            let disc = egui::pos2(left + icon / 2.0, rect.center().y);
+            painter.circle_filled(disc, icon / 2.0, ink);
+            let mark = fill.gamma_multiply(alpha);
+            if failed {
+                painter.line_segment(
+                    [disc + egui::vec2(0.0, -3.8), disc + egui::vec2(0.0, 0.9)],
+                    egui::Stroke::new(2.0, mark),
+                );
+                painter.circle_filled(disc + egui::vec2(0.0, 3.8), 1.15, mark);
+            } else {
+                // The check draws itself once the pill has landed.
+                let draw = emath::easing::cubic_out(((age - 0.12) / 0.26).clamp(0.0, 1.0));
+                let points = [
+                    disc + egui::vec2(-3.6, 0.2),
+                    disc + egui::vec2(-1.0, 2.7),
+                    disc + egui::vec2(3.8, -2.6),
+                ];
+                let first = points[0].distance(points[1]);
+                let total = first + points[1].distance(points[2]);
+                let reach = draw * total;
+                let stroke = egui::Stroke::new(2.0, mark);
+                if reach > 0.0 {
+                    let end = points[0].lerp(points[1], (reach / first).min(1.0));
+                    painter.line_segment([points[0], end], stroke);
+                }
+                if reach > first {
+                    let end = points[1].lerp(points[2], (reach - first) / (total - first));
+                    painter.line_segment([points[1], end], stroke);
+                }
+            }
+        }
+        painter.galley(
+            egui::pos2(
+                left + group - galley.size().x,
+                rect.center().y - galley.size().y / 2.0,
+            ),
+            galley,
+            ink,
+        );
+        if age < 0.6 || remaining < 0.25 {
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
         }
     }
 
@@ -807,6 +885,7 @@ impl MumblApp {
             self.meter.finish();
         }
         self.overlay_mode = mode;
+        self.mode_since = Instant::now();
         ctx.request_repaint();
     }
 
@@ -840,5 +919,54 @@ impl MumblApp {
             });
         }
         ctx.request_repaint_after(Duration::from_millis(200));
+    }
+}
+
+/// How far processing dot `index` is lifted at `time` seconds, in 0..=1.
+/// The dots rise one after another, then all rest briefly, like a typing
+/// indicator, so the motion reads as "working" rather than as a blink.
+pub(crate) fn processing_dot_lift(time: f32, index: usize) -> f32 {
+    const CYCLE: f32 = 1.2;
+    const RISE: f32 = 0.5;
+    let phase = (time - index as f32 * 0.16).rem_euclid(CYCLE);
+    if phase < RISE {
+        (phase / RISE * std::f32::consts::PI).sin()
+    } else {
+        0.0
+    }
+}
+
+/// Horizontal offset of a failed alert's content: a quick damped
+/// side-to-side shake that settles within half a second.
+pub(crate) fn alert_shake(age: f32) -> f32 {
+    let t = ((age - 0.08) / 0.42).clamp(0.0, 1.0);
+    3.5 * (t * std::f32::consts::TAU * 3.0).sin() * (1.0 - t).powi(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn processing_dots_rise_in_turn_then_rest() {
+        let samples =
+            |index| (0..1200).map(move |ms| processing_dot_lift(ms as f32 / 1000.0, index));
+        for index in 0..3 {
+            assert!(samples(index).all(|lift| (0.0..=1.0).contains(&lift)));
+            assert!(samples(index).any(|lift| lift > 0.99));
+        }
+        // Staggered: when the first dot peaks, the last has not started.
+        assert!(processing_dot_lift(0.25, 0) > 0.99);
+        assert_eq!(processing_dot_lift(0.25, 2), 0.0);
+        // A shared pause closes every cycle.
+        assert!((0..3).all(|index| processing_dot_lift(1.15, index) == 0.0));
+    }
+
+    #[test]
+    fn alert_shake_settles() {
+        assert_eq!(alert_shake(0.0), 0.0);
+        assert!((0..50).any(|ms| alert_shake(0.08 + ms as f32 / 100.0).abs() > 1.5));
+        assert!(alert_shake(0.5).abs() < 1e-3);
+        assert_eq!(alert_shake(2.0), 0.0);
     }
 }

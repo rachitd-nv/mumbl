@@ -375,7 +375,7 @@ fn transform_highlighted(
     };
     let selection = mumbl_platform::primary_selection()
         .filter(|text| !text.trim().is_empty())
-        .context("Highlight some text first.")?;
+        .context("Select text first.")?;
     // X11 keeps the last highlight in PRIMARY after it is clicked away or typed
     // over, so an empty field would receive a rewrite of old text from anywhere.
     // shortcut: the overlay menu path skips this check because opening the menu
@@ -388,7 +388,7 @@ fn transform_highlighted(
             )
         })
     {
-        bail!("Highlight some text first.");
+        bail!("Select text first.");
     }
     // Past this, the reader's 64 KiB cap or Ollama's default context window
     // can cut the input, and pasting a rewritten fragment would delete the rest.
