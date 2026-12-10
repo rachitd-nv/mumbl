@@ -304,10 +304,8 @@ fn transcribe(engine: &mut Engine, request: &WorkerRequest) -> Result<String> {
         },
         None => (&audio[..], 0),
     };
-    let mut params = FullParams::new(SamplingStrategy::BeamSearch {
-        beam_size: 5,
-        patience: -1.0,
-    });
+    // best_of only applies to temperature fallback; 5 matches whisper.cpp's default.
+    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 5 });
     params.set_n_threads(engine.threads);
     params.set_print_progress(false);
     params.set_print_realtime(false);
