@@ -107,6 +107,16 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
     const SUPER_LEFT: u32 = 0xffeb;
     const SUPER_RIGHT: u32 = 0xffec;
     const LEFT_BUTTON: u32 = 1;
+    // Keys pressed with these held are shortcuts (Super+R itself, Ctrl+C),
+    // which leave a highlight in place.
+    const SHORTCUT_MODIFIERS: [u32; 6] = [
+        CONTROL_LEFT,
+        CONTROL_RIGHT,
+        SUPER_LEFT,
+        SUPER_RIGHT,
+        0xffe9, // Alt_L
+        0xffea, // Alt_R
+    ];
 
     let (connection, screen_number) = x11rb::connect(None).context("connect to X11")?;
     let setup = connection.setup();
@@ -132,6 +142,12 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
     if control_keycodes.is_empty() || super_keycodes.is_empty() {
         bail!("the X11 keyboard map has no Ctrl or Windows-logo (Super) key")
     }
+    let shortcut_keycodes = keycodes_for(&SHORTCUT_MODIFIERS);
+    let modifier_keycodes = keycodes_for(&[
+        0xffe1, 0xffe2, // Shift
+        0xffe5, 0xffe6, // Caps and Shift Lock
+        0xfe03, // AltGr
+    ]);
     let is_chord_key = |keycode: u32| {
         u8::try_from(keycode)
             .is_ok_and(|code| control_keycodes.contains(&code) || super_keycodes.contains(&code))
@@ -158,6 +174,7 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
                 mask: vec![
                     XIEventMask::RAW_KEY_PRESS
                         | XIEventMask::RAW_KEY_RELEASE
+                        | XIEventMask::RAW_BUTTON_PRESS
                         | XIEventMask::RAW_BUTTON_RELEASE,
                 ],
             }],
@@ -167,16 +184,19 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
     shared.push_to_talk_ready.store(true, Ordering::SeqCst);
     shared.repaint();
 
+    let keymap = || -> Result<[u8; 32]> { Ok(connection.query_keymap()?.reply()?.keys) };
+    let any_down = |keys: &[u8], keycodes: &[u8]| {
+        keycodes.iter().any(|keycode| {
+            keys.get(usize::from(keycode / 8))
+                .is_some_and(|value| value & (1 << (keycode % 8)) != 0)
+        })
+    };
     // Snapshot of the chord from the server keymap, taken on chord-key events.
     let chord_down = || -> Result<bool> {
-        let keys = connection.query_keymap()?.reply()?.keys;
-        let is_down = |keycode: &u8| {
-            let byte = usize::from(*keycode / 8);
-            let bit = *keycode % 8;
-            keys.get(byte).is_some_and(|value| value & (1 << bit) != 0)
-        };
-        Ok(control_keycodes.iter().any(is_down) && super_keycodes.iter().any(is_down))
+        let keys = keymap()?;
+        Ok(any_down(&keys, &control_keycodes) && any_down(&keys, &super_keycodes))
     };
+    let deselected_at = |time: u32| shared.last_deselect_input.store(time, Ordering::SeqCst);
     let stop_if_recording = |what: &str| {
         if lock(&shared.machine).phase() == SessionPhase::Recording
             && let Err(error) = shared.stop_recording()
@@ -204,6 +224,18 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
                     held = false;
                     stop_if_recording("push-to-talk");
                 }
+            }
+            // Typing replaces a highlight, and a plain click clears it.
+            Event::XinputRawKeyPress(key)
+                if !u8::try_from(key.detail).is_ok_and(|code| {
+                    shortcut_keycodes.contains(&code) || modifier_keycodes.contains(&code)
+                }) && !any_down(&keymap()?, &shortcut_keycodes) =>
+            {
+                deselected_at(key.time);
+            }
+            // Buttons 4-7 scroll, which keeps the highlight.
+            Event::XinputRawButtonPress(button) if (1..=3).contains(&button.detail) => {
+                deselected_at(button.time);
             }
             Event::XinputRawButtonRelease(button)
                 if button.detail == LEFT_BUTTON

@@ -284,7 +284,14 @@ fn ollama_request(
 /// pastes the result over it. Runs in the background: the overlay shows
 /// progress while `selection_busy` is set, then the outcome from `selection_note`.
 /// Returns false when an earlier transform is still running.
-pub(crate) fn transform_selection(shared: &Arc<Shared>, target: Option<FocusTarget>) -> bool {
+/// `from_shortcut` is set when a key chord, not a click on Mumbl's own menu,
+/// asked for the transform; only then is a click since the highlight proof
+/// that it was cleared.
+pub(crate) fn transform_selection(
+    shared: &Arc<Shared>,
+    target: Option<FocusTarget>,
+    from_shortcut: bool,
+) -> bool {
     if shared.selection_busy.swap(true, Ordering::SeqCst) {
         return false;
     }
@@ -292,7 +299,7 @@ pub(crate) fn transform_selection(shared: &Arc<Shared>, target: Option<FocusTarg
     shared.repaint();
     let shared = shared.clone();
     thread::spawn(move || {
-        let (text, failed) = match transform_highlighted(&shared, target) {
+        let (text, failed) = match transform_highlighted(&shared, target, from_shortcut) {
             Ok(note) => (note.to_owned(), false),
             Err(error) => {
                 shared.set_error(format!("Transform highlighted text: {error:#}"));
@@ -344,11 +351,21 @@ fn dictating(phase: SessionPhase) -> bool {
     )
 }
 
+/// Whether a click or keystroke at X server time `input` (0: unknown) came
+/// after the highlight taken at `selected_at`. X time wraps every ~49 days.
+fn selection_cleared(selected_at: u32, input: u32) -> bool {
+    input != 0 && (input.wrapping_sub(selected_at) as i32) > 0
+}
+
 /// About 1,500 tokens: with the prompt and an equally long reply, this fits
 /// Ollama's default 4,096-token context.
 const MAX_SELECTION_CHARS: usize = 6_000;
 
-fn transform_highlighted(shared: &Shared, target: Option<FocusTarget>) -> Result<&'static str> {
+fn transform_highlighted(
+    shared: &Shared,
+    target: Option<FocusTarget>,
+    from_shortcut: bool,
+) -> Result<&'static str> {
     let session = {
         let machine = lock(&shared.machine);
         if dictating(machine.phase()) {
@@ -359,6 +376,20 @@ fn transform_highlighted(shared: &Shared, target: Option<FocusTarget>) -> Result
     let selection = mumbl_platform::primary_selection()
         .filter(|text| !text.trim().is_empty())
         .context("Select text first.")?;
+    // X11 keeps the last highlight in PRIMARY after it is clicked away or typed
+    // over, so an empty field would receive a rewrite of old text from anywhere.
+    // shortcut: the overlay menu path skips this check because opening the menu
+    // is itself a click; capture the input time on hover to cover it too.
+    if from_shortcut
+        && mumbl_platform::primary_selection_time().is_some_and(|selected_at| {
+            selection_cleared(
+                selected_at,
+                shared.last_deselect_input.load(Ordering::SeqCst),
+            )
+        })
+    {
+        bail!("Select text first.");
+    }
     // Past this, the reader's 64 KiB cap or Ollama's default context window
     // can cut the input, and pasting a rewritten fragment would delete the rest.
     if selection.chars().count() > MAX_SELECTION_CHARS {
@@ -676,6 +707,7 @@ impl MumblApp {
                                 transform_selection(
                                     &self.shared,
                                     self.transform_menu_target.take(),
+                                    false,
                                 );
                                 close = true;
                             }
@@ -746,6 +778,20 @@ impl MumblApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn click_or_typing_after_a_highlight_clears_it() {
+        assert!(!selection_cleared(1_000, 0), "unknown input time keeps it");
+        assert!(!selection_cleared(1_000, 900), "highlight after the click");
+        assert!(
+            !selection_cleared(1_000, 1_000),
+            "same event made the highlight"
+        );
+        assert!(selection_cleared(1_000, 1_001));
+        // X server time wraps after 2^32 ms.
+        assert!(selection_cleared(u32::MAX - 5, 10));
+        assert!(!selection_cleared(10, u32::MAX - 5));
+    }
 
     #[test]
     fn disabled_transforms_never_contact_ollama() {

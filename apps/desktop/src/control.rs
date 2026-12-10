@@ -66,6 +66,7 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
             if !crate::transforms::transform_selection(
                 &shared,
                 mumbl_platform::focused_window(),
+                true,
             ) =>
         {
             Err(anyhow::anyhow!("Already transforming highlighted text."))
