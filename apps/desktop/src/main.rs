@@ -102,6 +102,7 @@ fn main() -> Result<()> {
                 mouse_recording: false,
                 overlay_mode: OverlayMode::Idle,
                 mode_since: std::time::Instant::now(),
+                processing_exit: None,
                 error_shown_at: None,
                 wave: WaveAnimation::new(),
                 meter: LevelMeter::new(),
