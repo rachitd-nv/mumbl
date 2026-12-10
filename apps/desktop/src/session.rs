@@ -71,6 +71,9 @@ pub(crate) struct Shared {
     pub(crate) show_settings_requested: AtomicBool,
     /// The selected transform is rewriting highlighted text.
     pub(crate) selection_busy: AtomicBool,
+    /// The last take ended without speech-level audio, so the overlay skips
+    /// the Processing pill while the worker confirms there is nothing to paste.
+    pub(crate) silent_take: AtomicBool,
     /// Outcome of the latest highlighted-text transform, shown on the overlay until `until`.
     pub(crate) selection_note: Mutex<Option<SelectionNote>>,
 }
@@ -119,6 +122,7 @@ impl Shared {
             last_deselect_input: AtomicU32::new(0),
             show_settings_requested: AtomicBool::new(false),
             selection_busy: AtomicBool::new(false),
+            silent_take: AtomicBool::new(false),
             selection_note: Mutex::new(None),
         }
     }
@@ -301,6 +305,8 @@ impl Shared {
             .take()
             .context("there is no active recording")?;
         self.mouse_release_pending.store(false, Ordering::SeqCst);
+        self.silent_take
+            .store(!recorder.heard_speech(), Ordering::SeqCst);
         let pump = lock(&self.pump).take();
         let id = lock(&self.machine).id();
         lock(&self.machine).transition(id, SessionPhase::Finalizing)?;

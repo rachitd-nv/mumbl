@@ -351,6 +351,13 @@ impl eframe::App for MumblApp {
             self.error_shown_at = None;
         }
         let mut target_mode = OverlayMode::from_phase(phase);
+        if matches!(phase, SessionPhase::Finalizing | SessionPhase::Transcribing)
+            && self.shared.silent_take.load(Ordering::SeqCst)
+        {
+            // Nothing was said: fold the waveform straight into the dash instead
+            // of flashing a Processing pill for the worker's empty answer.
+            target_mode = OverlayMode::Idle;
+        }
         if target_mode == OverlayMode::Idle {
             if self.shared.selection_busy.load(Ordering::SeqCst) {
                 target_mode = OverlayMode::Processing;
