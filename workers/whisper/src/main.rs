@@ -284,10 +284,8 @@ fn transcribe(engine: &mut Engine, request: &WorkerRequest) -> Result<String> {
         // Whisper continues the prompt's spelling, so listing terms biases
         // recognition toward them. Keep a third of the budget for context.
         let glossary = format!("{}. ", terms.join(", "));
-        let mut glossary_tokens = engine
-            .ctx
-            .tokenize(&glossary, 1024)
-            .context("tokenize vocabulary")?;
+        let mut glossary_tokens =
+            tokenize(&engine.ctx, &glossary).context("tokenize vocabulary")?;
         glossary_tokens.truncate((budget * 2 / 3).saturating_sub(prompt_tokens.len()));
         prompt_tokens.extend(glossary_tokens);
     }
@@ -298,9 +296,7 @@ fn transcribe(engine: &mut Engine, request: &WorkerRequest) -> Result<String> {
     {
         // Names on screen help like vocabulary; recent speech keeps priority
         // for the final sixth of the budget.
-        let mut screen_tokens = engine
-            .ctx
-            .tokenize(&format!("{} ", screen.trim()), 1024)
+        let mut screen_tokens = tokenize(&engine.ctx, &format!("{} ", screen.trim()))
             .context("tokenize screen context")?;
         screen_tokens.truncate((budget * 5 / 6).saturating_sub(prompt_tokens.len()));
         prompt_tokens.extend(screen_tokens);
@@ -319,10 +315,7 @@ fn transcribe(engine: &mut Engine, request: &WorkerRequest) -> Result<String> {
             .into_iter()
             .rev()
             .collect();
-        let context = engine
-            .ctx
-            .tokenize(&tail, 8193)
-            .context("tokenize transcript context")?;
+        let context = tokenize(&engine.ctx, &tail).context("tokenize transcript context")?;
         append_recent_context(&mut prompt_tokens, &context, budget);
     }
     if !prompt_tokens.is_empty() {
@@ -359,6 +352,13 @@ fn write_response(response: &WorkerResponse) -> Result<()> {
     Ok(())
 }
 
+/// Tokenize without a token cap the text can exceed: whisper-rs 0.16 treats
+/// only `-1` as an error, so an overflow (`-N`) would set a bogus length.
+/// Byte-level BPE never yields more tokens than bytes.
+fn tokenize(ctx: &WhisperContext, text: &str) -> Result<Vec<i32>> {
+    Ok(ctx.tokenize(text, text.len() + 1)?)
+}
+
 /// Preserve the style prefix and retain only the newest continuity tokens.
 fn append_recent_context(prompt: &mut Vec<i32>, context: &[i32], budget: usize) {
     prompt.truncate(budget);
@@ -388,6 +388,26 @@ mod prompt_tests {
         assert!(read_audio_range(&request).is_err());
         request.byte_offset = Some(10);
         assert!(read_audio_range(&request).is_err());
+    }
+
+    #[test]
+    fn long_vocabulary_tokenizes_past_the_old_cap() {
+        let model = mumbl_asr::model_path("tiny.en");
+        if !model.exists() {
+            eprintln!("skipping: {} is not installed", model.display());
+            return;
+        }
+        let ctx = WhisperContext::new_with_params(
+            model.to_string_lossy().as_ref(),
+            WhisperContextParameters::default(),
+        )
+        .unwrap();
+        let terms: Vec<String> = (0..400).map(|i| format!("Kubernetes{i}xq")).collect();
+        let tokens = tokenize(&ctx, &format!("{}. ", terms.join(", "))).unwrap();
+        assert!(tokens.len() > 1024, "only {} tokens", tokens.len());
+        assert!(tokens.iter().all(|&t| (0..ctx.n_vocab()).contains(&t)));
+        // Multi-byte text stays within the byte bound too.
+        assert!(!tokenize(&ctx, &"表情😀".repeat(300)).unwrap().is_empty());
     }
 
     #[test]
