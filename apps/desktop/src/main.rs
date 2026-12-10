@@ -101,6 +101,7 @@ fn main() -> Result<()> {
                 transform_menu_target: None,
                 mouse_recording: false,
                 overlay_mode: OverlayMode::Idle,
+                mode_since: std::time::Instant::now(),
                 error_shown_at: None,
                 wave: WaveAnimation::new(),
                 meter: LevelMeter::new(),

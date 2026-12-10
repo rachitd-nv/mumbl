@@ -358,7 +358,7 @@ fn transform_highlighted(shared: &Shared, target: Option<FocusTarget>) -> Result
     };
     let selection = mumbl_platform::primary_selection()
         .filter(|text| !text.trim().is_empty())
-        .context("Highlight some text first.")?;
+        .context("Select text first.")?;
     // Past this, the reader's 64 KiB cap or Ollama's default context window
     // can cut the input, and pasting a rewritten fragment would delete the rest.
     if selection.chars().count() > MAX_SELECTION_CHARS {
