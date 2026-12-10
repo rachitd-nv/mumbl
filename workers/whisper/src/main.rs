@@ -234,6 +234,59 @@ fn read_audio_range(request: &WorkerRequest) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Budget actual tokens for vocabulary, screen text and recent raw speech.
+fn prompt_tokens(ctx: &WhisperContext, request: &WorkerRequest) -> Result<Vec<i32>> {
+    // Do not seed recognition with invented speech: Whisper can emit the
+    // example itself instead of transcribing the recording.
+    // whisper.cpp reserves one slot for the previous-context marker.
+    let budget = (ctx.n_text_ctx() as usize / 2).min(224).saturating_sub(1);
+    let mut prompt_tokens = Vec::new();
+    let terms: Vec<&str> = request
+        .vocabulary
+        .iter()
+        .map(|term| term.trim())
+        .filter(|term| !term.is_empty())
+        .collect();
+    if !terms.is_empty() {
+        // Whisper continues the prompt's spelling, so listing terms biases
+        // recognition toward them. Keep a third of the budget for context.
+        let glossary = format!("{}. ", terms.join(", "));
+        let mut glossary_tokens = tokenize(ctx, &glossary).context("tokenize vocabulary")?;
+        glossary_tokens.truncate((budget * 2 / 3).saturating_sub(prompt_tokens.len()));
+        prompt_tokens.extend(glossary_tokens);
+    }
+    if let Some(screen) = request
+        .screen_context
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        // Names on screen help like vocabulary; recent speech keeps priority
+        // for the final sixth of the budget.
+        let mut screen_tokens =
+            tokenize(ctx, &format!("{} ", screen.trim())).context("tokenize screen context")?;
+        screen_tokens.truncate((budget * 5 / 6).saturating_sub(prompt_tokens.len()));
+        prompt_tokens.extend(screen_tokens);
+    }
+    if let Some(prompt) = request
+        .initial_prompt
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+    {
+        // A bounded suffix avoids tokenizing an entire long recording repeatedly.
+        let tail: String = prompt
+            .chars()
+            .rev()
+            .take(2048)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let context = tokenize(ctx, &tail).context("tokenize transcript context")?;
+        append_recent_context(&mut prompt_tokens, &context, budget);
+    }
+    Ok(prompt_tokens)
+}
+
 fn transcribe(engine: &mut Engine, request: &WorkerRequest) -> Result<String> {
     let bytes = read_audio_range(request)?;
     if bytes.len() < (100 * BYTES_PER_MS) as usize {
@@ -266,65 +319,7 @@ fn transcribe(engine: &mut Engine, request: &WorkerRequest) -> Result<String> {
     if let Some(language) = request.language.as_deref() {
         params.set_language(Some(language));
     }
-    // Budget actual tokens for vocabulary, screen text and recent raw speech.
-    // Do not seed recognition with invented speech: Whisper can emit the
-    // example itself instead of transcribing the recording.
-    // whisper.cpp reserves one slot for the previous-context marker.
-    let budget = (engine.ctx.n_text_ctx() as usize / 2)
-        .min(224)
-        .saturating_sub(1);
-    let mut prompt_tokens = Vec::new();
-    let terms: Vec<&str> = request
-        .vocabulary
-        .iter()
-        .map(|term| term.trim())
-        .filter(|term| !term.is_empty())
-        .collect();
-    if !terms.is_empty() {
-        // Whisper continues the prompt's spelling, so listing terms biases
-        // recognition toward them. Keep a third of the budget for context.
-        let glossary = format!("{}. ", terms.join(", "));
-        let mut glossary_tokens = engine
-            .ctx
-            .tokenize(&glossary, 1024)
-            .context("tokenize vocabulary")?;
-        glossary_tokens.truncate((budget * 2 / 3).saturating_sub(prompt_tokens.len()));
-        prompt_tokens.extend(glossary_tokens);
-    }
-    if let Some(screen) = request
-        .screen_context
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        // Names on screen help like vocabulary; recent speech keeps priority
-        // for the final sixth of the budget.
-        let mut screen_tokens = engine
-            .ctx
-            .tokenize(&format!("{} ", screen.trim()), 1024)
-            .context("tokenize screen context")?;
-        screen_tokens.truncate((budget * 5 / 6).saturating_sub(prompt_tokens.len()));
-        prompt_tokens.extend(screen_tokens);
-    }
-    if let Some(prompt) = request
-        .initial_prompt
-        .as_deref()
-        .filter(|p| !p.trim().is_empty())
-    {
-        // A bounded suffix avoids tokenizing an entire long recording repeatedly.
-        let tail: String = prompt
-            .chars()
-            .rev()
-            .take(2048)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        let context = engine
-            .ctx
-            .tokenize(&tail, 8193)
-            .context("tokenize transcript context")?;
-        append_recent_context(&mut prompt_tokens, &context, budget);
-    }
+    let prompt_tokens = prompt_tokens(&engine.ctx, request)?;
     if !prompt_tokens.is_empty() {
         params.set_tokens(&prompt_tokens);
     }
@@ -359,6 +354,13 @@ fn write_response(response: &WorkerResponse) -> Result<()> {
     Ok(())
 }
 
+/// Tokenize without a token cap the text can exceed: whisper-rs 0.16 treats
+/// only `-1` as an error, so an overflow (`-N`) would set a bogus length.
+/// Byte-level BPE never yields more tokens than bytes.
+fn tokenize(ctx: &WhisperContext, text: &str) -> Result<Vec<i32>> {
+    Ok(ctx.tokenize(text, text.len() + 1)?)
+}
+
 /// Preserve the style prefix and retain only the newest continuity tokens.
 fn append_recent_context(prompt: &mut Vec<i32>, context: &[i32], budget: usize) {
     prompt.truncate(budget);
@@ -388,6 +390,31 @@ mod prompt_tests {
         assert!(read_audio_range(&request).is_err());
         request.byte_offset = Some(10);
         assert!(read_audio_range(&request).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires an installed tiny.en model"]
+    fn long_vocabulary_and_screen_context_build_a_bounded_prompt() {
+        let ctx = WhisperContext::new_with_params(
+            mumbl_asr::model_path("tiny.en").to_string_lossy().as_ref(),
+            WhisperContextParameters::default(),
+        )
+        .expect("install the tiny.en model");
+        let mut request = WorkerRequest::whole_file(1, PathBuf::from("unused.raw"), None);
+        // Both inputs tokenize past whisper-rs's old 1024-token cap.
+        request.vocabulary = (0..400).map(|i| format!("Kubernetes{i}xq")).collect();
+        request.screen_context = Some("表情😀".repeat(300));
+        request.initial_prompt = Some("earlier words ".repeat(400));
+        let prompt = prompt_tokens(&ctx, &request).unwrap();
+        assert!(
+            !prompt.is_empty() && prompt.len() <= 223,
+            "{}",
+            prompt.len()
+        );
+        assert!(prompt.iter().all(|&t| (0..ctx.n_vocab()).contains(&t)));
+        for text in ["", "表情😀"] {
+            assert!(tokenize(&ctx, text).unwrap().len() <= text.len());
+        }
     }
 
     #[test]
