@@ -277,6 +277,21 @@ pub fn primary_selection() -> Option<String> {
     quick_output(command, Duration::from_millis(300))
 }
 
+/// X server time at which the current PRIMARY owner took the selection.
+/// X11 only; `None` when the owner does not report one.
+pub fn primary_selection_time() -> Option<u32> {
+    if !x_display_available() || !command_exists("xclip") {
+        return None;
+    }
+    let mut command = Command::new("xclip");
+    command.args(["-o", "-selection", "primary", "-t", "TIMESTAMP"]);
+    quick_output(command, Duration::from_millis(300))?
+        .trim()
+        .parse()
+        .ok()
+        .filter(|&time| time != 0)
+}
+
 /// The window's class name (for example `firefox`, `code`), tidied for display.
 fn window_class_name(window_id: &str) -> Option<String> {
     let output = Command::new("xdotool")

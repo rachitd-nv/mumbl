@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::Receiver,
     },
     thread,
@@ -65,6 +65,9 @@ pub(crate) struct Shared {
     /// A recording was started by holding the dash; the X11 input thread stops
     /// it when the left button is released anywhere on screen.
     pub(crate) mouse_release_pending: AtomicBool,
+    /// X server time of the last click or plain keystroke, which clears or
+    /// replaces a highlight; 0 when the X11 input thread is not running.
+    pub(crate) last_deselect_input: AtomicU32,
     pub(crate) show_settings_requested: AtomicBool,
     /// The selected transform is rewriting highlighted text.
     pub(crate) selection_busy: AtomicBool,
@@ -113,6 +116,7 @@ impl Shared {
             model_installing: AtomicBool::new(false),
             push_to_talk_ready: AtomicBool::new(false),
             mouse_release_pending: AtomicBool::new(false),
+            last_deselect_input: AtomicU32::new(0),
             show_settings_requested: AtomicBool::new(false),
             selection_busy: AtomicBool::new(false),
             selection_note: Mutex::new(None),
