@@ -77,8 +77,9 @@ fn main() -> Result<()> {
     // compute buffers, so doing that per request added a fixed cost to every
     // dictation. `whisper_full` resets the state's results on each call.
     let state = ctx.create_state().context("create Whisper state")?;
+    // On a 24-core 285K, 8→16 threads cut CPU latency 27%; 24 added nothing but tail stalls.
     let threads = std::thread::available_parallelism()
-        .map(|count| count.get().clamp(2, 8) as i32)
+        .map(|count| count.get().clamp(2, 16) as i32)
         .unwrap_or(4);
     let vad = mumbl_asr::installed_vad_model().and_then(|path| {
         let mut vad_params = WhisperVadContextParams::default();
@@ -304,10 +305,8 @@ fn transcribe(engine: &mut Engine, request: &WorkerRequest) -> Result<String> {
         },
         None => (&audio[..], 0),
     };
-    let mut params = FullParams::new(SamplingStrategy::BeamSearch {
-        beam_size: 5,
-        patience: -1.0,
-    });
+    // best_of only applies to temperature fallback; 5 matches whisper.cpp's default.
+    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 5 });
     params.set_n_threads(engine.threads);
     params.set_print_progress(false);
     params.set_print_realtime(false);
