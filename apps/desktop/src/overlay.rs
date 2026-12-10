@@ -19,6 +19,9 @@ pub(crate) const HISTORY_PAGE: usize = 30;
 /// How long a real failure stays on screen before the overlay returns to idle.
 pub(crate) const ERROR_DISPLAY_SECS: f32 = 3.0;
 
+/// Duration of the finished Processing pill collapsing into the idle dash.
+const PROCESSING_EXIT_SECS: f32 = 0.22;
+
 pub(crate) struct MumblApp {
     pub(crate) shared: Arc<Shared>,
     pub(crate) replacement_from: String,
@@ -59,6 +62,8 @@ pub(crate) struct MumblApp {
     pub(crate) overlay_mode: OverlayMode,
     /// When `overlay_mode` last changed; drives its entrance animation.
     pub(crate) mode_since: Instant,
+    /// When a finished Processing pill began collapsing into the idle dash.
+    pub(crate) processing_exit: Option<Instant>,
     pub(crate) error_shown_at: Option<Instant>,
     pub(crate) wave: WaveAnimation,
     pub(crate) meter: LevelMeter,
@@ -377,11 +382,25 @@ impl eframe::App for MumblApp {
         }
         // Keep the larger recording window around until the waveform has fully
         // collapsed back into the dash, so the exit morph has room to play.
+        let collapsing = target_mode == OverlayMode::Idle
+            && self.overlay_mode == OverlayMode::Processing
+            && self
+                .processing_exit
+                .get_or_insert_with(Instant::now)
+                .elapsed()
+                .as_secs_f32()
+                < PROCESSING_EXIT_SECS;
+        if !collapsing {
+            self.processing_exit = None;
+        }
         let mode = if target_mode == OverlayMode::Idle
             && self.overlay_mode == OverlayMode::Recording
             && wave_progress > 0.01
         {
             OverlayMode::Recording
+        } else if collapsing {
+            ctx.request_repaint();
+            OverlayMode::Processing
         } else {
             target_mode
         };
@@ -470,14 +489,7 @@ impl MumblApp {
         let painter = ui.painter();
         match self.overlay_mode {
             OverlayMode::Idle => {
-                let ready = self.shared.push_to_talk_ready.load(Ordering::SeqCst);
-                let expected_wayland_limit =
-                    std::env::var("XDG_SESSION_TYPE").ok().as_deref() == Some("wayland");
-                let color = if ready || expected_wayland_limit {
-                    egui::Color32::from_rgba_unmultiplied(196, 201, 210, 210)
-                } else {
-                    egui::Color32::from_rgb(235, 91, 91)
-                };
+                let color = self.idle_dash_color();
                 let dash = egui::Rect::from_center_size(rect.center(), egui::vec2(36.0, 5.0));
                 painter.rect_filled(dash, egui::CornerRadius::same(3), color);
                 if response.hovered() {
@@ -536,16 +548,26 @@ impl MumblApp {
             }
             OverlayMode::Processing => {
                 let enter = emath::easing::cubic_out((self.mode_age() / 0.18).min(1.0));
-                let pill = egui::Rect::from_center_size(
-                    rect.center(),
-                    visual.shrink(2.0).size() * emath::lerp(0.9..=1.0, enter),
-                );
+                // Once the work is done the pill shrinks into the idle dash,
+                // taking on its colour, so the two read as one object.
+                let exit = self.processing_exit.map_or(0.0, |since| {
+                    emath::easing::cubic_in_out(
+                        (since.elapsed().as_secs_f32() / PROCESSING_EXIT_SECS).min(1.0),
+                    )
+                });
+                let full = visual.shrink(2.0).size() * emath::lerp(0.9..=1.0, enter);
+                let size = full + (egui::vec2(36.0, 5.0) - full) * exit;
+                let pill = egui::Rect::from_center_size(rect.center(), size);
+                let radius = (size.y / 2.0).min(20.0) as u8;
                 painter.rect_filled(
                     pill,
-                    egui::CornerRadius::same(20),
-                    crate::hover::PILL.gamma_multiply(enter),
+                    egui::CornerRadius::same(radius),
+                    crate::hover::PILL
+                        .lerp_to_gamma(self.idle_dash_color(), exit)
+                        .gamma_multiply(enter),
                 );
-                Self::paint_pill_border(painter, pill, 20, enter);
+                Self::paint_pill_border(painter, pill, radius, enter * (1.0 - exit));
+                let enter = enter * (1.0 - (exit * 2.0).min(1.0));
                 let time = ui.input(|input| input.time) as f32;
                 for index in 0..3 {
                     let lift = processing_dot_lift(time, index);
@@ -582,6 +604,17 @@ impl MumblApp {
                 let text = note.map_or_else(String::new, |n| n.text);
                 self.paint_alert(ui, rect, visual, &text, failed, remaining);
             }
+        }
+    }
+
+    fn idle_dash_color(&self) -> egui::Color32 {
+        let ready = self.shared.push_to_talk_ready.load(Ordering::SeqCst);
+        let expected_wayland_limit =
+            std::env::var("XDG_SESSION_TYPE").ok().as_deref() == Some("wayland");
+        if ready || expected_wayland_limit {
+            egui::Color32::from_rgba_unmultiplied(196, 201, 210, 210)
+        } else {
+            egui::Color32::from_rgb(235, 91, 91)
         }
     }
 
@@ -721,7 +754,7 @@ impl MumblApp {
         // lengthens as the ribbon thickens so loud frames end in a lens, not
         // a blunt cut.
         let taper_length = 5.0 + 10.0 * energy;
-        let steps = (band_width / 1.5).ceil().max(8.0) as usize;
+        let steps = (band_width / 0.75).ceil().max(8.0) as usize;
         let phase = self.meter.phase();
         // Builds the ribbon outline. `phase_offset` shifts the drift so a
         // second layer moves out of step; `scale` thickens the whole shape.
@@ -778,26 +811,21 @@ impl MumblApp {
         let clip_color = egui::Color32::from_rgb(255, 176, 46);
         let clipping = self.meter.clipping();
 
-        // Filled ribbon: one quad per step between the top and bottom edges.
+        let feather = 1.0 / painter.pixels_per_point();
         let fill = |top: &[egui::Pos2], bottom: &[egui::Pos2], base_color: egui::Color32| {
-            let mut mesh = egui::Mesh::default();
-            for (index, (a, b)) in top.iter().zip(bottom).enumerate() {
-                let color = if clipping {
-                    let u = index as f32 / steps as f32;
-                    let toward_tip = ((u - 0.5).abs() * 2.0).powi(2);
-                    base_color.lerp_to_gamma(clip_color, toward_tip * t)
-                } else {
-                    base_color
-                };
-                mesh.colored_vertex(*a, color.gamma_multiply(opacity));
-                mesh.colored_vertex(*b, color.gamma_multiply(opacity));
-            }
-            for index in 0..steps as u32 {
-                let base = index * 2;
-                mesh.add_triangle(base, base + 1, base + 2);
-                mesh.add_triangle(base + 1, base + 3, base + 2);
-            }
-            egui::Shape::mesh(mesh)
+            let colors: Vec<egui::Color32> = (0..top.len())
+                .map(|index| {
+                    let color = if clipping {
+                        let u = index as f32 / steps as f32;
+                        let toward_tip = ((u - 0.5).abs() * 2.0).powi(2);
+                        base_color.lerp_to_gamma(clip_color, toward_tip * t)
+                    } else {
+                        base_color
+                    };
+                    color.gamma_multiply(opacity)
+                })
+                .collect();
+            egui::Shape::mesh(feathered_ribbon(top, bottom, &colors, feather))
         };
 
         // A translucent echo behind the ribbon, thicker and drifting out of
@@ -943,6 +971,57 @@ pub(crate) fn alert_shake(age: f32) -> f32 {
     3.5 * (t * std::f32::consts::TAU * 3.0).sin() * (1.0 - t).powi(2)
 }
 
+/// A filled ribbon between `top` and `bottom` (same length, left to right)
+/// whose edges fade to transparent over `feather` points. egui anti-aliases
+/// the shapes it tessellates, but not a raw mesh, which otherwise shows
+/// stair-stepped edges.
+pub(crate) fn feathered_ribbon(
+    top: &[egui::Pos2],
+    bottom: &[egui::Pos2],
+    colors: &[egui::Color32],
+    feather: f32,
+) -> egui::Mesh {
+    let mut mesh = egui::Mesh::default();
+    let last = top.len().saturating_sub(1);
+    for index in 0..top.len() {
+        let (before, after) = (index.saturating_sub(1), (index + 1).min(last));
+        // Each edge's outward normal; a flat edge gives straight up or down.
+        let outward = |edge: &[egui::Pos2], sign: f32| {
+            let along = edge[after] - edge[before];
+            let normal = egui::vec2(along.y, -along.x).normalized() * sign;
+            if normal.is_finite() {
+                normal
+            } else {
+                egui::vec2(0.0, -sign)
+            }
+        };
+        let (up, down) = (outward(top, 1.0), outward(bottom, -1.0));
+        // Pull the solid core in by half the feather, but never past the
+        // centre line, so thin tapered tips do not fold over.
+        let half_thickness = (bottom[index].y - top[index].y).max(0.0) / 2.0;
+        let inset = (feather / 2.0).min(half_thickness);
+        let color = colors[index];
+        mesh.colored_vertex(
+            top[index] + up * (feather / 2.0),
+            egui::Color32::TRANSPARENT,
+        );
+        mesh.colored_vertex(top[index] - up * inset, color);
+        mesh.colored_vertex(bottom[index] - down * inset, color);
+        mesh.colored_vertex(
+            bottom[index] + down * (feather / 2.0),
+            egui::Color32::TRANSPARENT,
+        );
+    }
+    for index in 0..last as u32 {
+        let (a, b) = (index * 4, index * 4 + 4);
+        for edge in 0..3 {
+            mesh.add_triangle(a + edge, a + edge + 1, b + edge);
+            mesh.add_triangle(a + edge + 1, b + edge + 1, b + edge);
+        }
+    }
+    mesh
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -960,6 +1039,38 @@ mod tests {
         assert_eq!(processing_dot_lift(0.25, 2), 0.0);
         // A shared pause closes every cycle.
         assert!((0..3).all(|index| processing_dot_lift(1.15, index) == 0.0));
+    }
+
+    #[test]
+    fn ribbon_edges_fade_out_around_a_solid_core() {
+        let top = [
+            egui::pos2(0.0, 10.0),
+            egui::pos2(5.0, 6.0),
+            egui::pos2(10.0, 10.0),
+        ];
+        let bottom = [
+            egui::pos2(0.0, 10.0),
+            egui::pos2(5.0, 14.0),
+            egui::pos2(10.0, 10.0),
+        ];
+        let solid = egui::Color32::WHITE;
+        let mesh = feathered_ribbon(&top, &bottom, &[solid; 3], 1.0);
+        assert_eq!(mesh.vertices.len(), 12);
+        assert_eq!(mesh.indices.len(), 2 * 6 * 3);
+        assert!(
+            mesh.indices
+                .iter()
+                .all(|&index| (index as usize) < mesh.vertices.len())
+        );
+        let middle = &mesh.vertices[4..8];
+        // Outer rows are transparent and outside the edges; the core is solid and inside.
+        assert_eq!(middle[0].color, egui::Color32::TRANSPARENT);
+        assert_eq!(middle[3].color, egui::Color32::TRANSPARENT);
+        assert!(middle[0].pos.y < 6.0 && middle[1].pos.y > 6.0);
+        assert!(middle[3].pos.y > 14.0 && middle[2].pos.y < 14.0);
+        assert_eq!(middle[1].color, solid);
+        // A zero-thickness tip keeps its core on the centre line.
+        assert_eq!(mesh.vertices[1].pos, mesh.vertices[2].pos);
     }
 
     #[test]
