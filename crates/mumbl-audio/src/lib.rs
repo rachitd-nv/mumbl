@@ -88,6 +88,7 @@ pub struct Recorder {
     started: Instant,
     level: Arc<AtomicU32>,
     loudness: Arc<AtomicU32>,
+    heard_speech: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     segmenter: Option<JoinHandle<()>>,
     chunks: Option<Receiver<Chunk>>,
@@ -137,17 +138,21 @@ impl Recorder {
             .context("start microphone capture")?;
         let level = Arc::new(AtomicU32::new(0));
         let loudness = Arc::new(AtomicU32::new(0));
+        let heard_speech = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = mpsc::channel();
         let thread_path = raw_path.clone();
         let thread_level = level.clone();
         let thread_loudness = loudness.clone();
+        let thread_heard = heard_speech.clone();
         let thread_stop = stop.clone();
         let handle = thread::Builder::new()
             .name("mumbl-segmenter".into())
             .spawn(move || {
-                Segmenter::new(segmenter, sender, thread_level, thread_loudness)
-                    .run(&thread_path, &thread_stop);
+                let mut segmenter =
+                    Segmenter::new(segmenter, sender, thread_level, thread_loudness);
+                segmenter.heard_speech = thread_heard;
+                segmenter.run(&thread_path, &thread_stop);
             })
             .context("start audio segmenter")?;
         Ok(Self {
@@ -156,6 +161,7 @@ impl Recorder {
             started: Instant::now(),
             level,
             loudness,
+            heard_speech,
             stop,
             segmenter: Some(handle),
             chunks: Some(receiver),
@@ -182,6 +188,12 @@ impl Recorder {
     /// on-screen meter should draw.
     pub fn loudness(&self) -> f32 {
         f32::from_bits(self.loudness.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+    }
+
+    /// Whether the energy detector has seen speech-level audio past the
+    /// start-up burst. A take without it is almost certainly silence.
+    pub fn heard_speech(&self) -> bool {
+        self.heard_speech.load(Ordering::Relaxed)
     }
 
     /// The stream of committed chunks. The channel closes after the final chunk
@@ -268,6 +280,7 @@ struct Segmenter {
     last_speech_end: Option<u64>,
     silence_run_ms: i64,
     speech_ms: i64,
+    heard_speech: Arc<AtomicBool>,
 }
 
 const FRAME_MS: i64 = 20;
@@ -302,6 +315,7 @@ impl Segmenter {
             last_speech_end: None,
             silence_run_ms: 0,
             speech_ms: 0,
+            heard_speech: Arc::default(),
         }
     }
 
@@ -406,6 +420,9 @@ impl Segmenter {
             rms > speech_on
         };
         if is_speech {
+            if frame_start >= METER_WARMUP_BYTES {
+                self.heard_speech.store(true, Ordering::Relaxed);
+            }
             self.in_speech = true;
             self.silence_run_ms = 0;
             self.speech_ms += FRAME_MS;
@@ -730,6 +747,25 @@ mod tests {
         segmenter.emit_tail();
         drop(segmenter);
         receiver.iter().collect()
+    }
+
+    #[test]
+    fn heard_speech_ignores_silence_and_the_start_up_burst() {
+        let heard = |audio: Vec<u8>| {
+            let mut segmenter = Segmenter::new(
+                SegmenterConfig::streaming(true),
+                mpsc::channel().0,
+                Arc::default(),
+                Arc::default(),
+            );
+            for frame in audio.chunks_exact(FRAME_BYTES) {
+                segmenter.process_frame(frame);
+            }
+            segmenter.heard_speech.load(Ordering::Relaxed)
+        };
+        assert!(!heard(tone(2000, 0.0)));
+        assert!(!heard([tone(100, 0.5), tone(1900, 0.0)].concat()));
+        assert!(heard([tone(300, 0.0), tone(500, 0.4)].concat()));
     }
 
     #[test]
