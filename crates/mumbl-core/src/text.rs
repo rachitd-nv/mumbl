@@ -1259,11 +1259,21 @@ fn corrections(ts: Vec<Token>) -> Vec<Token> {
                     .iter()
                     .find(|t| t.kind != Kind::Space)
                     .is_none_or(|t| t.kind != Kind::Word);
-                // A lone "one" is a pronoun unless it ends the phrase: "five, no
-                // one came", "two, actually one of them", "no one" are not corrections.
+                // A lone "one" is a pronoun unless it ends the sentence or takes
+                // am/pm: "five, no one came", "actually one, sadly, never" and
+                // "no one" are not corrections. Wrongly skipping beats deleting words.
+                let ends_value = ts[end2..]
+                    .iter()
+                    .find(|t| t.kind != Kind::Space)
+                    .is_none_or(|t| {
+                        matches!(
+                            t.text.to_ascii_lowercase().as_str(),
+                            "." | "!" | "?" | "am" | "pm"
+                        )
+                    });
                 if end2 == k + 1
                     && ts[k].text.eq_ignore_ascii_case("one")
-                    && (!bare
+                    && (!ends_value
                         || ts[marker_end - 1].text.eq_ignore_ascii_case("no")
                             && ts[marker_end..k].iter().all(|t| t.kind == Kind::Space))
                 {
@@ -1718,6 +1728,11 @@ mod tests {
                 "We ordered 2 lunches, actually 1 never arrived.",
             ),
             ("I need one more screw", "I need 1 more screw."),
+            ("at two, sorry, one pm", "At 1pm."),
+            (
+                "We ordered two lunches, actually one, sadly, never arrived.",
+                "We ordered 2 lunches, actually 1, sadly, never arrived.",
+            ),
             ("meet at ten, no ten thirty", "Meet at 10:30."),
             (
                 "hello period I hate this scratch that I love this",
