@@ -103,8 +103,9 @@ so the local model sees all of the text. On X11 some apps keep their last
 highlight after you click away, so highlight the text right before pressing
 <kbd>Super</kbd>+<kbd>R</kbd>. Reading the selection needs `xclip` on X11 or
 `wl-paste` on Wayland, and the clipboard is overwritten with the result.
-Starting a dictation while a transform runs cancels the paste. Terminals do not
-paste with Ctrl+V, so the highlighted text is not replaced there.
+Starting a dictation while a transform runs cancels the paste. In terminals the
+paste uses Ctrl+Shift+V, which inserts at the cursor instead of replacing the
+highlighted text.
 
 ## Add the GNOME shortcut
 
@@ -162,7 +163,7 @@ must be running.
 
 **Automatic mode** copies the transcript and sends a paste shortcut to the application focused at delivery time. Test it in a disposable text editor first. Mumbl reports a paste attempt because arbitrary applications do not acknowledge receipt. Check the target field; if the text is missing, copy it from Overview and paste manually.
 
-Terminals should use manual mode. Review multiline text before pasting it into a shell.
+On X11, Mumbl recognises common terminals (GNOME Terminal, Ptyxis, Console, Konsole, kitty, Alacritty, Ghostty, WezTerm, xterm and others) and pastes there with Ctrl+Shift+V instead of Ctrl+V. Wayland does not report the focused app, so use manual mode for terminals there. Review multiline text before it reaches a shell: a line break can run a command in shells without bracketed paste.
 
 ## Save an audio snippet
 

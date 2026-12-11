@@ -298,12 +298,15 @@ fn window_class_name(window_id: &str) -> Option<String> {
         .args(["getwindowclassname", window_id])
         .output()
         .ok()?;
-    let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    app_name_from_class(String::from_utf8_lossy(&output.stdout).trim())
+}
+
+fn app_name_from_class(raw: &str) -> Option<String> {
     if raw.is_empty() {
         return None;
     }
     // Classes look like "firefox", "Code", "org.gnome.Nautilus", "google-chrome".
-    let last = raw.rsplit('.').next().unwrap_or(&raw);
+    let last = raw.rsplit('.').next().unwrap_or(raw);
     let words: Vec<String> = last
         .split(['-', '_'])
         .filter(|part| !part.is_empty())
@@ -379,6 +382,39 @@ pub fn deliver_text_to(text: &str, target: Option<&FocusTarget>) -> Result<Deliv
     deliver_text_to_checked(text, target, || true)
 }
 
+/// Terminals paste with Ctrl+Shift+V; Ctrl+V there is readline's quoted-insert.
+/// `app` is the name `focused_window` reports, so this only applies on X11.
+fn is_terminal(app: &str) -> bool {
+    let app = app.to_ascii_lowercase();
+    app.contains("terminal")
+        || app.ends_with("term")
+        || [
+            "alacritty",
+            "console",
+            "foot",
+            "ghostty",
+            "guake",
+            "kitty",
+            "konsole",
+            "ptyxis",
+            "rio",
+            "terminator",
+            "terminology",
+            "tilda",
+            "tilix",
+            "urxvt",
+            "yakuake",
+        ]
+        .contains(&app.as_str())
+}
+
+fn paste_keys(target: Option<&FocusTarget>) -> &'static str {
+    let terminal = target
+        .and_then(|target| target.app_name.as_deref())
+        .is_some_and(is_terminal);
+    if terminal { "ctrl+shift+v" } else { "ctrl+v" }
+}
+
 /// The caller checks its session before clipboard and keyboard side effects.
 pub fn deliver_text_to_checked(
     text: &str,
@@ -388,6 +424,7 @@ pub fn deliver_text_to_checked(
     let session = env::var("XDG_SESSION_TYPE").unwrap_or_default();
     let x11 = session == "x11" && command_exists("xdotool");
     let wayland = session == "wayland" && command_exists("wtype");
+    let keys = paste_keys(target);
     deliver_with_steps(
         text,
         if x11 { target } else { None },
@@ -403,12 +440,24 @@ pub fn deliver_text_to_checked(
         || {
             if x11 {
                 Ok(Command::new("xdotool")
-                    .args(["key", "--clearmodifiers", "ctrl+v"])
+                    .args(["key", "--clearmodifiers", keys])
                     .status()?
                     .success())
             } else if wayland {
+                // Wayland reports no focused app, so this is always Ctrl+V today.
+                let shift = keys.contains("shift");
+                let (press, release) = if shift {
+                    (
+                        &["-M", "ctrl", "-M", "shift"][..],
+                        &["-m", "shift", "-m", "ctrl"][..],
+                    )
+                } else {
+                    (&["-M", "ctrl"][..], &["-m", "ctrl"][..])
+                };
                 Ok(Command::new("wtype")
-                    .args(["-M", "ctrl", "v", "-m", "ctrl"])
+                    .args(press)
+                    .arg("v")
+                    .args(release)
                     .status()?
                     .success())
             } else {
@@ -605,6 +654,42 @@ mod tests {
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
         let error = copy_with_command(helper.to_str().unwrap(), "hello").unwrap_err();
         assert!(error.to_string().contains("clipboard-denied"));
+    }
+
+    #[test]
+    fn terminals_paste_with_ctrl_shift_v() {
+        let keys = |class: &str| {
+            paste_keys(Some(&FocusTarget {
+                window_id: "1".into(),
+                app_name: app_name_from_class(class),
+            }))
+        };
+        // Real WM_CLASS values, as `xdotool getwindowclassname` reports them.
+        for class in [
+            "gnome-terminal-server",
+            "org.gnome.Ptyxis",
+            "org.gnome.Console",
+            "konsole",
+            "kitty",
+            "Alacritty",
+            "com.mitchellh.ghostty",
+            "XTerm",
+            "org.wezfurlong.wezterm",
+            "xfce4-terminal",
+            "Tilix",
+        ] {
+            assert_eq!(keys(class), "ctrl+shift+v", "{class}");
+        }
+        for class in [
+            "firefox",
+            "Code",
+            "org.gnome.TextEditor",
+            "libreoffice-writer",
+            "Slack",
+        ] {
+            assert_eq!(keys(class), "ctrl+v", "{class}");
+        }
+        assert_eq!(paste_keys(None), "ctrl+v");
     }
 
     #[test]
