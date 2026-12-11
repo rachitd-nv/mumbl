@@ -293,12 +293,28 @@ pub fn primary_selection_time() -> Option<u32> {
 }
 
 /// The window's class name (for example `firefox`, `code`), tidied for display.
+/// xdotool 3.20160805 (Debian, Ubuntu) lacks `getwindowclassname`, so fall
+/// back to the class half of `xprop`'s `WM_CLASS`.
 fn window_class_name(window_id: &str) -> Option<String> {
-    let output = Command::new("xdotool")
-        .args(["getwindowclassname", window_id])
-        .output()
-        .ok()?;
-    app_name_from_class(String::from_utf8_lossy(&output.stdout).trim())
+    let run = |program: &str, args: &[&str]| {
+        Command::new(program)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    };
+    run("xdotool", &["getwindowclassname", window_id])
+        .and_then(|class| app_name_from_class(&class))
+        .or_else(|| {
+            run("xprop", &["-id", window_id, "WM_CLASS"])
+                .and_then(|out| class_from_xprop(&out).and_then(app_name_from_class))
+        })
+}
+
+/// `WM_CLASS(STRING) = "gnome-terminal-server", "Gnome-terminal"` → `Gnome-terminal`.
+fn class_from_xprop(output: &str) -> Option<&str> {
+    output.split('"').nth(3)
 }
 
 fn app_name_from_class(raw: &str) -> Option<String> {
@@ -382,37 +398,46 @@ pub fn deliver_text_to(text: &str, target: Option<&FocusTarget>) -> Result<Deliv
     deliver_text_to_checked(text, target, || true)
 }
 
-/// Terminals paste with Ctrl+Shift+V; Ctrl+V there is readline's quoted-insert.
-/// `app` is the name `focused_window` reports, so this only applies on X11.
-fn is_terminal(app: &str) -> bool {
-    let app = app.to_ascii_lowercase();
-    app.contains("terminal")
-        || app.ends_with("term")
-        || [
-            "alacritty",
-            "console",
-            "foot",
-            "ghostty",
-            "guake",
-            "kitty",
-            "konsole",
-            "ptyxis",
-            "rio",
-            "terminator",
-            "terminology",
-            "tilda",
-            "tilix",
-            "urxvt",
-            "yakuake",
-        ]
-        .contains(&app.as_str())
-}
-
-fn paste_keys(target: Option<&FocusTarget>) -> &'static str {
-    let terminal = target
+/// Whether the target is a terminal that pastes the clipboard with
+/// Ctrl+Shift+V (Ctrl+V there is readline's quoted-insert). Exact names only,
+/// as `app_name_from_class` reports them: xterm and urxvt use other chords.
+/// Only X11 reports a focused app, so this is always false on Wayland.
+pub fn is_terminal(target: Option<&FocusTarget>) -> bool {
+    target
         .and_then(|target| target.app_name.as_deref())
-        .is_some_and(is_terminal);
-    if terminal { "ctrl+shift+v" } else { "ctrl+v" }
+        .is_some_and(|app| {
+            let app: String = app.chars().filter(|c| *c != ' ').collect();
+            [
+                "alacritty",
+                "blackbox",
+                "console",
+                "foot",
+                "footclient",
+                "ghostty",
+                "gnometerminal",
+                "gnometerminalserver",
+                "guake",
+                "kgx",
+                "kitty",
+                "konsole",
+                "lxterminal",
+                "mateterminal",
+                "ptyxis",
+                "qterminal",
+                "sakura",
+                "st256color",
+                "tabby",
+                "terminator",
+                "terminology",
+                "tilix",
+                "warp",
+                "wezterm",
+                "xfce4terminal",
+                "yakuake",
+            ]
+            .iter()
+            .any(|name| app.eq_ignore_ascii_case(name))
+        })
 }
 
 /// The caller checks its session before clipboard and keyboard side effects.
@@ -424,7 +449,14 @@ pub fn deliver_text_to_checked(
     let session = env::var("XDG_SESSION_TYPE").unwrap_or_default();
     let x11 = session == "x11" && command_exists("xdotool");
     let wayland = session == "wayland" && command_exists("wtype");
-    let keys = paste_keys(target);
+    let terminal = is_terminal(target);
+    let keys = if terminal { "ctrl+shift+v" } else { "ctrl+v" };
+    // A trailing line break would press Enter in a shell and run the line.
+    let text = if terminal {
+        text.trim_end_matches(['\n', '\r'])
+    } else {
+        text
+    };
     deliver_with_steps(
         text,
         if x11 { target } else { None },
@@ -444,20 +476,8 @@ pub fn deliver_text_to_checked(
                     .status()?
                     .success())
             } else if wayland {
-                // Wayland reports no focused app, so this is always Ctrl+V today.
-                let shift = keys.contains("shift");
-                let (press, release) = if shift {
-                    (
-                        &["-M", "ctrl", "-M", "shift"][..],
-                        &["-m", "shift", "-m", "ctrl"][..],
-                    )
-                } else {
-                    (&["-M", "ctrl"][..], &["-m", "ctrl"][..])
-                };
                 Ok(Command::new("wtype")
-                    .args(press)
-                    .arg("v")
-                    .args(release)
+                    .args(["-M", "ctrl", "v", "-m", "ctrl"])
                     .status()?
                     .success())
             } else {
@@ -658,14 +678,15 @@ mod tests {
 
     #[test]
     fn terminals_paste_with_ctrl_shift_v() {
-        let keys = |class: &str| {
-            paste_keys(Some(&FocusTarget {
+        let terminal = |class: &str| {
+            is_terminal(Some(&FocusTarget {
                 window_id: "1".into(),
                 app_name: app_name_from_class(class),
             }))
         };
-        // Real WM_CLASS values, as `xdotool getwindowclassname` reports them.
+        // WM_CLASS class halves, as getwindowclassname or xprop report them.
         for class in [
+            "Gnome-terminal",
             "gnome-terminal-server",
             "org.gnome.Ptyxis",
             "org.gnome.Console",
@@ -673,23 +694,33 @@ mod tests {
             "kitty",
             "Alacritty",
             "com.mitchellh.ghostty",
-            "XTerm",
             "org.wezfurlong.wezterm",
             "xfce4-terminal",
             "Tilix",
+            "st-256color",
+            "kgx",
         ] {
-            assert_eq!(keys(class), "ctrl+shift+v", "{class}");
+            assert!(terminal(class), "{class}");
         }
+        // xterm and urxvt don't bind Ctrl+Shift+V; non-terminals must keep Ctrl+V.
         for class in [
+            "XTerm",
+            "URxvt",
             "firefox",
+            "firefox-terminal",
             "Code",
             "org.gnome.TextEditor",
             "libreoffice-writer",
             "Slack",
         ] {
-            assert_eq!(keys(class), "ctrl+v", "{class}");
+            assert!(!terminal(class), "{class}");
         }
-        assert_eq!(paste_keys(None), "ctrl+v");
+        assert!(!is_terminal(None));
+        assert_eq!(
+            class_from_xprop(r#"WM_CLASS(STRING) = "gnome-terminal-server", "Gnome-terminal""#),
+            Some("Gnome-terminal")
+        );
+        assert_eq!(class_from_xprop("WM_CLASS:  not found."), None);
     }
 
     #[test]
