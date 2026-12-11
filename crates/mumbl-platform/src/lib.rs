@@ -440,6 +440,17 @@ pub fn is_terminal(target: Option<&FocusTarget>) -> bool {
         })
 }
 
+/// The X11 paste chord, or None to leave the text on the clipboard. Multi-line
+/// text never goes to a terminal automatically: shells without bracketed paste
+/// would run each line before the user could review it.
+fn x11_paste_keys(terminal: bool, text: &str) -> Option<&'static str> {
+    match (terminal, text.contains('\n')) {
+        (false, _) => Some("ctrl+v"),
+        (true, false) => Some("ctrl+shift+v"),
+        (true, true) => None,
+    }
+}
+
 /// The caller checks its session before clipboard and keyboard side effects.
 pub fn deliver_text_to_checked(
     text: &str,
@@ -450,13 +461,13 @@ pub fn deliver_text_to_checked(
     let x11 = session == "x11" && command_exists("xdotool");
     let wayland = session == "wayland" && command_exists("wtype");
     let terminal = is_terminal(target);
-    let keys = if terminal { "ctrl+shift+v" } else { "ctrl+v" };
     // A trailing line break would press Enter in a shell and run the line.
     let text = if terminal {
         text.trim_end_matches(['\n', '\r'])
     } else {
         text
     };
+    let keys = x11_paste_keys(terminal, text);
     deliver_with_steps(
         text,
         if x11 { target } else { None },
@@ -471,6 +482,7 @@ pub fn deliver_text_to_checked(
         },
         || {
             if x11 {
+                let Some(keys) = keys else { return Ok(false) };
                 Ok(Command::new("xdotool")
                     .args(["key", "--clearmodifiers", keys])
                     .status()?
@@ -721,6 +733,9 @@ mod tests {
             Some("Gnome-terminal")
         );
         assert_eq!(class_from_xprop("WM_CLASS:  not found."), None);
+        assert_eq!(x11_paste_keys(false, "a\nb"), Some("ctrl+v"));
+        assert_eq!(x11_paste_keys(true, "ls -la"), Some("ctrl+shift+v"));
+        assert_eq!(x11_paste_keys(true, "rm -rf build\nls"), None);
     }
 
     #[test]

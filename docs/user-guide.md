@@ -162,7 +162,7 @@ must be running.
 
 **Automatic mode** copies the transcript and sends a paste shortcut to the application focused at delivery time. Test it in a disposable text editor first. Mumbl reports a paste attempt because arbitrary applications do not acknowledge receipt. Check the target field; if the text is missing, copy it from Overview and paste manually.
 
-On X11, Mumbl recognises common terminals (GNOME Terminal, Ptyxis, Console, Konsole, kitty, Alacritty, Ghostty, WezTerm, Tilix, st and others) and pastes there with Ctrl+Shift+V instead of Ctrl+V. xterm and urxvt use other paste keys, and Wayland does not report the focused app, so use manual mode there. Review multiline text before it reaches a shell: a line break can run a command in shells without bracketed paste.
+On X11, Mumbl recognises common terminals (GNOME Terminal, Ptyxis, Console, Konsole, kitty, Alacritty, Ghostty, WezTerm, Tilix, st and others) and pastes there with Ctrl+Shift+V instead of Ctrl+V. xterm and urxvt use other paste keys, and Wayland does not report the focused app, so use manual mode there. A trailing line break is dropped, and text with several lines is only copied, so a dictation never runs a command before you have read it.
 
 ## Save an audio snippet
 
