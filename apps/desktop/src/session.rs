@@ -550,20 +550,22 @@ impl Shared {
         app: Option<String>,
         keep_at_start: bool,
     ) {
+        let mut history = lock(&self.history);
+        let keep_on_disk = keep_at_start && lock(&self.config).keep_history;
         let entry = crate::history::HistoryEntry {
             at: crate::history::now_ms(),
             text: transcript.cleaned.trim().to_owned(),
             raw: transcript.raw.trim().to_owned(),
             app,
+            memory_only: !keep_on_disk,
         };
-        let mut history = lock(&self.history);
         history.push(entry.clone());
         let trimmed = history.len() > crate::history::MAX_ENTRIES;
         if trimmed {
             let excess = history.len() - crate::history::MAX_ENTRIES;
             history.drain(..excess);
         }
-        if keep_at_start && lock(&self.config).keep_history {
+        if keep_on_disk {
             let saved = if trimmed {
                 crate::history::rewrite_to(&self.history_path, &history)
             } else {
@@ -728,6 +730,36 @@ mod tests {
         shared.remember(&transcript(4), None, true);
         assert!(!path.exists());
         assert_eq!(lock(&shared.history).len(), 1);
+    }
+
+    #[test]
+    fn trimming_history_keeps_opted_out_transcripts_in_memory_only() {
+        use crate::history::{HistoryEntry, MAX_ENTRIES};
+
+        for (keep_at_start, keep_at_completion) in [(false, false), (false, true), (true, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("history.jsonl");
+            let shared = isolated_shared(path.clone());
+            lock(&shared.config).keep_history = keep_at_completion;
+            shared.remember(&transcript(1), None, keep_at_start);
+            shared.remember(&transcript(2), None, keep_at_start);
+
+            lock(&shared.config).keep_history = true;
+            for id in 3..=MAX_ENTRIES as u64 + 1 {
+                shared.remember(&transcript(id), None, true);
+            }
+
+            let history = lock(&shared.history);
+            assert_eq!(history.len(), MAX_ENTRIES);
+            assert_eq!(history[0].text, "clean 2");
+            let saved: Vec<HistoryEntry> = fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(saved.len(), MAX_ENTRIES - 1);
+            assert_eq!(saved, history[1..]);
+        }
     }
 
     #[test]
