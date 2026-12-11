@@ -91,13 +91,13 @@ fn scan(input: &str) -> Vec<Token> {
             '\'' => Some('\''),
             _ => None,
         };
-        if let Some(close) = closing {
-            if let Some(end) = rest[c.len_utf8()..].find(close) {
-                let len = c.len_utf8() + end + close.len_utf8();
-                out.push(token(&rest[..len], Kind::Literal));
-                at += len;
-                continue;
-            }
+        if let Some(close) = closing
+            && let Some(end) = rest[c.len_utf8()..].find(close)
+        {
+            let len = c.len_utf8() + end + close.len_utf8();
+            out.push(token(&rest[..len], Kind::Literal));
+            at += len;
+            continue;
         }
         let kind = if c == '\n' || c == '\r' {
             Kind::Break
@@ -620,14 +620,13 @@ fn replace_whole_words(text: &str, from: &str, to: &str) -> String {
     let mut i = 0;
     while i < text.len() {
         let rest = &text[i..];
-        if text[..i].chars().next_back().is_none_or(|c| !word(c)) {
-            if let Some(len) = match_len(rest, from) {
-                if rest[len..].chars().next().is_none_or(|c| !word(c)) {
-                    out.push_str(to);
-                    i += len;
-                    continue;
-                }
-            }
+        if text[..i].chars().next_back().is_none_or(|c| !word(c))
+            && let Some(len) = match_len(rest, from)
+            && rest[len..].chars().next().is_none_or(|c| !word(c))
+        {
+            out.push_str(to);
+            i += len;
+            continue;
         }
         let c = rest.chars().next().unwrap();
         out.push(c);
@@ -871,24 +870,23 @@ fn number(ts: &[Token], i: usize, ord: bool) -> Option<(u32, usize)> {
         let b = if ord { ordinal(b)? } else { small_number(b)? };
         return (a >= 20 && a % 10 == 0 && (1..10).contains(&b)).then_some((a + b, i + 1));
     }
-    if ord {
-        if let Some(n) = ordinal(&s) {
-            return Some((n, i + 1));
-        }
+    if ord && let Some(n) = ordinal(&s) {
+        return Some((n, i + 1));
     }
     let n = s.parse::<u32>().ok().or_else(|| small_number(&s))?;
-    if (20..=90).contains(&n) && n % 10 == 0 && ts.get(i + 1).is_some_and(|t| t.kind == Kind::Space)
+    if (20..=90).contains(&n)
+        && n % 10 == 0
+        && ts.get(i + 1).is_some_and(|t| t.kind == Kind::Space)
+        && let Some(next) = ts.get(i + 2).filter(|t| t.kind == Kind::Word)
     {
-        if let Some(next) = ts.get(i + 2).filter(|t| t.kind == Kind::Word) {
-            let lower = next.text.to_ascii_lowercase();
-            let unit = if ord {
-                ordinal(&lower)
-            } else {
-                small_number(&lower)
-            };
-            if let Some(unit) = unit.filter(|n| (1..10).contains(n)) {
-                return Some((n + unit, i + 3));
-            }
+        let lower = next.text.to_ascii_lowercase();
+        let unit = if ord {
+            ordinal(&lower)
+        } else {
+            small_number(&lower)
+        };
+        if let Some(unit) = unit.filter(|n| (1..10).contains(n)) {
+            return Some((n + unit, i + 3));
         }
     }
     Some((n, i + 1))
@@ -1118,7 +1116,7 @@ fn grouped(n: u64) -> String {
     }
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -1159,10 +1157,10 @@ fn domain(ts: &[Token], start: usize) -> Option<(String, usize)> {
 /// "john at example dot com", "example dot com".
 fn address(ts: &[Token], start: usize) -> Option<(String, usize)> {
     let (local, end) = dotted(ts, start)?;
-    if let Some(at) = next_word(ts, end).filter(|&a| ts[a].text.eq_ignore_ascii_case("at")) {
-        if let Some((host, stop)) = next_word(ts, at + 1).and_then(|h| domain(ts, h)) {
-            return Some((format!("{}@{host}", local.join(".")), stop));
-        }
+    if let Some(at) = next_word(ts, end).filter(|&a| ts[a].text.eq_ignore_ascii_case("at"))
+        && let Some((host, stop)) = next_word(ts, at + 1).and_then(|h| domain(ts, h))
+    {
+        return Some((format!("{}@{host}", local.join(".")), stop));
     }
     domain(ts, start)
 }
@@ -1343,14 +1341,13 @@ fn digits_at(ts: &[Token], out: &[Token], i: usize) -> Option<(Token, usize)> {
         return Some((token(digits, Kind::Literal), end));
     }
     // "at three thirty" is a clock time even without am or pm.
-    if previous_word(out).as_deref() == Some("at") {
-        if let Some((hour, e1)) = number(ts, i, false).filter(|&(h, _)| (1..=12).contains(&h)) {
-            if let Some((minute, e2)) = next_word(ts, e1).and_then(|j| number(ts, j, false)) {
-                let more = next_word(ts, e2).is_some_and(|j| numeric_word(&ts[j]));
-                if (10..60).contains(&minute) && !more {
-                    return Some((token(format!("{hour}:{minute:02}"), Kind::Literal), e2));
-                }
-            }
+    if previous_word(out).as_deref() == Some("at")
+        && let Some((hour, e1)) = number(ts, i, false).filter(|&(h, _)| (1..=12).contains(&h))
+        && let Some((minute, e2)) = next_word(ts, e1).and_then(|j| number(ts, j, false))
+    {
+        let more = next_word(ts, e2).is_some_and(|j| numeric_word(&ts[j]));
+        if (10..60).contains(&minute) && !more {
+            return Some((token(format!("{hour}:{minute:02}"), Kind::Literal), e2));
         }
     }
     let spoken = cardinal(ts, i)?;
@@ -1402,20 +1399,18 @@ fn digits_at(ts: &[Token], out: &[Token], i: usize) -> Option<(Token, usize)> {
         if let Some(symbol) = symbol {
             let mut end = j + 1;
             // "five dollars and twenty cents" -> "$5.20"
-            if symbol == "$" && !text.contains('.') {
-                if let Some(cents) = next_word(ts, end)
+            if symbol == "$"
+                && !text.contains('.')
+                && let Some(cents) = next_word(ts, end)
                     .filter(|&a| ts[a].text.eq_ignore_ascii_case("and"))
                     .and_then(|a| next_word(ts, a + 1))
                     .and_then(|c| cardinal(ts, c))
                     .filter(|c| !c.ordinal && c.value < 100)
-                {
-                    if let Some(unit_end) = next_word(ts, cents.end)
-                        .and_then(|u| phrase(ts, u, "cents").or_else(|| phrase(ts, u, "cent")))
-                    {
-                        text = format!("{text}.{:02}", cents.value);
-                        end = unit_end;
-                    }
-                }
+                && let Some(unit_end) = next_word(ts, cents.end)
+                    .and_then(|u| phrase(ts, u, "cents").or_else(|| phrase(ts, u, "cent")))
+            {
+                text = format!("{text}.{:02}", cents.value);
+                end = unit_end;
             }
             return Some((token(format!("{symbol}{text}"), Kind::Literal), end));
         }
@@ -1505,73 +1500,72 @@ fn normalize(ts: Vec<Token>, digits: bool) -> Vec<Token> {
                     }
                 });
             if !preceding_numeric {
-                if let Some((n, end)) = number(&ts, i, false) {
-                    if let Some(j) = next_word(&ts, end) {
-                        let mut time = meridiem(&ts, j).map(|m| (0, m));
-                        if time.is_none() {
-                            if let Some((minute, stop)) =
-                                oh_minute(&ts, j).or_else(|| number(&ts, j, false))
-                            {
-                                time = next_word(&ts, stop)
-                                    .and_then(|k| meridiem(&ts, k))
-                                    .map(|m| (minute, m));
-                            }
-                        }
-                        // The minutes of a written `10:05`, `10: 05` or `3.05` are not an hour.
-                        let digits_only = |t: &Token| t.text.bytes().all(|b| b.is_ascii_digit());
-                        let mut k = i;
-                        if k > 0 && ts[k - 1].kind == Kind::Space {
-                            k -= 1;
-                        }
-                        let written_minutes = digits_only(&ts[i])
-                            && k >= 2
-                            && matches!(ts[k - 1].text.as_str(), ":" | ".")
-                            && digits_only(&ts[k - 2]);
-                        if let Some((minute, (suffix, stop))) = time {
-                            if (1..=12).contains(&n) && minute < 60 && !written_minutes {
-                                let clock = if minute == 0 {
-                                    n.to_string()
-                                } else {
-                                    format!("{n}:{minute:02}")
-                                };
-                                out.push(token(clock + &suffix, Kind::Literal));
-                                i = stop;
-                                continue;
-                            }
-                        }
-                        // Deliberately bounded unit vocabulary, not an arbitrary noun.
-                        if !digits
-                            && n <= 99
-                            && !matches!(lower.as_str(), "one" | "a")
-                            && matches!(
-                                ts[j].text.to_ascii_lowercase().as_str(),
-                                "items"
-                                    | "people"
-                                    | "minutes"
-                                    | "hours"
-                                    | "days"
-                                    | "weeks"
-                                    | "months"
-                                    | "years"
-                                    | "apples"
-                                    | "pages"
-                                    | "files"
-                                    | "meters"
-                                    | "miles"
-                            )
-                        {
-                            out.push(token(n.to_string(), Kind::Word));
-                            i = end;
-                            continue;
-                        }
+                if let Some((n, end)) = number(&ts, i, false)
+                    && let Some(j) = next_word(&ts, end)
+                {
+                    let mut time = meridiem(&ts, j).map(|m| (0, m));
+                    if time.is_none()
+                        && let Some((minute, stop)) =
+                            oh_minute(&ts, j).or_else(|| number(&ts, j, false))
+                    {
+                        time = next_word(&ts, stop)
+                            .and_then(|k| meridiem(&ts, k))
+                            .map(|m| (minute, m));
                     }
-                }
-                if digits {
-                    if let Some(token) = digits_at(&ts, &out, i) {
-                        out.push(token.0);
-                        i = token.1;
+                    // The minutes of a written `10:05`, `10: 05` or `3.05` are not an hour.
+                    let digits_only = |t: &Token| t.text.bytes().all(|b| b.is_ascii_digit());
+                    let mut k = i;
+                    if k > 0 && ts[k - 1].kind == Kind::Space {
+                        k -= 1;
+                    }
+                    let written_minutes = digits_only(&ts[i])
+                        && k >= 2
+                        && matches!(ts[k - 1].text.as_str(), ":" | ".")
+                        && digits_only(&ts[k - 2]);
+                    if let Some((minute, (suffix, stop))) = time
+                        && (1..=12).contains(&n)
+                        && minute < 60
+                        && !written_minutes
+                    {
+                        let clock = if minute == 0 {
+                            n.to_string()
+                        } else {
+                            format!("{n}:{minute:02}")
+                        };
+                        out.push(token(clock + &suffix, Kind::Literal));
+                        i = stop;
                         continue;
                     }
+                    // Deliberately bounded unit vocabulary, not an arbitrary noun.
+                    if !digits
+                        && n <= 99
+                        && !matches!(lower.as_str(), "one" | "a")
+                        && matches!(
+                            ts[j].text.to_ascii_lowercase().as_str(),
+                            "items"
+                                | "people"
+                                | "minutes"
+                                | "hours"
+                                | "days"
+                                | "weeks"
+                                | "months"
+                                | "years"
+                                | "apples"
+                                | "pages"
+                                | "files"
+                                | "meters"
+                                | "miles"
+                        )
+                    {
+                        out.push(token(n.to_string(), Kind::Word));
+                        i = end;
+                        continue;
+                    }
+                }
+                if digits && let Some(token) = digits_at(&ts, &out, i) {
+                    out.push(token.0);
+                    i = token.1;
+                    continue;
                 }
             }
         }
