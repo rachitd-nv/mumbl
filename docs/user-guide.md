@@ -162,7 +162,7 @@ must be running.
 
 **Automatic mode** copies the transcript and sends a paste shortcut to the application focused at delivery time. Test it in a disposable text editor first. Mumbl reports a paste attempt because arbitrary applications do not acknowledge receipt. Check the target field; if the text is missing, copy it from Overview and paste manually.
 
-Terminals should use manual mode. Review multiline text before pasting it into a shell.
+On X11, Mumbl recognises common terminal emulators (GNOME Terminal, Console, Konsole, kitty, Alacritty, xterm and others) and pastes into them with Ctrl+Shift+V instead of Ctrl+V. On Wayland the focused app is unknown, so use manual mode for terminals there. Review multiline text before pasting it into a shell.
 
 ## Save an audio snippet
 

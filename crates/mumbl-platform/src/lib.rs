@@ -403,7 +403,7 @@ pub fn deliver_text_to_checked(
         || {
             if x11 {
                 Ok(Command::new("xdotool")
-                    .args(["key", "--clearmodifiers", "ctrl+v"])
+                    .args(["key", "--clearmodifiers", paste_chord(target)])
                     .status()?
                     .success())
             } else if wayland {
@@ -416,6 +416,38 @@ pub fn deliver_text_to_checked(
             }
         },
     )
+}
+
+/// Terminals paste with Ctrl+Shift+V; in a shell Ctrl+V means "insert the next
+/// key literally". Matches the prettified class from `window_class_name`.
+fn paste_chord(target: Option<&FocusTarget>) -> &'static str {
+    const TERMINALS: [&str; 18] = [
+        "xterm",
+        "uxterm",
+        "urxvt",
+        "rxvt",
+        "kitty",
+        "alacritty",
+        "wezterm",
+        "ghostty",
+        "konsole",
+        "tilix",
+        "terminator",
+        "terminology",
+        "foot",
+        "kgx",
+        "console",
+        "ptyxis",
+        "blackbox",
+        "st",
+    ];
+    let terminal = target
+        .and_then(|t| t.app_name.as_deref())
+        .map(str::to_lowercase)
+        .is_some_and(|name| {
+            name.contains("terminal") || name.split_whitespace().any(|w| TERMINALS.contains(&w))
+        });
+    if terminal { "ctrl+shift+v" } else { "ctrl+v" }
 }
 
 fn deliver_with_steps(
@@ -572,6 +604,47 @@ pub fn ensure_runtime_dir() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminals_paste_with_ctrl_shift_v() {
+        let chord = |app: Option<&str>| {
+            paste_chord(Some(&FocusTarget {
+                window_id: "1".into(),
+                app_name: app.map(Into::into),
+            }))
+        };
+        for app in [
+            "Gnome Terminal",
+            "Xfce4 Terminal",
+            "Lxterminal",
+            "Konsole",
+            "Kitty",
+            "Alacritty",
+            "XTerm",
+            "URxvt",
+            "Wezterm",
+            "Ghostty",
+            "Console",
+            "Ptyxis",
+            "St 256color",
+            "Foot",
+        ] {
+            assert_eq!(chord(Some(app)), "ctrl+shift+v", "{app}");
+        }
+        for app in [
+            "Firefox",
+            "Code",
+            "Gedit",
+            "Slack",
+            "Google Chrome",
+            "Steam",
+            "Thunderbird",
+        ] {
+            assert_eq!(chord(Some(app)), "ctrl+v", "{app}");
+        }
+        assert_eq!(chord(None), "ctrl+v");
+        assert_eq!(paste_chord(None), "ctrl+v");
+    }
     use std::cell::Cell;
 
     #[test]
