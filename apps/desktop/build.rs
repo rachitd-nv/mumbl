@@ -11,7 +11,15 @@ fn git(args: &[&str]) -> Option<String> {
 
 fn main() {
     let version = env!("CARGO_PKG_VERSION");
-    let Some(described) = git(&["describe", "--tags", "--always", "--match", "v[0-9]*"]) else {
+    // Only trust git when it is this checkout, not a repo the sources sit inside.
+    let root = std::fs::canonicalize(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")).ok();
+    let ours = git(&["rev-parse", "--show-toplevel"])
+        .and_then(|top| std::fs::canonicalize(top).ok())
+        .is_some_and(|top| Some(top) == root);
+    let described = ours
+        .then(|| git(&["describe", "--tags", "--always", "--match", "v[0-9]*"]))
+        .flatten();
+    let Some(described) = described else {
         // No git (source tarball, missing binary, safe.directory refusal): use
         // the crate version and re-check every build, so the stamp recovers
         // once git works again. The watched path never exists.

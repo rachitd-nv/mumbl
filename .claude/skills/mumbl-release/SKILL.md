@@ -39,6 +39,7 @@ Group the merged PRs as **Features** (new user-visible abilities), **Fixes**, an
 - 1.0.0 only when the user asks.
 
 Tell the user the proposed version and the grouped list, and wait for their OK.
+Save the grouped list as Markdown in the scratchpad; it is `$changelog` in step 5.
 
 ## 3. Bump in a release PR
 
@@ -77,7 +78,8 @@ git ls-remote --exit-code --tags origin "refs/tags/$VERSION"
 gh release create "$VERSION" -R rachitd-nv/mumbl --title "mumbl $VERSION" --notes-file "$changelog"
 ```
 
-Optionally build the `.deb` (`./scripts/package-deb.sh` from a checkout of the tag) and
+Optionally build the `.deb` (`./scripts/package-deb.sh` from a checkout of exactly the tag, because the
+package version comes from `Cargo.toml` and would hide a `-3-g…` build) and
 attach it with `gh release upload "$VERSION" "$deb" -R rachitd-nv/mumbl`.
 
 ## 6. Install the release
