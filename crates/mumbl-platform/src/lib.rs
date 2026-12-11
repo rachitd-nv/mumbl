@@ -312,6 +312,10 @@ fn window_class_name(window_id: &str) -> Option<String> {
         .reply()
         .ok()?;
     drop(connection);
+    // A truncated read would give a partial, wrong class.
+    if reply.bytes_after != 0 {
+        return None;
+    }
     pretty_class(&wm_class(&reply.value)?)
 }
 
@@ -403,7 +407,8 @@ pub fn deliver_text_to(text: &str, target: Option<&FocusTarget>) -> Result<Deliv
 }
 
 /// The caller checks its session before clipboard and keyboard side effects.
-/// Always pastes with Ctrl+V, so a terminal is left unchanged (Rephrase relies on it).
+/// Always pastes with Ctrl+V, which most terminals ignore, so Rephrase can't
+/// insert a rewrite beside a terminal selection it cannot replace.
 pub fn deliver_text_to_checked(
     text: &str,
     target: Option<&FocusTarget>,
@@ -434,6 +439,10 @@ fn deliver_checked(
     let wayland = session == "wayland" && command_exists("wtype");
     let target = if x11 { target } else { None };
     let terminal = terminal_aware && is_terminal(target);
+    // A terminal gets multiline text on the clipboard only, and keeps focus
+    // where the user left it.
+    let copy_only = terminal && text.contains(['\n', '\r']);
+    let target = if copy_only { None } else { target };
     let chord = if terminal { "ctrl+shift+v" } else { "ctrl+v" };
     deliver_with_steps(
         text,
@@ -448,7 +457,7 @@ fn deliver_checked(
                 .success())
         },
         || {
-            if terminal && text.contains('\n') {
+            if copy_only {
                 Ok(false)
             } else if x11 {
                 Ok(Command::new("xdotool")
@@ -470,7 +479,7 @@ fn deliver_checked(
 /// Terminal emulators that paste with Ctrl+Shift+V by default, matched against
 /// the prettified class from `pretty_class`. xterm and urxvt are left out: they
 /// have no Ctrl+Shift+V paste.
-fn is_terminal(target: Option<&FocusTarget>) -> bool {
+pub fn is_terminal(target: Option<&FocusTarget>) -> bool {
     const TERMINALS: &[&str] = &[
         "kitty",
         "alacritty",

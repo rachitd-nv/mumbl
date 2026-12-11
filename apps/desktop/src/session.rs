@@ -381,13 +381,19 @@ impl Shared {
         if raw.trim().is_empty() {
             return Err(NoSpeechDetected.into());
         }
-        let (app, window) = lock(&self.focus_target).as_ref().map_or((None, None), |t| {
-            (t.app_name.clone(), Some(t.window_id.clone()))
-        });
+        let (app, window, terminal) =
+            lock(&self.focus_target)
+                .as_ref()
+                .map_or((None, None, false), |t| {
+                    let terminal = mumbl_platform::is_terminal(Some(t));
+                    (t.app_name.clone(), Some(t.window_id.clone()), terminal)
+                });
         let style = mumbl_core::style_for(&config.app_profiles, app.as_deref());
         let previous = lock(&self.last_delivery)
             .as_ref()
-            .filter(|d| d.window == window && d.at.elapsed() < CONTINUE_WITHIN)
+            // A terminal prompt is a new command, not a continuation; a leading
+            // space would also hide it from bash history (HISTCONTROL=ignorespace).
+            .filter(|d| !terminal && d.window == window && d.at.elapsed() < CONTINUE_WITHIN)
             .map(|d| d.text.clone());
         let mut transcript = lock(&self.machine).finish_after(
             id,
