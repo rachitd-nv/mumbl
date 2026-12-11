@@ -1,7 +1,10 @@
+mod runtime;
+
 use anyhow::{Context, Result, bail};
+pub use runtime::{ensure_runtime_dir, runtime_dir, socket_path};
 use serde::{Deserialize, Serialize};
 use std::{
-    env, fs,
+    env,
     io::{Read, Seek, SeekFrom, Write},
     path::PathBuf,
     process::{Command, Stdio},
@@ -40,17 +43,6 @@ pub struct AudioSource {
 pub fn command_exists(name: &str) -> bool {
     env::var_os("PATH")
         .is_some_and(|paths| env::split_paths(&paths).any(|p| p.join(name).is_file()))
-}
-
-pub fn runtime_dir() -> PathBuf {
-    env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| env::temp_dir().join(format!("mumbl-{}", unsafe { libc::geteuid() })))
-        .join("mumbl")
-}
-
-pub fn socket_path() -> PathBuf {
-    runtime_dir().join("control.sock")
 }
 
 pub fn model_dir() -> PathBuf {
@@ -655,21 +647,10 @@ pub fn notify(summary: &str, body: &str) {
     }
 }
 
-pub fn ensure_runtime_dir() -> Result<PathBuf> {
-    let path = runtime_dir();
-    fs::create_dir_all(&path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::{cell::Cell, fs};
 
     #[test]
     fn parses_xrandr_monitor_geometry() {

@@ -8,24 +8,23 @@ use std::{
     fs,
     io::{BufRead, BufReader, Write},
     os::unix::net::{UnixListener, UnixStream},
+    path::Path,
     sync::{Arc, atomic::Ordering},
     thread,
 };
 
-pub(crate) fn start_control_server(shared: Arc<Shared>) -> Result<()> {
-    mumbl_platform::ensure_runtime_dir()?;
-    let socket = mumbl_platform::socket_path();
+pub(crate) fn start_control_server(shared: Arc<Shared>, socket: &Path) -> Result<()> {
     if socket.exists() {
-        if UnixStream::connect(&socket).is_ok() {
+        if UnixStream::connect(socket).is_ok() {
             bail!("another Mumbl instance is already running")
         }
-        fs::remove_file(&socket)?;
+        fs::remove_file(socket)?;
     }
-    let listener = UnixListener::bind(&socket)?;
+    let listener = UnixListener::bind(socket)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
+        fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
     }
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {

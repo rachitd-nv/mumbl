@@ -84,7 +84,7 @@ impl std::error::Error for RecordingTooShort {}
 
 pub struct Recorder {
     child: Option<Child>,
-    raw_path: Option<PathBuf>,
+    raw_path: Option<tempfile::TempPath>,
     started: Instant,
     level: Arc<AtomicU32>,
     loudness: Arc<AtomicU32>,
@@ -113,13 +113,13 @@ impl Recorder {
         executable: &Path,
         dir: &Path,
     ) -> Result<Self> {
-        let raw_path = dir.join(format!("recording-{}.raw", std::process::id()));
-        let output = fs::File::create(&raw_path).context("create protected recording buffer")?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&raw_path, fs::Permissions::from_mode(0o600))?;
-        }
+        // Named temp files are opened exclusively with mode 0600 on Unix.
+        let (output, raw_path) = tempfile::Builder::new()
+            .prefix("recording-")
+            .suffix(".raw")
+            .tempfile_in(dir)
+            .context("create protected recording buffer")?
+            .into_parts();
         let mut command = Command::new(executable);
         command.args([
             "--raw",
@@ -141,31 +141,29 @@ impl Recorder {
         let heard_speech = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = mpsc::channel();
-        let thread_path = raw_path.clone();
-        let thread_level = level.clone();
-        let thread_loudness = loudness.clone();
-        let thread_heard = heard_speech.clone();
-        let thread_stop = stop.clone();
-        let handle = thread::Builder::new()
-            .name("mumbl-segmenter".into())
-            .spawn(move || {
-                let mut segmenter =
-                    Segmenter::new(segmenter, sender, thread_level, thread_loudness);
-                segmenter.heard_speech = thread_heard;
-                segmenter.run(&thread_path, &thread_stop);
-            })
-            .context("start audio segmenter")?;
-        Ok(Self {
+        let thread_path = raw_path.to_path_buf();
+        let mut recorder = Self {
             child: Some(child),
             raw_path: Some(raw_path),
             started: Instant::now(),
-            level,
-            loudness,
-            heard_speech,
-            stop,
-            segmenter: Some(handle),
+            level: level.clone(),
+            loudness: loudness.clone(),
+            heard_speech: heard_speech.clone(),
+            stop: stop.clone(),
+            segmenter: None,
             chunks: Some(receiver),
-        })
+        };
+        recorder.segmenter = Some(
+            thread::Builder::new()
+                .name("mumbl-segmenter".into())
+                .spawn(move || {
+                    let mut segmenter = Segmenter::new(segmenter, sender, level, loudness);
+                    segmenter.heard_speech = heard_speech;
+                    segmenter.run(&thread_path, &stop);
+                })
+                .context("start audio segmenter")?,
+        );
+        Ok(recorder)
     }
 
     pub fn elapsed(&self) -> Duration {
@@ -174,7 +172,7 @@ impl Recorder {
 
     /// Location of the raw capture while the recording is active.
     pub fn path(&self) -> Option<PathBuf> {
-        self.raw_path.clone()
+        self.raw_path.as_ref().map(|path| path.to_path_buf())
     }
 
     /// Latest microphone peak in 0..=1, published by the segmenter thread.
@@ -210,37 +208,26 @@ impl Recorder {
     }
 
     pub fn stop(mut self) -> Result<Recording> {
-        let mut child = self.child.take().context("capture process is missing")?;
-        let raw_path = self.raw_path.take().context("capture buffer is missing")?;
+        let child = self.child.as_mut().context("capture process is missing")?;
         let _ = child.kill();
         child.wait().context("finish microphone capture")?;
+        self.child = None;
         // The capture is complete on disk; let the segmenter flush its tail chunk.
         self.finish_segmenter();
+        let raw_path = self.raw_path.take().context("capture buffer is missing")?;
         let bytes = fs::metadata(&raw_path)?.len();
         if bytes < 3_200 {
-            let _ = fs::remove_file(&raw_path);
             return Err(RecordingTooShort.into());
         }
         Ok(Recording {
-            raw_path,
+            raw_path: raw_path.keep().context("retain completed recording")?,
             duration: self.started.elapsed(),
             bytes,
         })
     }
 
-    pub fn cancel(mut self) {
-        self.cleanup();
-    }
-
-    fn cleanup(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        self.finish_segmenter();
-        if let Some(raw_path) = self.raw_path.take() {
-            let _ = fs::remove_file(raw_path);
-        }
+    pub fn cancel(self) {
+        drop(self);
     }
 }
 
@@ -546,7 +533,11 @@ fn rms(frame: &[u8]) -> f32 {
 
 impl Drop for Recorder {
     fn drop(&mut self) {
-        self.cleanup();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.finish_segmenter();
     }
 }
 
@@ -621,10 +612,6 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&capture, fs::Permissions::from_mode(0o700)).unwrap();
-        let raw = dir
-            .path()
-            .join(format!("recording-{}.raw", std::process::id()));
-
         let mut recorder = Recorder::start_with_capture(
             None,
             SegmenterConfig::streaming(true),
@@ -632,6 +619,11 @@ mod tests {
             dir.path(),
         )
         .unwrap();
+        let raw = recorder.path().unwrap();
+        assert_eq!(
+            fs::metadata(&raw).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         let chunks = recorder.take_chunks().unwrap();
         for _ in 0..100 {
             if fs::metadata(&raw).is_ok_and(|m| m.len() == 6400) {
@@ -642,10 +634,6 @@ mod tests {
         let recording = recorder.stop().unwrap();
         assert_eq!(recording.bytes, 6400);
         assert_eq!(chunks.into_iter().count(), 1);
-        assert!(raw.exists());
-        drop(recording);
-        assert!(!raw.exists());
-
         let recorder = Recorder::start_with_capture(
             None,
             SegmenterConfig::streaming(true),
@@ -653,8 +641,29 @@ mod tests {
             dir.path(),
         )
         .unwrap();
+        let second_raw = recorder.path().unwrap();
+        assert_ne!(raw, second_raw);
         recorder.cancel();
+        assert!(!second_raw.exists());
+        assert_eq!(fs::read(&raw).unwrap(), vec![0; 6400]);
+        drop(recording);
         assert!(!raw.exists());
+    }
+
+    #[test]
+    fn failed_capture_start_removes_the_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing-parec");
+        assert!(
+            Recorder::start_with_capture(
+                None,
+                SegmenterConfig::streaming(false),
+                &missing,
+                dir.path()
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]
