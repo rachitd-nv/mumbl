@@ -300,21 +300,23 @@ fn window_class_name(window_id: &str) -> Option<String> {
     let window: u32 = window_id.parse().ok()?;
     let (connection, _) = x11rb::connect(None).ok()?;
     let reply = connection
-        .get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
+        // 8192 longs, as Xlib's XGetClassHint reads (BUFSIZ).
+        .get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 8192)
         .ok()?
         .reply()
         .ok()?;
     // A truncated read would give a partial, wrong class.
-    if reply.bytes_after != 0 {
+    if reply.bytes_after != 0 || reply.format != 8 {
         return None;
     }
     app_name_from_class(&class_from_wm_class(&reply.value)?)
 }
 
-/// WM_CLASS holds "instance\0Class\0"; the class half names the app.
+/// WM_CLASS holds "instance\0Class\0" in Latin-1 (ICCCM STRING); the class
+/// half names the app.
 fn class_from_wm_class(value: &[u8]) -> Option<String> {
     let class = value.split(|&b| b == 0).nth(1).filter(|c| !c.is_empty())?;
-    Some(String::from_utf8_lossy(class).into_owned())
+    Some(class.iter().map(|&b| char::from(b)).collect())
 }
 
 fn app_name_from_class(raw: &str) -> Option<String> {
@@ -760,6 +762,10 @@ mod tests {
             Some("io.mumbl.Mumbl")
         );
         assert_eq!(class_from_wm_class(b"only-instance\0"), None);
+        assert_eq!(
+            class_from_wm_class(b"cafe\0Caf\xe9\0").as_deref(),
+            Some("Caf\u{e9}")
+        );
         assert_eq!(x11_paste_keys(false, "a\nb"), Some("ctrl+v"));
         assert_eq!(x11_paste_keys(true, "ls -la"), Some("ctrl+shift+v"));
         assert_eq!(x11_paste_keys(true, "rm -rf build\nls"), None);
