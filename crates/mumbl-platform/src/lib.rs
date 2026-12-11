@@ -440,11 +440,24 @@ pub fn is_terminal(target: Option<&FocusTarget>) -> bool {
         })
 }
 
+/// Whether pasting can replace highlighted text in the target. No terminal
+/// can, including xterm and urxvt, which `is_terminal` leaves out.
+pub fn replaces_selection(target: Option<&FocusTarget>) -> bool {
+    let other_terminal = target
+        .and_then(|target| target.app_name.as_deref())
+        .is_some_and(|app| {
+            ["XTerm", "UXTerm", "URxvt", "Rxvt"]
+                .iter()
+                .any(|t| app.eq_ignore_ascii_case(t))
+        });
+    !is_terminal(target) && !other_terminal
+}
+
 /// The X11 paste chord, or None to leave the text on the clipboard. Multi-line
 /// text never goes to a terminal automatically: shells without bracketed paste
 /// would run each line before the user could review it.
 fn x11_paste_keys(terminal: bool, text: &str) -> Option<&'static str> {
-    match (terminal, text.contains('\n')) {
+    match (terminal, text.contains(['\n', '\r'])) {
         (false, _) => Some("ctrl+v"),
         (true, false) => Some("ctrl+shift+v"),
         (true, true) => None,
@@ -728,6 +741,14 @@ mod tests {
             assert!(!terminal(class), "{class}");
         }
         assert!(!is_terminal(None));
+        let target = |class: &str| FocusTarget {
+            window_id: "1".into(),
+            app_name: app_name_from_class(class),
+        };
+        for class in ["XTerm", "URxvt", "Gnome-terminal"] {
+            assert!(!replaces_selection(Some(&target(class))), "{class}");
+        }
+        assert!(replaces_selection(Some(&target("firefox"))));
         assert_eq!(
             class_from_xprop(r#"WM_CLASS(STRING) = "gnome-terminal-server", "Gnome-terminal""#),
             Some("Gnome-terminal")
@@ -736,6 +757,7 @@ mod tests {
         assert_eq!(x11_paste_keys(false, "a\nb"), Some("ctrl+v"));
         assert_eq!(x11_paste_keys(true, "ls -la"), Some("ctrl+shift+v"));
         assert_eq!(x11_paste_keys(true, "rm -rf build\nls"), None);
+        assert_eq!(x11_paste_keys(true, "echo a\recho b"), None);
     }
 
     #[test]
