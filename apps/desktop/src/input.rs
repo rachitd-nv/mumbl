@@ -8,10 +8,62 @@ use mumbl_core::SessionPhase;
 use std::{
     sync::{Arc, atomic::Ordering},
     thread,
+    time::{Duration, Instant},
 };
 
 #[cfg(target_os = "linux")]
 mod wayland;
+
+/// A chord released sooner than this after its press is a tap.
+const TAP: Duration = Duration::from_millis(300);
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ChordAction {
+    Start,
+    Stop,
+    Nothing,
+}
+
+/// Hold-to-talk with optional tap-to-toggle: a tap leaves the recording
+/// running, and the next press stops it.
+#[derive(Default)]
+pub(crate) struct ChordLatch {
+    pressed_at: Option<Instant>,
+    latched: bool,
+}
+
+impl ChordLatch {
+    pub(crate) fn press(&mut self, now: Instant, recording: bool) -> ChordAction {
+        if std::mem::take(&mut self.latched) && recording {
+            return ChordAction::Stop;
+        }
+        self.pressed_at = Some(now);
+        ChordAction::Start
+    }
+
+    pub(crate) fn release(&mut self, now: Instant, tap_to_toggle: bool) -> ChordAction {
+        match self.pressed_at.take() {
+            None => ChordAction::Nothing,
+            Some(at) if tap_to_toggle && now.duration_since(at) < TAP => {
+                self.latched = true;
+                ChordAction::Nothing
+            }
+            Some(_) => ChordAction::Stop,
+        }
+    }
+}
+
+pub(crate) fn is_recording(shared: &Shared) -> bool {
+    lock(&shared.machine).phase() == SessionPhase::Recording
+}
+
+/// Escape cancels a recording only when tap-to-toggle is on, since that is
+/// when hands are off the chord.
+pub(crate) fn cancel_on_escape(shared: &Shared) {
+    if lock(&shared.config).tap_to_toggle && is_recording(shared) {
+        shared.cancel();
+    }
+}
 
 /// Restricts the X11 *input* shape of the fixed-size overlay window to the
 /// visible pill, so clicks on the transparent margin fall through to whatever
@@ -143,6 +195,7 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
         bail!("the X11 keyboard map has no Ctrl or Windows-logo (Super) key")
     }
     let shortcut_keycodes = keycodes_for(&SHORTCUT_MODIFIERS);
+    let escape_keycodes = keycodes_for(&[0xff1b]);
     let modifier_keycodes = keycodes_for(&[
         0xffe1, 0xffe2, // Shift
         0xffe5, 0xffe6, // Caps and Shift Lock
@@ -198,7 +251,7 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
     };
     let deselected_at = |time: u32| shared.last_deselect_input.store(time, Ordering::SeqCst);
     let stop_if_recording = |what: &str| {
-        if lock(&shared.machine).phase() == SessionPhase::Recording
+        if is_recording(&shared)
             && let Err(error) = shared.stop_recording()
         {
             shared.set_error(format!("stop {what}: {error:#}"));
@@ -206,6 +259,7 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
     };
 
     let mut held = false;
+    let mut latch = ChordLatch::default();
     loop {
         let event = connection
             .wait_for_event()
@@ -215,14 +269,31 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
                 if is_chord_key(key.detail) =>
             {
                 let down = chord_down()?;
-                if down && !held {
+                let action = if down && !held {
                     held = true;
-                    if let Err(error) = shared.start_recording() {
-                        shared.set_error(format!("start push-to-talk: {error:#}"));
-                    }
+                    latch.press(Instant::now(), is_recording(&shared))
                 } else if !down && held {
                     held = false;
-                    stop_if_recording("push-to-talk");
+                    latch.release(Instant::now(), lock(&shared.config).tap_to_toggle)
+                } else {
+                    ChordAction::Nothing
+                };
+                match action {
+                    ChordAction::Start => {
+                        if let Err(error) = shared.start_recording() {
+                            shared.set_error(format!("start push-to-talk: {error:#}"));
+                        }
+                    }
+                    ChordAction::Stop => stop_if_recording("push-to-talk"),
+                    ChordAction::Nothing => {}
+                }
+            }
+            Event::XinputRawKeyPress(key)
+                if u8::try_from(key.detail).is_ok_and(|code| escape_keycodes.contains(&code)) =>
+            {
+                cancel_on_escape(&shared);
+                if !any_down(&keymap()?, &shortcut_keycodes) {
+                    deselected_at(key.time);
                 }
             }
             // Typing replaces a highlight, and a plain click clears it.
@@ -269,5 +340,36 @@ pub(crate) fn start_push_to_talk(shared: Arc<Shared>) {
         shared.set_error(format!(
             "push-to-talk unavailable: could not start input thread: {error}"
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chord_latch_holds_taps_and_toggles() {
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+
+        // Hold: a long press stops on release, whatever the setting.
+        let mut latch = ChordLatch::default();
+        assert_eq!(latch.press(ms(0), false), ChordAction::Start);
+        assert_eq!(latch.release(ms(800), true), ChordAction::Stop);
+
+        // Setting off: a tap still stops on release.
+        assert_eq!(latch.press(ms(1000), false), ChordAction::Start);
+        assert_eq!(latch.release(ms(1100), false), ChordAction::Stop);
+
+        // Tap: keep recording; the next press stops and its release is ignored.
+        assert_eq!(latch.press(ms(2000), false), ChordAction::Start);
+        assert_eq!(latch.release(ms(2100), true), ChordAction::Nothing);
+        assert_eq!(latch.press(ms(5000), true), ChordAction::Stop);
+        assert_eq!(latch.release(ms(5050), true), ChordAction::Nothing);
+
+        // A latched take that ended elsewhere (Escape, cap): the press starts anew.
+        assert_eq!(latch.press(ms(6000), false), ChordAction::Start);
+        assert_eq!(latch.release(ms(6100), true), ChordAction::Nothing);
+        assert_eq!(latch.press(ms(9000), false), ChordAction::Start);
     }
 }

@@ -2,7 +2,8 @@
 //! cannot pass global key releases to ordinary clients on older GNOME, so an
 //! explicit seat ACL grants read-only access when this feature is enabled.
 
-use crate::session::Shared;
+use super::{ChordAction, ChordLatch, cancel_on_escape, is_recording};
+use crate::session::{Shared, lock};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
@@ -19,6 +20,7 @@ const KEY_LEFTCTRL: usize = 29;
 const KEY_RIGHTCTRL: usize = 97;
 const KEY_LEFTMETA: usize = 125;
 const KEY_RIGHTMETA: usize = 126;
+const KEY_ESC: usize = 1;
 const EV_KEY: u32 = 1;
 const EV_SYN: u16 = 0;
 const SYN_REPORT: u16 = 0;
@@ -46,6 +48,7 @@ const EVIOCGBIT_KEYS: libc::c_ulong = evdev_read_request(0x20 + EV_KEY);
 struct Modifiers {
     ctrl: bool,
     super_key: bool,
+    escape: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -54,6 +57,7 @@ struct KeyState {
     right_ctrl: bool,
     left_super: bool,
     right_super: bool,
+    escape: bool,
 }
 
 impl KeyState {
@@ -61,6 +65,7 @@ impl KeyState {
         Modifiers {
             ctrl: self.left_ctrl || self.right_ctrl,
             super_key: self.left_super || self.right_super,
+            escape: self.escape,
         }
     }
 
@@ -70,6 +75,7 @@ impl KeyState {
             KEY_RIGHTCTRL => &mut self.right_ctrl,
             KEY_LEFTMETA => &mut self.left_super,
             KEY_RIGHTMETA => &mut self.right_super,
+            KEY_ESC => &mut self.escape,
             _ => return,
         };
         if value == 0 || value == 1 {
@@ -98,6 +104,7 @@ fn key_state(file: &File) -> std::io::Result<KeyState> {
         right_ctrl: bit(&bits, KEY_RIGHTCTRL),
         left_super: bit(&bits, KEY_LEFTMETA),
         right_super: bit(&bits, KEY_RIGHTMETA),
+        escape: bit(&bits, KEY_ESC),
     })
 }
 
@@ -264,6 +271,7 @@ fn run(shared: Arc<Shared>) {
     let mut known = HashSet::new();
     let mut tracker = ChordTracker::default();
     let mut started_session = None;
+    let mut latch = ChordLatch::default();
     let mut last_scan = Instant::now() - Duration::from_secs(3);
     loop {
         if last_scan.elapsed() >= Duration::from_secs(2) {
@@ -275,7 +283,12 @@ fn run(shared: Arc<Shared>) {
             last_scan = Instant::now();
         }
         let event = match receiver.recv_timeout(Duration::from_millis(250)) {
-            Ok(DeviceMessage::Modifiers(path, state)) => tracker.update(path, Some(state)),
+            Ok(DeviceMessage::Modifiers(path, state)) => {
+                if state.escape {
+                    cancel_on_escape(&shared);
+                }
+                tracker.update(path, Some(state))
+            }
             Ok(DeviceMessage::Disconnected(path)) => {
                 known.remove(&path);
                 let change = tracker.update(path, None);
@@ -288,19 +301,24 @@ fn run(shared: Arc<Shared>) {
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
-        match event {
-            Some(true) => match shared.start_recording_with_id() {
+        let action = match event {
+            Some(true) => latch.press(Instant::now(), is_recording(&shared)),
+            Some(false) => latch.release(Instant::now(), lock(&shared.config).tap_to_toggle),
+            None => ChordAction::Nothing,
+        };
+        match action {
+            ChordAction::Start => match shared.start_recording_with_id() {
                 Ok(id) => started_session = Some(id),
                 Err(error) => shared.set_error(format!("start push-to-talk: {error:#}")),
             },
-            Some(false) => {
+            ChordAction::Stop => {
                 if let Some(id) = started_session.take()
                     && let Err(error) = shared.stop_recording_if_id(id)
                 {
                     shared.set_error(format!("stop push-to-talk: {error:#}"));
                 }
             }
-            _ => {}
+            ChordAction::Nothing => {}
         }
     }
 }
@@ -324,7 +342,8 @@ mod tests {
                 keyboard.clone(),
                 Some(Modifiers {
                     ctrl: true,
-                    super_key: false
+                    super_key: false,
+                    ..Modifiers::default()
                 })
             ),
             None
@@ -334,7 +353,8 @@ mod tests {
                 keyboard.clone(),
                 Some(Modifiers {
                     ctrl: true,
-                    super_key: true
+                    super_key: true,
+                    ..Modifiers::default()
                 })
             ),
             Some(true)
@@ -344,7 +364,8 @@ mod tests {
                 keyboard.clone(),
                 Some(Modifiers {
                     ctrl: true,
-                    super_key: true
+                    super_key: true,
+                    ..Modifiers::default()
                 })
             ),
             None
@@ -354,7 +375,8 @@ mod tests {
                 keyboard.clone(),
                 Some(Modifiers {
                     ctrl: false,
-                    super_key: true
+                    super_key: true,
+                    ..Modifiers::default()
                 })
             ),
             Some(false)
@@ -364,7 +386,8 @@ mod tests {
                 keyboard.clone(),
                 Some(Modifiers {
                     ctrl: true,
-                    super_key: true
+                    super_key: true,
+                    ..Modifiers::default()
                 })
             ),
             Some(true)
@@ -380,7 +403,8 @@ mod tests {
                 PathBuf::from("left"),
                 Some(Modifiers {
                     ctrl: true,
-                    super_key: false
+                    super_key: false,
+                    ..Modifiers::default()
                 })
             ),
             None
@@ -390,7 +414,8 @@ mod tests {
                 PathBuf::from("right"),
                 Some(Modifiers {
                     ctrl: false,
-                    super_key: true
+                    super_key: true,
+                    ..Modifiers::default()
                 })
             ),
             Some(true)

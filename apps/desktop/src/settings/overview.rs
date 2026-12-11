@@ -104,6 +104,20 @@ impl MumblApp {
                         "You can also press and hold the dash at the bottom of the screen while you talk. Automatic paste never presses Enter."
                     }).size(13.0)).wrap());
                 });
+            // Outside the collapsible part, which stays closed after the first dictation.
+            if !wayland || hold_ready {
+                ui.add_space(8.0);
+                let mut config = lock(&self.shared.config).clone();
+                if setting_row(
+                    ui,
+                    "Tap to toggle",
+                    "Tap the chord to keep recording hands-free, then press it again to finish. Escape cancels.",
+                    |ui| toggle(ui, &mut config.tap_to_toggle),
+                ) {
+                    *lock(&self.shared.config) = config.clone();
+                    self.save_config_or_report(&config);
+                }
+            }
         });
     }
 }

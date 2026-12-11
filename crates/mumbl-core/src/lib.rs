@@ -129,6 +129,10 @@ pub struct UserConfig {
     /// tutorial by default.
     #[serde(default)]
     pub has_dictated: bool,
+    /// A quick tap of the chord keeps recording until the next press, and
+    /// Escape cancels.
+    #[serde(default)]
+    pub tap_to_toggle: bool,
 }
 
 fn default_true() -> bool {
@@ -152,6 +156,7 @@ impl Default for UserConfig {
             keep_history: false,
             text_cleanup: TextCleanupOptions::default(),
             has_dictated: false,
+            tap_to_toggle: false,
         }
     }
 }
