@@ -73,11 +73,22 @@ COMMIT=$(gh pr view "$PR" -R rachitd-nv/mumbl --json mergeCommit -q .mergeCommit
 test -n "$COMMIT"
 git merge-base --is-ancestor "$COMMIT" origin/main
 git show "$COMMIT:Cargo.toml" | grep -q "^version = \"${VERSION#v}\""
+# CI must have finished green on exactly this commit; pending or failed checks stop here.
+gh api "repos/rachitd-nv/mumbl/commits/$COMMIT/check-runs" \
+  --jq '.check_runs | length > 0 and (map(.conclusion == "success" or .conclusion == "skipped") | all)' \
+  | grep -qx true
 git tag -a "$VERSION" "$COMMIT" -m "mumbl $VERSION"
 git push origin "$VERSION"
-git ls-remote --exit-code --tags origin "refs/tags/$VERSION"
-gh release create "$VERSION" -R rachitd-nv/mumbl --title "mumbl $VERSION" --notes-file "$changelog"
+git ls-remote --exit-code --tags origin "refs/tags/$VERSION"   # stands in for --verify-tag (needs gh ≥ 2.21)
+gh release create "$VERSION" -R rachitd-nv/mumbl --draft --title "mumbl $VERSION" --notes-file "$changelog"
 ```
+
+The release starts as a **draft**. Give the user its URL. After they've read the notes and
+say publish, run `gh release edit "$VERSION" -R rachitd-nv/mumbl --draft=false`.
+
+If CI isn't green, don't tag. If something is wrong after tagging but before publishing,
+delete the draft and the tag (`gh release delete`, `git push origin :refs/tags/$VERSION`,
+`git tag -d "$VERSION"`), fix it in a new PR, and start step 5 again.
 
 Optionally build the `.deb` (`./scripts/package-deb.sh` from a checkout of exactly the tag, because the
 package version comes from `Cargo.toml` and would hide a `-3-g…` build) and

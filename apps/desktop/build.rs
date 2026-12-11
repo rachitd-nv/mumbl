@@ -24,6 +24,7 @@ fn main() {
         // the crate version and re-check every build, so the stamp recovers
         // once git works again. The watched path never exists.
         println!("cargo:rustc-env=MUMBL_BUILD=v{version}");
+        println!("cargo:warning=git unavailable; build is labelled v{version} with no commit");
         println!("cargo:rerun-if-changed=.git-unavailable-recheck");
         return;
     };
