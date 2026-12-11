@@ -23,7 +23,7 @@ setup_dir="${XDG_DATA_HOME:-$HOME/.local/share}/mumbl/setup"
 # at the bottom of the screen and automatic paste falls back to the clipboard.
 packages=(
     build-essential cmake clang libclang-dev pkg-config
-    ca-certificates curl pulseaudio-utils libnotify-bin x11-utils x11-xserver-utils
+    ca-certificates curl pulseaudio-utils libnotify-bin x11-xserver-utils
     xdotool xclip wl-clipboard wtype xdg-utils
     libstdc++6 libgl1 libegl1 libxkbcommon0 libxkbcommon-x11-0
     libwayland-client0 libx11-6 libx11-xcb1 libxcb1 libxcursor1 libxi6

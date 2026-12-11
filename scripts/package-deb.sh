@@ -34,7 +34,7 @@ Priority: optional
 Architecture: amd64
 Installed-Size: $installed_size
 Maintainer: Mumbl contributors
-Depends: libc6, libgcc-s1, libstdc++6, libgl1, libegl1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, pulseaudio-utils, curl, ca-certificates, xdotool, xclip, x11-utils, x11-xserver-utils, wl-clipboard, wtype, libnotify-bin, xdg-utils
+Depends: libc6, libgcc-s1, libstdc++6, libgl1, libegl1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, pulseaudio-utils, curl, ca-certificates, xdotool, xclip, x11-xserver-utils, wl-clipboard, wtype, libnotify-bin, xdg-utils
 Description: Offline-first voice dictation for Linux
  Native desktop dictation with local Whisper recognition, recovery, and
  capability-aware text delivery for GNOME and KDE.

@@ -293,28 +293,28 @@ pub fn primary_selection_time() -> Option<u32> {
 }
 
 /// The window's class name (for example `firefox`, `code`), tidied for display.
-/// xdotool 3.20160805 (Debian, Ubuntu) lacks `getwindowclassname`, so fall
-/// back to the class half of `xprop`'s `WM_CLASS`.
+/// Read from WM_CLASS over X11 directly: xdotool 3.20160805 (Debian, Ubuntu
+/// 22.04-26.04) has no `getwindowclassname`, and this needs no extra package.
 fn window_class_name(window_id: &str) -> Option<String> {
-    let run = |program: &str, args: &[&str]| {
-        Command::new(program)
-            .args(args)
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-    };
-    run("xdotool", &["getwindowclassname", window_id])
-        .and_then(|class| app_name_from_class(&class))
-        .or_else(|| {
-            run("xprop", &["-id", window_id, "WM_CLASS"])
-                .and_then(|out| class_from_xprop(&out).and_then(app_name_from_class))
-        })
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+    let window: u32 = window_id.parse().ok()?;
+    let (connection, _) = x11rb::connect(None).ok()?;
+    let reply = connection
+        .get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
+        .ok()?
+        .reply()
+        .ok()?;
+    // A truncated read would give a partial, wrong class.
+    if reply.bytes_after != 0 {
+        return None;
+    }
+    app_name_from_class(&class_from_wm_class(&reply.value)?)
 }
 
-/// `WM_CLASS(STRING) = "gnome-terminal-server", "Gnome-terminal"` → `Gnome-terminal`.
-fn class_from_xprop(output: &str) -> Option<&str> {
-    output.split('"').nth(3)
+/// WM_CLASS holds "instance\0Class\0"; the class half names the app.
+fn class_from_wm_class(value: &[u8]) -> Option<String> {
+    let class = value.split(|&b| b == 0).nth(1).filter(|c| !c.is_empty())?;
+    Some(String::from_utf8_lossy(class).into_owned())
 }
 
 fn app_name_from_class(raw: &str) -> Option<String> {
@@ -483,7 +483,8 @@ pub fn deliver_text_to_checked(
     let keys = x11_paste_keys(terminal, text);
     deliver_with_steps(
         text,
-        if x11 { target } else { None },
+        // A copy-only result leaves focus where the user put it.
+        if x11 && keys.is_some() { target } else { None },
         is_current,
         copy_text,
         || thread::sleep(Duration::from_millis(80)),
@@ -709,7 +710,7 @@ mod tests {
                 app_name: app_name_from_class(class),
             }))
         };
-        // WM_CLASS class halves, as getwindowclassname or xprop report them.
+        // WM_CLASS class halves, as X11 reports them.
         for class in [
             "Gnome-terminal",
             "gnome-terminal-server",
@@ -750,10 +751,15 @@ mod tests {
         }
         assert!(replaces_selection(Some(&target("firefox"))));
         assert_eq!(
-            class_from_xprop(r#"WM_CLASS(STRING) = "gnome-terminal-server", "Gnome-terminal""#),
+            class_from_wm_class(b"gnome-terminal-server\0Gnome-terminal\0").as_deref(),
             Some("Gnome-terminal")
         );
-        assert_eq!(class_from_xprop("WM_CLASS:  not found."), None);
+        // mumbl's own window has an empty instance half.
+        assert_eq!(
+            class_from_wm_class(b"\0io.mumbl.Mumbl\0").as_deref(),
+            Some("io.mumbl.Mumbl")
+        );
+        assert_eq!(class_from_wm_class(b"only-instance\0"), None);
         assert_eq!(x11_paste_keys(false, "a\nb"), Some("ctrl+v"));
         assert_eq!(x11_paste_keys(true, "ls -la"), Some("ctrl+shift+v"));
         assert_eq!(x11_paste_keys(true, "rm -rf build\nls"), None);
