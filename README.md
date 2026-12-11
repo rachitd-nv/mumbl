@@ -51,7 +51,9 @@ Both the user-local installer and the Debian package install the same Mumbl laun
 
 Finished phrases are recognised during natural pauses while you are still speaking, so after release only the last phrase remains to process. This can be turned off with **Transcribe while recording** on the Audio page of Settings to transcribe the whole recording at once. With the Silero voice activity model, which is installed with any speech model, the worker also trims leading and trailing silence and returns nothing for silent recordings instead of guessing.
 
-The app stores settings under `$XDG_CONFIG_HOME/mumbl`, models under `$XDG_DATA_HOME/mumbl/models`, and its protected control socket/temporary audio under `$XDG_RUNTIME_DIR/mumbl`. Temporary audio is deleted after recognition or cancellation. The Overview page keeps recent transcripts in memory while Mumbl runs. Persistent history is off by default; turn on **Keep transcripts** on the Text page to save the newest 500 entries in `$XDG_DATA_HOME/mumbl/history.jsonl` (readable only by you). Turning it off deletes the saved history.
+The app stores settings under `$XDG_CONFIG_HOME/mumbl`, models under `$XDG_DATA_HOME/mumbl/models`, and its control socket and temporary audio under `$XDG_RUNTIME_DIR/mumbl`. When `XDG_RUNTIME_DIR` is unset, Mumbl uses `mumbl-<uid>/mumbl` under the temporary directory (normally `/tmp`). Both fallback directories must be real directories owned by your user. Mumbl sets their permissions to `0700` and creates each recording with mode `0600`.
+
+Temporary audio is deleted after recognition or cancellation. The Overview page keeps recent transcripts in memory while Mumbl runs. Persistent history is off by default; turn on **Keep transcripts** on the Text page to save the newest 500 entries in `$XDG_DATA_HOME/mumbl/history.jsonl` (readable only by you). Turning it off deletes the saved history.
 
 ## Safety behavior
 

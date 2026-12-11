@@ -54,7 +54,7 @@ fn main() -> Result<()> {
 }
 
 fn send(command: ControlCommand) -> Result<()> {
-    let socket = mumbl_platform::socket_path();
+    let socket = mumbl_platform::socket_path()?;
     if matches!(command, ControlCommand::Show) {
         // A desktop relaunch briefly leaves either a stale socket or a server
         // that accepts a connection just before exiting. Wait for an existing

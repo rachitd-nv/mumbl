@@ -20,8 +20,9 @@ use eframe::egui;
 use std::{fs, sync::Arc, thread};
 
 fn main() -> Result<()> {
+    let socket = mumbl_platform::socket_path()?;
     let shared = Arc::new(Shared::new());
-    start_control_server(shared.clone())?;
+    start_control_server(shared.clone(), &socket)?;
     let monitor = mumbl_platform::active_monitor();
     // On Wayland the compositor decides where a top-level window goes and
     // ignores every dock/always-on-top/skip-taskbar hint, so the overlay ends
@@ -111,6 +112,6 @@ fn main() -> Result<()> {
             }))
         }),
     );
-    let _ = fs::remove_file(mumbl_platform::socket_path());
+    let _ = fs::remove_file(socket);
     result.map_err(|error| anyhow::anyhow!(error.to_string()))
 }
