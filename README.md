@@ -56,7 +56,7 @@ The app stores settings under `$XDG_CONFIG_HOME/mumbl`, models under `$XDG_DATA_
 
 ## Safety behavior
 
-- One active recording, with a 120-second limit.
+- One active recording; it stops automatically at 120 seconds and what you said is still transcribed.
 - Selectable microphone with live recording-level feedback.
 - Seven local recognition profiles: Best (compact) (`large-v3-turbo-q5_0`, the default and recommended profile), Fast (`tiny.en`), Balanced (`base.en`), Accurate (`small.en`), Precise (`medium.en`), Best (faster) (`large-v3-turbo`), and Best (accuracy) (`large-v3`). The three Best profiles recognise any language; the others are English-only.
 - Ordered literal phrase replacements while retaining the raw transcript.

@@ -315,9 +315,7 @@ impl Shared {
         thread::spawn(move || {
             // No duration check here: the overlay's auto-stop fires at the cap, so
             // the stopped length is always slightly over it (issue #7).
-            let result = recorder
-                .stop()
-                .and_then(|recording| shared.finish_recording(id, recording, pump));
+            let result = shared.finish_recording(id, recorder.stop(), pump);
             if let Err(error) = result {
                 let current = lock(&shared.machine).id();
                 if current != id {
@@ -342,9 +340,10 @@ impl Shared {
     fn finish_recording(
         self: &Arc<Self>,
         id: u64,
-        recording: mumbl_audio::Recording,
+        recording: Result<mumbl_audio::Recording>,
         pump: Option<ChunkPump>,
     ) -> Result<()> {
+        let recording = recording?;
         lock(&self.machine).transition(id, SessionPhase::Transcribing)?;
         self.set_status("Transcribing locally…");
         // The pump has been transcribing committed phrases during the
@@ -872,7 +871,9 @@ mod tests {
             };
             (Ok(vec![piece]), config)
         });
-        shared.finish_recording(id, recording, Some(pump)).unwrap();
+        shared
+            .finish_recording(id, Ok(recording), Some(pump))
+            .unwrap();
         assert_eq!(lock(&shared.history)[0].text, "Hello world.");
     }
 }
