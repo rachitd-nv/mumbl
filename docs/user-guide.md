@@ -32,6 +32,8 @@ The Settings sidebar and **Diagnostics → Copy diagnostics** show the build. `v
 2. A small dash appears at the bottom of the monitor containing your focused window.
 3. Right-click the dash or open **Mumbl** from the application menu to open Settings. On the Audio page choose the microphone nearest to you. On the Model page keep the recommended Best (compact) model, or pick a smaller English-only one on a slow machine. On the Text page confirm automatic paste is enabled and choose whether to keep transcripts after quitting.
 4. Focus a text field. Hold the left mouse button on the dash while speaking, then release it. You can instead hold **Windows-logo key + Ctrl** and release either key. Linux calls the Windows-logo key `Super` internally. On Wayland, first [enable keyboard access](#enable-wayland-hold-to-talk), or use the dash, Settings controls, or a desktop-configured toggle shortcut.
+
+   To dictate hands-free, turn on **Tap to toggle** under **How to dictate** in Settings. Then tap the chord to start, and press it again to finish. Escape cancels. Holding the chord still works as before.
 5. The dash expands into a live volume waveform while recording and a small pulsing indicator while transcribing. Mumbl then copies the cleaned text and attempts automatic paste when the current desktop supports it.
 6. If insertion is unavailable, open Settings and use **Copy** next to the last transcript on the Overview page.
 
