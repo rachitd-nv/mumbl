@@ -435,7 +435,7 @@ impl Shared {
         }
         if config.automatic_delivery {
             let target = lock(&self.focus_target).take();
-            match mumbl_platform::deliver_text_to_checked(
+            match mumbl_platform::deliver_dictation_to_checked(
                 &transcript.cleaned,
                 target.as_ref(),
                 is_current,

@@ -293,17 +293,40 @@ pub fn primary_selection_time() -> Option<u32> {
 }
 
 /// The window's class name (for example `firefox`, `code`), tidied for display.
+/// Reads WM_CLASS over X11 directly: the xdotool packaged in Ubuntu 22.04-26.04
+/// (3.20160805) has no `getwindowclassname`.
 fn window_class_name(window_id: &str) -> Option<String> {
-    let output = Command::new("xdotool")
-        .args(["getwindowclassname", window_id])
-        .output()
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    let window: u32 = window_id.parse().ok()?;
+    let (connection, _) = x11rb::connect(None).ok()?;
+    let reply = connection
+        .get_property(
+            false,
+            window,
+            x11rb::protocol::xproto::AtomEnum::WM_CLASS,
+            x11rb::protocol::xproto::AtomEnum::STRING,
+            0,
+            256,
+        )
+        .ok()?
+        .reply()
         .ok()?;
-    let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if raw.is_empty() {
-        return None;
-    }
-    // Classes look like "firefox", "Code", "org.gnome.Nautilus", "google-chrome".
-    let last = raw.rsplit('.').next().unwrap_or(&raw);
+    drop(connection);
+    pretty_class(&wm_class(&reply.value)?)
+}
+
+/// WM_CLASS holds "instance\0Class\0"; the class part names the app.
+fn wm_class(value: &[u8]) -> Option<String> {
+    let class = value
+        .split(|&b| b == 0)
+        .nth(1)
+        .filter(|part| !part.is_empty())?;
+    Some(String::from_utf8_lossy(class).into_owned())
+}
+
+/// Classes look like "firefox", "Code", "org.gnome.Nautilus", "google-chrome".
+fn pretty_class(raw: &str) -> Option<String> {
+    let last = raw.rsplit('.').next().unwrap_or(raw);
     let words: Vec<String> = last
         .split(['-', '_'])
         .filter(|part| !part.is_empty())
@@ -380,17 +403,41 @@ pub fn deliver_text_to(text: &str, target: Option<&FocusTarget>) -> Result<Deliv
 }
 
 /// The caller checks its session before clipboard and keyboard side effects.
+/// Always pastes with Ctrl+V, so a terminal is left unchanged (Rephrase relies on it).
 pub fn deliver_text_to_checked(
     text: &str,
     target: Option<&FocusTarget>,
     is_current: impl Fn() -> bool,
 ) -> Result<DeliveryOutcome> {
+    deliver_checked(text, target, is_current, false)
+}
+
+/// Like [`deliver_text_to_checked`], but a dictation into a known X11 terminal
+/// pastes with Ctrl+Shift+V. Multiline text is only copied there, so a shell
+/// never runs a line the user hasn't reviewed.
+pub fn deliver_dictation_to_checked(
+    text: &str,
+    target: Option<&FocusTarget>,
+    is_current: impl Fn() -> bool,
+) -> Result<DeliveryOutcome> {
+    deliver_checked(text, target, is_current, true)
+}
+
+fn deliver_checked(
+    text: &str,
+    target: Option<&FocusTarget>,
+    is_current: impl Fn() -> bool,
+    terminal_aware: bool,
+) -> Result<DeliveryOutcome> {
     let session = env::var("XDG_SESSION_TYPE").unwrap_or_default();
     let x11 = session == "x11" && command_exists("xdotool");
     let wayland = session == "wayland" && command_exists("wtype");
+    let target = if x11 { target } else { None };
+    let terminal = terminal_aware && is_terminal(target);
+    let chord = if terminal { "ctrl+shift+v" } else { "ctrl+v" };
     deliver_with_steps(
         text,
-        if x11 { target } else { None },
+        target,
         is_current,
         copy_text,
         || thread::sleep(Duration::from_millis(80)),
@@ -401,9 +448,11 @@ pub fn deliver_text_to_checked(
                 .success())
         },
         || {
-            if x11 {
+            if terminal && text.contains('\n') {
+                Ok(false)
+            } else if x11 {
                 Ok(Command::new("xdotool")
-                    .args(["key", "--clearmodifiers", paste_chord(target)])
+                    .args(["key", "--clearmodifiers", chord])
                     .status()?
                     .success())
             } else if wayland {
@@ -418,14 +467,11 @@ pub fn deliver_text_to_checked(
     )
 }
 
-/// Terminals paste with Ctrl+Shift+V; in a shell Ctrl+V means "insert the next
-/// key literally". Matches the prettified class from `window_class_name`.
-fn paste_chord(target: Option<&FocusTarget>) -> &'static str {
-    const TERMINALS: [&str; 18] = [
-        "xterm",
-        "uxterm",
-        "urxvt",
-        "rxvt",
+/// Terminal emulators that paste with Ctrl+Shift+V by default, matched against
+/// the prettified class from `pretty_class`. xterm and urxvt are left out: they
+/// have no Ctrl+Shift+V paste.
+fn is_terminal(target: Option<&FocusTarget>) -> bool {
+    const TERMINALS: &[&str] = &[
         "kitty",
         "alacritty",
         "wezterm",
@@ -440,14 +486,25 @@ fn paste_chord(target: Option<&FocusTarget>) -> &'static str {
         "ptyxis",
         "blackbox",
         "st",
+        "guake",
+        "tilda",
+        "yakuake",
+        "sakura",
+        "termite",
+        "tabby",
+        "hyper",
+        "term",
+        "contour",
+        "rio",
+        "zutty",
+        "warp",
     ];
-    let terminal = target
+    target
         .and_then(|t| t.app_name.as_deref())
         .map(str::to_lowercase)
         .is_some_and(|name| {
             name.contains("terminal") || name.split_whitespace().any(|w| TERMINALS.contains(&w))
-        });
-    if terminal { "ctrl+shift+v" } else { "ctrl+v" }
+        })
 }
 
 fn deliver_with_steps(
@@ -606,44 +663,63 @@ mod tests {
     use super::*;
 
     #[test]
-    fn terminals_paste_with_ctrl_shift_v() {
-        let chord = |app: Option<&str>| {
-            paste_chord(Some(&FocusTarget {
+    fn terminals_are_recognised_from_their_wm_class() {
+        let terminal = |class: &str| {
+            is_terminal(Some(&FocusTarget {
                 window_id: "1".into(),
-                app_name: app.map(Into::into),
+                app_name: pretty_class(class),
             }))
         };
-        for app in [
-            "Gnome Terminal",
-            "Xfce4 Terminal",
-            "Lxterminal",
-            "Konsole",
-            "Kitty",
+        // Real WM_CLASS class names, run through the same prettifier as delivery.
+        for class in [
+            "Gnome-terminal",
+            "org.gnome.Console",
+            "kgx",
+            "org.gnome.Ptyxis",
+            "konsole",
+            "kitty",
             "Alacritty",
-            "XTerm",
-            "URxvt",
-            "Wezterm",
-            "Ghostty",
-            "Console",
-            "Ptyxis",
-            "St 256color",
-            "Foot",
+            "org.wezfurlong.wezterm",
+            "com.mitchellh.ghostty",
+            "Xfce4-terminal",
+            "Mate-terminal",
+            "Lxterminal",
+            "Tilix",
+            "st-256color",
+            "foot",
+            "Guake",
+            "Yakuake",
+            "cool-retro-term",
+            "com.raggesilver.BlackBox",
         ] {
-            assert_eq!(chord(Some(app)), "ctrl+shift+v", "{app}");
+            assert!(terminal(class), "{class}");
         }
-        for app in [
-            "Firefox",
+        // Ordinary apps, plus xterm/urxvt which have no Ctrl+Shift+V paste.
+        for class in [
+            "firefox",
             "Code",
             "Gedit",
-            "Slack",
-            "Google Chrome",
-            "Steam",
+            "slack",
+            "Google-chrome",
+            "steam",
             "Thunderbird",
+            "org.gnome.Nautilus",
+            "Brave-browser",
+            "XTerm",
+            "URxvt",
         ] {
-            assert_eq!(chord(Some(app)), "ctrl+v", "{app}");
+            assert!(!terminal(class), "{class}");
         }
-        assert_eq!(chord(None), "ctrl+v");
-        assert_eq!(paste_chord(None), "ctrl+v");
+        assert!(!is_terminal(None));
+        assert_eq!(
+            wm_class(b"gnome-terminal-server\0Gnome-terminal\0").as_deref(),
+            Some("Gnome-terminal")
+        );
+        assert_eq!(
+            wm_class(b"\0io.mumbl.Mumbl\0").as_deref(),
+            Some("io.mumbl.Mumbl")
+        );
+        assert_eq!(wm_class(b"only-instance\0").as_deref(), None);
     }
     use std::cell::Cell;
 
