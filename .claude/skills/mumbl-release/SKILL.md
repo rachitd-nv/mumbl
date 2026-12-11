@@ -25,10 +25,11 @@ before step 5, every time.
 ```bash
 git fetch -q --tags origin
 LAST=$(git describe --tags --abbrev=0 --match 'v[0-9]*' origin/main 2>/dev/null)  # empty = first release
-git log ${LAST:+$LAST..}origin/main --first-parent --merges --format='%s%n%b' | grep -v '^$'
+git log ${LAST:+$LAST..}origin/main --first-parent --format='%h %s'   # merge, squash and rebase alike
 ```
 
-Group the merged PRs as **Features** (new user-visible abilities), **Fixes**, and
+Map each line to its PR (the `#N` in a merge or squash subject; for a rebased commit,
+`gh pr list -R rachitd-nv/mumbl --state merged --search <sha>`). Group the merged PRs as **Features** (new user-visible abilities), **Fixes**, and
 **Other** (perf, docs, tooling). Read a PR's body when its title is unclear.
 
 ## 2. Pick the version (pre-1.0 semver)
