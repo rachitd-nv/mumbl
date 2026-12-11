@@ -1262,14 +1262,16 @@ fn corrections(ts: Vec<Token>) -> Vec<Token> {
                 // A lone "one" is a pronoun unless it ends the sentence or takes
                 // am/pm: "five, no one came", "actually one, sadly, never" and
                 // "no one" are not corrections. Wrongly skipping beats deleting words.
+                // Repeating the noun ("two tickets, no, one ticket") also ends it.
+                let stem = |w: &str| w.to_ascii_lowercase().trim_end_matches('s').to_owned();
                 let ends_value = ts[end2..]
                     .iter()
                     .find(|t| t.kind != Kind::Space)
                     .is_none_or(|t| {
                         matches!(
                             t.text.to_ascii_lowercase().as_str(),
-                            "." | "!" | "?" | "am" | "pm"
-                        )
+                            "." | "!" | "?" | ";" | ":" | ")" | "am" | "pm"
+                        ) || unit.is_some_and(|u| stem(&t.text) == stem(&ts[u].text))
                     });
                 if end2 == k + 1
                     && ts[k].text.eq_ignore_ascii_case("one")
@@ -1729,6 +1731,8 @@ mod tests {
             ),
             ("I need one more screw", "I need 1 more screw."),
             ("at two, sorry, one pm", "At 1pm."),
+            ("two tickets, no, one ticket", "1 ticket."),
+            ("it was two, I mean one; fine", "It was 1; fine."),
             (
                 "We ordered two lunches, actually one, sadly, never arrived.",
                 "We ordered 2 lunches, actually 1, sadly, never arrived.",
