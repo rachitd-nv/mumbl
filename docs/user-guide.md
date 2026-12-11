@@ -22,6 +22,10 @@ mumblctl install-model silero-vad
 
 `large-v3-turbo-q5_0` is the default, shown as **Best (compact)** with a Recommended badge in Settings. It is roughly 574 MB, recognises any language, and is the most accurate choice that still runs acceptably on a CPU. For a GPU, **Best (faster)** (`large-v3-turbo`, 1.6 GB) uses the unquantised Turbo model, while **Best (accuracy)** (`large-v3`, 3.1 GB) prioritises accuracy over speed. The English-only profiles are smaller and faster: Fast (`tiny.en`, 75 MB), Balanced (`base.en`, 142 MB), Accurate (`small.en`, 466 MB), and Precise (`medium.en`, 1.5 GB, slow without a GPU). Each row on the Model page shows whether a profile is English-only or handles any language. Install any of them from Settings or with `mumblctl install-model NAME`. The model download is verified against the checksum supplied by the model host. Mumbl works offline after installation.
 
+### Which build am I running?
+
+The Settings sidebar and **Diagnostics → Copy diagnostics** show the build. `v0.6.0` is that release exactly. `v0.6.0-3-g6376b65` is a build 3 commits after v0.6.0, at commit `6376b65`, such as a pull-request test build. Before the first tagged release it reads `v0.5.3 (6376b65)`. A build made without git shows only the version number.
+
 ## First run
 
 1. Start **Mumbl** from the application menu, or run `mumblctl show`.
