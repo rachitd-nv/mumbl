@@ -14,11 +14,7 @@ The model is stored in your user account and is not bundled into the package. In
 mumblctl install-model large-v3-turbo-q5_0
 ```
 
-Optionally install the small voice activity model as well. It trims silence before recognition, speeds up short dictations, and stops silent recordings from producing phantom words:
-
-```bash
-mumblctl install-model silero-vad
-```
+This also downloads the small Silero voice activity model (under 1 MB). It trims silence before recognition, speeds up short dictations, and stops silent recordings from producing phantom words. If that download fails, the speech model still works; retry with `mumblctl install-model silero-vad`.
 
 `large-v3-turbo-q5_0` is the default, shown as **Best (compact)** with a Recommended badge in Settings. It is roughly 574 MB, recognises any language, and is the most accurate choice that still runs acceptably on a CPU. For a GPU, **Best (faster)** (`large-v3-turbo`, 1.6 GB) uses the unquantised Turbo model, while **Best (accuracy)** (`large-v3`, 3.1 GB) prioritises accuracy over speed. The English-only profiles are smaller and faster: Fast (`tiny.en`, 75 MB), Balanced (`base.en`, 142 MB), Accurate (`small.en`, 466 MB), and Precise (`medium.en`, 1.5 GB, slow without a GPU). Each row on the Model page shows whether a profile is English-only or handles any language. Install any of them from Settings or with `mumblctl install-model NAME`. The model download is verified against the checksum supplied by the model host. Mumbl works offline after installation.
 

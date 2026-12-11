@@ -89,9 +89,8 @@ install -m 0644 "$project_dir/packaging/71-mumbl-keyboard.rules" "$setup_dir/71-
 command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$icons_root" || true
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$applications_dir" || true
 
-# Both downloads are skipped when the model is already installed and intact.
+# Fetches the Silero model too; both are skipped when already installed and intact.
 "$bin_dir/mumblctl" install-model large-v3-turbo-q5_0
-"$bin_dir/mumblctl" install-model silero-vad || printf 'Optional Silero voice activity model not installed.\n' >&2
 
 # setsid alone leaves Mumbl in the caller's cgroup, so it was killed whenever
 # the terminal or agent session that ran this script was stopped. Its own

@@ -100,7 +100,7 @@ impl MumblApp {
                     muted(if vad {
                         "Silero trims leading and trailing silence and returns nothing for silent recordings."
                     } else {
-                        "Install Silero to trim silence and avoid phantom phrases."
+                        "Silero comes with any speech model but is missing; its download may have failed. Install it to trim silence and avoid phantom phrases."
                     })
                     .size(13.0),
                 )

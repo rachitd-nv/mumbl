@@ -74,7 +74,7 @@ impl MumblApp {
                 } else {
                     "not installed".to_owned()
                 },
-                "Optional. Run `mumblctl install-model silero-vad`.",
+                "Installed with any speech model. Retry with `mumblctl install-model silero-vad`.",
             ),
         ];
 
