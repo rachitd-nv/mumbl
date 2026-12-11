@@ -1254,6 +1254,13 @@ fn corrections(ts: Vec<Token>) -> Vec<Token> {
                 if same != numeric {
                     continue;
                 }
+                // "five, no one came" and "two, actually one of them" are not corrections.
+                if end2 == k + 1
+                    && ts[k].text.eq_ignore_ascii_case("one")
+                    && pronoun_one(&ts, &ts[..k], end2)
+                {
+                    continue;
+                }
                 // "two apples, no, three" keeps the noun for the new value.
                 let bare = ts[end2..]
                     .iter()
@@ -1306,7 +1313,7 @@ fn pronoun_one(ts: &[Token], out: &[Token], end: usize) -> bool {
                 | "wrong"
                 | "big"
         )
-    }) || next.is_some_and(|n| matches!(n.as_str(), "another" | "by" | "day" | "of"))
+    }) || next.is_some_and(|n| matches!(n.as_str(), "another" | "by" | "day" | "more" | "of"))
 }
 fn previous_word(out: &[Token]) -> Option<String> {
     out.iter()
@@ -1684,6 +1691,25 @@ mod tests {
             ("one of the best", "One of the best."),
             ("one point five", "1.5."),
             ("I actually like three", "I actually like 3."),
+            // Issue #34: pronoun "one" after a marker is not a correction.
+            (
+                "I called at three no one answered.",
+                "I called at 3 no one answered.",
+            ),
+            (
+                "We waited until five, no one came.",
+                "We waited until 5, no one came.",
+            ),
+            (
+                "Table two, actually one of them is broken.",
+                "Table 2, actually one of them is broken.",
+            ),
+            (
+                "Seats for four, sorry, one more question.",
+                "Seats for 4, sorry, one more question.",
+            ),
+            ("I'll take two, no, one", "I'll take 1."),
+            ("meet at ten, no ten thirty", "Meet at 10:30."),
             (
                 "hello period I hate this scratch that I love this",
                 "Hello. I love this.",
