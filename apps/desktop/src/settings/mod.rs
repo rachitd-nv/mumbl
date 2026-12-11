@@ -237,7 +237,7 @@ impl MumblApp {
                                     .size(16.0)
                                     .family(crate::fonts::semibold()),
                             );
-                            ui.label(muted(format!("v{}", env!("CARGO_PKG_VERSION"))).size(11.0));
+                            ui.label(muted(env!("MUMBL_BUILD")).size(11.0));
                         });
                         ui.label(muted("Offline dictation").size(11.5));
                     });

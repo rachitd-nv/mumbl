@@ -69,6 +69,8 @@ auth failure, tell the user to run `coderabbit auth login`; don't log in yoursel
 - **Tests:** a bug fix includes a test that fails without the fix; new logic
   has a test; `#[ignore]`d live tests are documented.
 - **Docs:** user-visible behavior change updates `docs/user-guide.md`.
+- **Version:** the change does not edit `[workspace.package] version` in
+  `Cargo.toml`; only release PRs do (see the `mumbl-release` skill).
 
 ## 3. Verify every finding
 

@@ -88,8 +88,8 @@ impl MumblApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if quiet_button(ui, "Copy diagnostics").clicked() {
                         let mut text = format!(
-                            "Mumbl v{}\n{} ({})\nstatus: {}\n",
-                            env!("CARGO_PKG_VERSION"),
+                            "Mumbl {}\n{} ({})\nstatus: {}\n",
+                            env!("MUMBL_BUILD"),
                             report.desktop,
                             report.session_type,
                             status
