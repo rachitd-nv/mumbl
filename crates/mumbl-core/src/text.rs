@@ -1254,18 +1254,21 @@ fn corrections(ts: Vec<Token>) -> Vec<Token> {
                 if same != numeric {
                     continue;
                 }
-                // "five, no one came" and "two, actually one of them" are not corrections.
-                if end2 == k + 1
-                    && ts[k].text.eq_ignore_ascii_case("one")
-                    && pronoun_one(&ts, &ts[..k], end2)
-                {
-                    continue;
-                }
                 // "two apples, no, three" keeps the noun for the new value.
                 let bare = ts[end2..]
                     .iter()
                     .find(|t| t.kind != Kind::Space)
                     .is_none_or(|t| t.kind != Kind::Word);
+                // A lone "one" is a pronoun unless it ends the phrase: "five, no
+                // one came", "two, actually one of them", "no one" are not corrections.
+                if end2 == k + 1
+                    && ts[k].text.eq_ignore_ascii_case("one")
+                    && (!bare
+                        || ts[marker_end - 1].text.eq_ignore_ascii_case("no")
+                            && ts[marker_end..k].iter().all(|t| t.kind == Kind::Space))
+                {
+                    continue;
+                }
                 if let Some(u) = unit.filter(|_| bare) {
                     out.extend_from_slice(&ts[k..end2]);
                     out.push(token(" ", Kind::Space));
@@ -1313,7 +1316,7 @@ fn pronoun_one(ts: &[Token], out: &[Token], end: usize) -> bool {
                 | "wrong"
                 | "big"
         )
-    }) || next.is_some_and(|n| matches!(n.as_str(), "another" | "by" | "day" | "more" | "of"))
+    }) || next.is_some_and(|n| matches!(n.as_str(), "another" | "by" | "day" | "of"))
 }
 fn previous_word(out: &[Token]) -> Option<String> {
     out.iter()
@@ -1706,9 +1709,15 @@ mod tests {
             ),
             (
                 "Seats for four, sorry, one more question.",
-                "Seats for 4, sorry, one more question.",
+                "Seats for 4, sorry, 1 more question.",
             ),
             ("I'll take two, no, one", "I'll take 1."),
+            ("four, no five, make that one", "1."),
+            (
+                "We ordered two lunches, actually one never arrived.",
+                "We ordered 2 lunches, actually 1 never arrived.",
+            ),
+            ("I need one more screw", "I need 1 more screw."),
             ("meet at ten, no ten thirty", "Meet at 10:30."),
             (
                 "hello period I hate this scratch that I love this",
