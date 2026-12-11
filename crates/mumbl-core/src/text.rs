@@ -1259,6 +1259,28 @@ fn corrections(ts: Vec<Token>) -> Vec<Token> {
                     .iter()
                     .find(|t| t.kind != Kind::Space)
                     .is_none_or(|t| t.kind != Kind::Word);
+                // A lone "one" is a pronoun unless it ends the sentence or takes
+                // am/pm: "five, no one came", "actually one, sadly, never" and
+                // "no one" are not corrections. Wrongly skipping beats deleting words.
+                // Repeating the noun ("two tickets, no, one ticket") also ends it.
+                let stem = |w: &str| w.to_ascii_lowercase().trim_end_matches('s').to_owned();
+                let ends_value = ts[end2..]
+                    .iter()
+                    .find(|t| t.kind != Kind::Space)
+                    .is_none_or(|t| {
+                        matches!(
+                            t.text.to_ascii_lowercase().as_str(),
+                            "." | "!" | "?" | ";" | ":" | ")" | "am" | "pm"
+                        ) || unit.is_some_and(|u| stem(&t.text) == stem(&ts[u].text))
+                    });
+                if end2 == k + 1
+                    && ts[k].text.eq_ignore_ascii_case("one")
+                    && (!ends_value
+                        || ts[marker_end - 1].text.eq_ignore_ascii_case("no")
+                            && ts[marker_end..k].iter().all(|t| t.kind == Kind::Space))
+                {
+                    continue;
+                }
                 if let Some(u) = unit.filter(|_| bare) {
                     out.extend_from_slice(&ts[k..end2]);
                     out.push(token(" ", Kind::Space));
@@ -1684,6 +1706,38 @@ mod tests {
             ("one of the best", "One of the best."),
             ("one point five", "1.5."),
             ("I actually like three", "I actually like 3."),
+            // Issue #34: pronoun "one" after a marker is not a correction.
+            (
+                "I called at three no one answered.",
+                "I called at 3 no one answered.",
+            ),
+            (
+                "We waited until five, no one came.",
+                "We waited until 5, no one came.",
+            ),
+            (
+                "Table two, actually one of them is broken.",
+                "Table 2, actually one of them is broken.",
+            ),
+            (
+                "Seats for four, sorry, one more question.",
+                "Seats for 4, sorry, 1 more question.",
+            ),
+            ("I'll take two, no, one", "I'll take 1."),
+            ("four, no five, make that one", "1."),
+            (
+                "We ordered two lunches, actually one never arrived.",
+                "We ordered 2 lunches, actually 1 never arrived.",
+            ),
+            ("I need one more screw", "I need 1 more screw."),
+            ("at two, sorry, one pm", "At 1pm."),
+            ("two tickets, no, one ticket", "1 ticket."),
+            ("it was two, I mean one; fine", "It was 1; fine."),
+            (
+                "We ordered two lunches, actually one, sadly, never arrived.",
+                "We ordered 2 lunches, actually 1, sadly, never arrived.",
+            ),
+            ("meet at ten, no ten thirty", "Meet at 10:30."),
             (
                 "hello period I hate this scratch that I love this",
                 "Hello. I love this.",
