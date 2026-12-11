@@ -313,147 +313,11 @@ impl Shared {
         self.set_status("Finalizing audio…");
         let shared = self.clone();
         thread::spawn(move || {
-            let result = (|| -> Result<()> {
-                let recording = recorder.stop()?;
-                if recording.duration > Duration::from_secs(mumbl_core::MAX_RECORDING_SECONDS) {
-                    bail!("recording exceeded the 120 second limit")
-                }
-                lock(&shared.machine).transition(id, SessionPhase::Transcribing)?;
-                shared.set_status("Transcribing locally…");
-                // The pump has been transcribing committed phrases during the
-                // recording; only the tail chunk is usually still outstanding.
-                let (pieces, config) = pump
-                    .context("chunk transcription was not running")?
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("chunk transcription thread panicked"))?;
-                // Export outside the session lock so cancellation can advance
-                // the ID promptly. A cancelled export is removed before it is
-                // exposed as the latest snippet.
-                if config.save_audio_snippets {
-                    match save_snippet(&recording, id) {
-                        Ok(path) => {
-                            let machine = lock(&shared.machine);
-                            if machine.id() != id {
-                                drop(machine);
-                                let _ = fs::remove_file(&path);
-                                bail!("session was cancelled")
-                            }
-                            *lock(&shared.last_snippet) = Some((id, path));
-                        }
-                        Err(error) => shared.set_error(format!(
-                            "Could not save audio snippet: {error:#}. Transcription will continue."
-                        )),
-                    }
-                }
-                if lock(&shared.machine).id() != id {
-                    bail!("session was cancelled")
-                }
-                let pieces = pieces?;
-                // Keep the capture file alive until every chunk has been read.
-                drop(recording);
-                let raw = mumbl_core::join_pieces(&pieces);
-                if raw.trim().is_empty() {
-                    return Err(NoSpeechDetected.into());
-                }
-                let (app, window) = lock(&shared.focus_target)
-                    .as_ref()
-                    .map_or((None, None), |t| {
-                        (t.app_name.clone(), Some(t.window_id.clone()))
-                    });
-                let style = mumbl_core::style_for(&config.app_profiles, app.as_deref());
-                let previous = lock(&shared.last_delivery)
-                    .as_ref()
-                    .filter(|d| d.window == window && d.at.elapsed() < CONTINUE_WITHIN)
-                    .map(|d| d.text.clone());
-                let mut transcript = lock(&shared.machine).finish_after(
-                    id,
-                    raw,
-                    &config.replacements,
-                    &style.options(&config.text_cleanup),
-                    previous.as_deref(),
-                )?;
-                transcript.cleaned = style.finish(transcript.cleaned);
-                if transcript.cleaned.is_empty() {
-                    return Err(NoSpeechDetected.into());
-                }
-                if config.transforms.enabled
-                    && config.transforms.auto_apply
-                    && !transcript.cleaned.trim().is_empty()
-                {
-                    lock(&shared.machine).transition(id, SessionPhase::Transforming)?;
-                    shared.set_status(format!(
-                        "Applying {} locally…",
-                        config.transforms.mode.label()
-                    ));
-                    match crate::transforms::transform(
-                        &config.transforms,
-                        &transcript.cleaned,
-                        || lock(&shared.machine).id() == id,
-                    ) {
-                        Ok(text) => {
-                            let text = crate::transforms::preserve_delivery_boundaries(
-                                &transcript.cleaned,
-                                &text,
-                            );
-                            lock(&shared.machine).finish_transform(id, text.clone())?;
-                            transcript.cleaned = text;
-                        }
-                        Err(error) => {
-                            if lock(&shared.machine).id() == id {
-                                shared.remember(&transcript, app, config.keep_history);
-                            }
-                            return Err(error);
-                        }
-                    }
-                }
-                shared.remember(&transcript, app, config.keep_history);
-                shared.set_status("Transcript ready");
-                let _delivery = lock(&shared.delivery_gate);
-                let is_current = || lock(&shared.machine).id() == id;
-                if !is_current() {
-                    bail!("session was cancelled");
-                }
-                if config.automatic_delivery {
-                    let target = lock(&shared.focus_target).take();
-                    match mumbl_platform::deliver_text_to_checked(
-                        &transcript.cleaned,
-                        target.as_ref(),
-                        is_current,
-                    )? {
-                        mumbl_platform::DeliveryOutcome::Attempted => {
-                            *lock(&shared.last_delivery) = Some(Delivered {
-                                window: window.clone(),
-                                at: Instant::now(),
-                                text: transcript.cleaned.clone(),
-                            });
-                            let mut machine = lock(&shared.machine);
-                            machine.transition(id, SessionPhase::DeliveryAttempted)?;
-                            machine.transition(id, SessionPhase::Idle)?;
-                            drop(machine);
-                            shared.set_status(
-                                match target.as_ref().and_then(|t| t.app_name.as_deref()) {
-                                    Some(app) => format!("Paste attempted in {app}. Check the field; your transcript is available in Settings."),
-                                    None => "Paste attempted. Check the field; your transcript is available in Settings.".to_owned(),
-                                },
-                            );
-                            shared.mark_dictated();
-                        }
-                        mumbl_platform::DeliveryOutcome::ManualRequired => shared.set_status(
-                            "Automatic paste is unavailable here; the transcript is on the clipboard.",
-                        ),
-                        mumbl_platform::DeliveryOutcome::Cancelled => {}
-                    }
-                } else {
-                    *lock(&shared.focus_target) = None;
-                    mumbl_platform::copy_text(&transcript.cleaned)?;
-                    if !is_current() {
-                        bail!("session was cancelled");
-                    }
-                    shared.set_status("Copied to the clipboard.");
-                    shared.mark_dictated();
-                }
-                Ok(())
-            })();
+            // No duration check here: the overlay's auto-stop fires at the cap, so
+            // the stopped length is always slightly over it (issue #7).
+            let result = recorder
+                .stop()
+                .and_then(|recording| shared.finish_recording(id, recording, pump));
             if let Err(error) = result {
                 let current = lock(&shared.machine).id();
                 if current != id {
@@ -472,6 +336,143 @@ impl Shared {
                 }
             }
         });
+        Ok(())
+    }
+
+    fn finish_recording(
+        self: &Arc<Self>,
+        id: u64,
+        recording: mumbl_audio::Recording,
+        pump: Option<ChunkPump>,
+    ) -> Result<()> {
+        lock(&self.machine).transition(id, SessionPhase::Transcribing)?;
+        self.set_status("Transcribing locally…");
+        // The pump has been transcribing committed phrases during the
+        // recording; only the tail chunk is usually still outstanding.
+        let (pieces, config) = pump
+            .context("chunk transcription was not running")?
+            .join()
+            .map_err(|_| anyhow::anyhow!("chunk transcription thread panicked"))?;
+        // Export outside the session lock so cancellation can advance
+        // the ID promptly. A cancelled export is removed before it is
+        // exposed as the latest snippet.
+        if config.save_audio_snippets {
+            match save_snippet(&recording, id) {
+                Ok(path) => {
+                    let machine = lock(&self.machine);
+                    if machine.id() != id {
+                        drop(machine);
+                        let _ = fs::remove_file(&path);
+                        bail!("session was cancelled")
+                    }
+                    *lock(&self.last_snippet) = Some((id, path));
+                }
+                Err(error) => self.set_error(format!(
+                    "Could not save audio snippet: {error:#}. Transcription will continue."
+                )),
+            }
+        }
+        if lock(&self.machine).id() != id {
+            bail!("session was cancelled")
+        }
+        let pieces = pieces?;
+        // Keep the capture file alive until every chunk has been read.
+        drop(recording);
+        let raw = mumbl_core::join_pieces(&pieces);
+        if raw.trim().is_empty() {
+            return Err(NoSpeechDetected.into());
+        }
+        let (app, window) = lock(&self.focus_target).as_ref().map_or((None, None), |t| {
+            (t.app_name.clone(), Some(t.window_id.clone()))
+        });
+        let style = mumbl_core::style_for(&config.app_profiles, app.as_deref());
+        let previous = lock(&self.last_delivery)
+            .as_ref()
+            .filter(|d| d.window == window && d.at.elapsed() < CONTINUE_WITHIN)
+            .map(|d| d.text.clone());
+        let mut transcript = lock(&self.machine).finish_after(
+            id,
+            raw,
+            &config.replacements,
+            &style.options(&config.text_cleanup),
+            previous.as_deref(),
+        )?;
+        transcript.cleaned = style.finish(transcript.cleaned);
+        if transcript.cleaned.is_empty() {
+            return Err(NoSpeechDetected.into());
+        }
+        if config.transforms.enabled
+            && config.transforms.auto_apply
+            && !transcript.cleaned.trim().is_empty()
+        {
+            lock(&self.machine).transition(id, SessionPhase::Transforming)?;
+            self.set_status(format!(
+                "Applying {} locally…",
+                config.transforms.mode.label()
+            ));
+            match crate::transforms::transform(&config.transforms, &transcript.cleaned, || {
+                lock(&self.machine).id() == id
+            }) {
+                Ok(text) => {
+                    let text =
+                        crate::transforms::preserve_delivery_boundaries(&transcript.cleaned, &text);
+                    lock(&self.machine).finish_transform(id, text.clone())?;
+                    transcript.cleaned = text;
+                }
+                Err(error) => {
+                    if lock(&self.machine).id() == id {
+                        self.remember(&transcript, app, config.keep_history);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        self.remember(&transcript, app, config.keep_history);
+        self.set_status("Transcript ready");
+        let _delivery = lock(&self.delivery_gate);
+        let is_current = || lock(&self.machine).id() == id;
+        if !is_current() {
+            bail!("session was cancelled");
+        }
+        if config.automatic_delivery {
+            let target = lock(&self.focus_target).take();
+            match mumbl_platform::deliver_text_to_checked(
+                &transcript.cleaned,
+                target.as_ref(),
+                is_current,
+            )? {
+                mumbl_platform::DeliveryOutcome::Attempted => {
+                    *lock(&self.last_delivery) = Some(Delivered {
+                        window: window.clone(),
+                        at: Instant::now(),
+                        text: transcript.cleaned.clone(),
+                    });
+                    let mut machine = lock(&self.machine);
+                    machine.transition(id, SessionPhase::DeliveryAttempted)?;
+                    machine.transition(id, SessionPhase::Idle)?;
+                    drop(machine);
+                    self.set_status(
+                        match target.as_ref().and_then(|t| t.app_name.as_deref()) {
+                            Some(app) => format!("Paste attempted in {app}. Check the field; your transcript is available in Settings."),
+                            None => "Paste attempted. Check the field; your transcript is available in Settings.".to_owned(),
+                        },
+                    );
+                    self.mark_dictated();
+                }
+                mumbl_platform::DeliveryOutcome::ManualRequired => self.set_status(
+                    "Automatic paste is unavailable here; the transcript is on the clipboard.",
+                ),
+                mumbl_platform::DeliveryOutcome::Cancelled => {}
+            }
+        } else {
+            *lock(&self.focus_target) = None;
+            mumbl_platform::copy_text(&transcript.cleaned)?;
+            if !is_current() {
+                bail!("session was cancelled");
+            }
+            self.set_status("Copied to the clipboard.");
+            self.mark_dictated();
+        }
         Ok(())
     }
 
@@ -800,6 +801,79 @@ mod tests {
             .finish(id, raw, &[], &config.text_cleanup)
             .unwrap();
         assert_eq!(result.cleaned, "Hello. World.");
+    }
+
+    #[test]
+    fn recording_just_over_the_cap_is_still_delivered() {
+        const CHILD_HOME: &str = "MUMBL_OVER_CAP_TEST_HOME";
+        if std::env::var_os(CHILD_HOME).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            // A fake xclip on an isolated PATH catches the delivered text
+            // without touching the real clipboard.
+            let clip = dir.path().join("xclip");
+            fs::write(
+                &clip,
+                format!(
+                    "#!/bin/sh\nIFS= read -r line\nprintf '%s' \"$line\" > '{}'\n",
+                    dir.path().join("clipboard").display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&clip, fs::Permissions::from_mode(0o700)).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "session::tests::recording_just_over_the_cap_is_still_delivered",
+                ])
+                .env(CHILD_HOME, dir.path())
+                .env("PATH", dir.path())
+                .env_remove("XDG_SESSION_TYPE")
+                .env("XDG_DATA_HOME", dir.path())
+                .env("XDG_CONFIG_HOME", dir.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                fs::read_to_string(dir.path().join("clipboard")).unwrap(),
+                "Hello world."
+            );
+            return;
+        }
+
+        let home = PathBuf::from(std::env::var(CHILD_HOME).unwrap());
+        let shared = isolated_shared(home.join("history.jsonl"));
+        let id = lock(&shared.machine).start().unwrap();
+        lock(&shared.machine)
+            .transition(id, SessionPhase::Finalizing)
+            .unwrap();
+        let raw_path = home.join("audio.raw");
+        fs::write(&raw_path, vec![0_u8; 6400]).unwrap();
+        let recording = mumbl_audio::Recording {
+            raw_path,
+            // What Recorder::stop reports after the overlay's auto-stop.
+            duration: Duration::from_secs(mumbl_core::MAX_RECORDING_SECONDS)
+                + Duration::from_millis(250),
+            bytes: 6400,
+        };
+        let config = UserConfig {
+            automatic_delivery: false,
+            ..UserConfig::default()
+        };
+        let pump = thread::spawn(move || {
+            let piece = SpokenPiece {
+                text: "hello world".into(),
+                start_ms: 0,
+                end_ms: 1000,
+            };
+            (Ok(vec![piece]), config)
+        });
+        shared.finish_recording(id, recording, Some(pump)).unwrap();
+        assert_eq!(lock(&shared.history)[0].text, "Hello world.");
     }
 }
 
