@@ -16,7 +16,7 @@ GNOME/KDE Wayland behavior must be certified on each declared OS release. Run `m
 
 ## Build and run
 
-For a fresh Debian or Ubuntu x86-64 desktop, run the user-local installer from the checkout. It installs missing system packages, bootstraps the pinned Rust toolchain if needed, builds the app, downloads the default speech model and optional Silero model, and starts Mumbl in a graphical session:
+For a fresh Debian or Ubuntu x86-64 desktop, run the user-local installer from the checkout. It installs missing system packages, bootstraps the pinned Rust toolchain if needed, builds the app, downloads the default speech model and the Silero silence filter, and starts Mumbl in a graphical session:
 
 ```bash
 ./scripts/install-user.sh
@@ -29,8 +29,7 @@ For a manual build, prerequisites are Rust 1.95.0, C/C++ build tools, CMake, cla
 ```bash
 cargo build --release --workspace
 target/release/mumblctl doctor
-target/release/mumblctl install-model large-v3-turbo-q5_0
-target/release/mumblctl install-model silero-vad   # optional: trims silence, avoids false phrases
+target/release/mumblctl install-model large-v3-turbo-q5_0   # also fetches the Silero silence filter
 target/release/mumblctl show
 ```
 
@@ -50,7 +49,7 @@ Run the installer again after `git pull` to update. It restarts a running Mumbl 
 
 Both the user-local installer and the Debian package install the same Mumbl launcher icon in scalable SVG and 256-pixel PNG formats. The desktop app also embeds the PNG for its windows.
 
-Finished phrases are recognised during natural pauses while you are still speaking, so after release only the last phrase remains to process. This can be turned off with **Transcribe while recording** on the Audio page of Settings to transcribe the whole recording at once. With the optional Silero voice activity model installed, the worker also trims leading and trailing silence and returns nothing for silent recordings instead of guessing.
+Finished phrases are recognised during natural pauses while you are still speaking, so after release only the last phrase remains to process. This can be turned off with **Transcribe while recording** on the Audio page of Settings to transcribe the whole recording at once. With the Silero voice activity model, which is installed with any speech model, the worker also trims leading and trailing silence and returns nothing for silent recordings instead of guessing.
 
 The app stores settings under `$XDG_CONFIG_HOME/mumbl`, models under `$XDG_DATA_HOME/mumbl/models`, and its protected control socket/temporary audio under `$XDG_RUNTIME_DIR/mumbl`. Temporary audio is deleted after recognition or cancellation. The Overview page keeps recent transcripts in memory while Mumbl runs. Persistent history is off by default; turn on **Keep transcripts** on the Text page to save the newest 500 entries in `$XDG_DATA_HOME/mumbl/history.jsonl` (readable only by you). Turning it off deletes the saved history.
 

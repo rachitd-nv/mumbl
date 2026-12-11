@@ -151,8 +151,21 @@ pub fn model_url(name: &str) -> Result<String> {
     ))
 }
 
+/// Installing a speech model also fetches the small Silero model, without
+/// which Whisper can invent phrases from silence. Its failure is not fatal.
 pub fn install_model(name: &str) -> Result<PathBuf> {
     let name = canonical_model_name(name);
+    let path = install_one_model(name)?;
+    if name != VAD_MODEL
+        && installed_vad_model().is_none()
+        && let Err(error) = install_one_model(VAD_MODEL)
+    {
+        eprintln!("Silero voice activity model not installed: {error:#}");
+    }
+    Ok(path)
+}
+
+fn install_one_model(name: &str) -> Result<PathBuf> {
     let url = model_url(name)?;
     let minimum_size = minimum_model_size(name);
     let destination = model_path(name);
