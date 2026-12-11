@@ -34,6 +34,18 @@ pub(crate) struct Delivered {
     text: String,
 }
 
+/// The previous delivery a new dictation continues, if any. Each terminal
+/// dictation is a new command: a joining space there would also hide the
+/// command from bash history under HISTCONTROL=ignorespace.
+fn continuation(
+    last: Option<&Delivered>,
+    window: &Option<String>,
+    terminal: bool,
+) -> Option<String> {
+    last.filter(|d| !terminal && d.window == *window && d.at.elapsed() < CONTINUE_WITHIN)
+        .map(|d| d.text.clone())
+}
+
 /// How long a delivery stays open for continuation.
 const CONTINUE_WITHIN: Duration = Duration::from_secs(5 * 60);
 
@@ -381,14 +393,18 @@ impl Shared {
         if raw.trim().is_empty() {
             return Err(NoSpeechDetected.into());
         }
-        let (app, window) = lock(&self.focus_target).as_ref().map_or((None, None), |t| {
-            (t.app_name.clone(), Some(t.window_id.clone()))
-        });
+        let (app, window, terminal) =
+            lock(&self.focus_target)
+                .as_ref()
+                .map_or((None, None, false), |t| {
+                    (
+                        t.app_name.clone(),
+                        Some(t.window_id.clone()),
+                        mumbl_platform::is_terminal(Some(t)),
+                    )
+                });
         let style = mumbl_core::style_for(&config.app_profiles, app.as_deref());
-        let previous = lock(&self.last_delivery)
-            .as_ref()
-            .filter(|d| d.window == window && d.at.elapsed() < CONTINUE_WITHIN)
-            .map(|d| d.text.clone());
+        let previous = continuation(lock(&self.last_delivery).as_ref(), &window, terminal);
         let mut transcript = lock(&self.machine).finish_after(
             id,
             raw,
@@ -634,6 +650,22 @@ impl Shared {
 mod tests {
     use super::*;
     use std::{os::unix::fs::PermissionsExt, process::Command, sync::Barrier};
+
+    #[test]
+    fn terminal_dictations_do_not_continue_the_previous_one() {
+        let window = Some("42".to_owned());
+        let last = Delivered {
+            window: window.clone(),
+            at: Instant::now(),
+            text: "Hello.".into(),
+        };
+        assert_eq!(
+            continuation(Some(&last), &window, false).as_deref(),
+            Some("Hello.")
+        );
+        assert_eq!(continuation(Some(&last), &window, true), None);
+        assert_eq!(continuation(Some(&last), &Some("7".into()), false), None);
+    }
 
     fn isolated_shared(path: PathBuf) -> Arc<Shared> {
         let mut shared = Shared::new();

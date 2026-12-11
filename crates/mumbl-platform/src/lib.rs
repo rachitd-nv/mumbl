@@ -293,17 +293,38 @@ pub fn primary_selection_time() -> Option<u32> {
 }
 
 /// The window's class name (for example `firefox`, `code`), tidied for display.
+/// Read from WM_CLASS over X11 directly: xdotool 3.20160805 (Debian, Ubuntu
+/// 22.04-26.04) has no `getwindowclassname`, and this needs no extra package.
 fn window_class_name(window_id: &str) -> Option<String> {
-    let output = Command::new("xdotool")
-        .args(["getwindowclassname", window_id])
-        .output()
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+    let window: u32 = window_id.parse().ok()?;
+    let (connection, _) = x11rb::connect(None).ok()?;
+    let reply = connection
+        // 8192 longs, as Xlib's XGetClassHint reads (BUFSIZ).
+        .get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 8192)
+        .ok()?
+        .reply()
         .ok()?;
-    let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    // A truncated read would give a partial, wrong class.
+    if reply.bytes_after != 0 || reply.format != 8 {
+        return None;
+    }
+    app_name_from_class(&class_from_wm_class(&reply.value)?)
+}
+
+/// WM_CLASS holds "instance\0Class\0" in Latin-1 (ICCCM STRING); the class
+/// half names the app.
+fn class_from_wm_class(value: &[u8]) -> Option<String> {
+    let class = value.split(|&b| b == 0).nth(1).filter(|c| !c.is_empty())?;
+    Some(class.iter().map(|&b| char::from(b)).collect())
+}
+
+fn app_name_from_class(raw: &str) -> Option<String> {
     if raw.is_empty() {
         return None;
     }
     // Classes look like "firefox", "Code", "org.gnome.Nautilus", "google-chrome".
-    let last = raw.rsplit('.').next().unwrap_or(&raw);
+    let last = raw.rsplit('.').next().unwrap_or(raw);
     let words: Vec<String> = last
         .split(['-', '_'])
         .filter(|part| !part.is_empty())
@@ -379,6 +400,72 @@ pub fn deliver_text_to(text: &str, target: Option<&FocusTarget>) -> Result<Deliv
     deliver_text_to_checked(text, target, || true)
 }
 
+/// Whether the target is a terminal that pastes the clipboard with
+/// Ctrl+Shift+V (Ctrl+V there is readline's quoted-insert). Exact names only,
+/// as `app_name_from_class` reports them: xterm and urxvt use other chords.
+/// Only X11 reports a focused app, so this is always false on Wayland.
+pub fn is_terminal(target: Option<&FocusTarget>) -> bool {
+    target
+        .and_then(|target| target.app_name.as_deref())
+        .is_some_and(|app| {
+            let app: String = app.chars().filter(|c| *c != ' ').collect();
+            [
+                "alacritty",
+                "blackbox",
+                "console",
+                "foot",
+                "footclient",
+                "ghostty",
+                "gnometerminal",
+                "gnometerminalserver",
+                "guake",
+                "kgx",
+                "kitty",
+                "konsole",
+                "lxterminal",
+                "mateterminal",
+                "ptyxis",
+                "qterminal",
+                "sakura",
+                "st256color",
+                "tabby",
+                "terminator",
+                "terminology",
+                "tilix",
+                "warp",
+                "wezterm",
+                "xfce4terminal",
+                "yakuake",
+            ]
+            .iter()
+            .any(|name| app.eq_ignore_ascii_case(name))
+        })
+}
+
+/// Whether pasting can replace highlighted text in the target. No terminal
+/// can, including xterm and urxvt, which `is_terminal` leaves out.
+pub fn replaces_selection(target: Option<&FocusTarget>) -> bool {
+    let other_terminal = target
+        .and_then(|target| target.app_name.as_deref())
+        .is_some_and(|app| {
+            ["XTerm", "UXTerm", "URxvt", "Rxvt"]
+                .iter()
+                .any(|t| app.eq_ignore_ascii_case(t))
+        });
+    !is_terminal(target) && !other_terminal
+}
+
+/// The X11 paste chord, or None to leave the text on the clipboard. Multi-line
+/// text never goes to a terminal automatically: shells without bracketed paste
+/// would run each line before the user could review it.
+fn x11_paste_keys(terminal: bool, text: &str) -> Option<&'static str> {
+    match (terminal, text.contains(['\n', '\r'])) {
+        (false, _) => Some("ctrl+v"),
+        (true, false) => Some("ctrl+shift+v"),
+        (true, true) => None,
+    }
+}
+
 /// The caller checks its session before clipboard and keyboard side effects.
 pub fn deliver_text_to_checked(
     text: &str,
@@ -388,9 +475,18 @@ pub fn deliver_text_to_checked(
     let session = env::var("XDG_SESSION_TYPE").unwrap_or_default();
     let x11 = session == "x11" && command_exists("xdotool");
     let wayland = session == "wayland" && command_exists("wtype");
+    let terminal = is_terminal(target);
+    // A trailing line break would press Enter in a shell and run the line.
+    let text = if terminal {
+        text.trim_end_matches(['\n', '\r'])
+    } else {
+        text
+    };
+    let keys = x11_paste_keys(terminal, text);
     deliver_with_steps(
         text,
-        if x11 { target } else { None },
+        // A copy-only result leaves focus where the user put it.
+        if x11 && keys.is_some() { target } else { None },
         is_current,
         copy_text,
         || thread::sleep(Duration::from_millis(80)),
@@ -402,8 +498,9 @@ pub fn deliver_text_to_checked(
         },
         || {
             if x11 {
+                let Some(keys) = keys else { return Ok(false) };
                 Ok(Command::new("xdotool")
-                    .args(["key", "--clearmodifiers", "ctrl+v"])
+                    .args(["key", "--clearmodifiers", keys])
                     .status()?
                     .success())
             } else if wayland {
@@ -605,6 +702,74 @@ mod tests {
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
         let error = copy_with_command(helper.to_str().unwrap(), "hello").unwrap_err();
         assert!(error.to_string().contains("clipboard-denied"));
+    }
+
+    #[test]
+    fn terminals_paste_with_ctrl_shift_v() {
+        let terminal = |class: &str| {
+            is_terminal(Some(&FocusTarget {
+                window_id: "1".into(),
+                app_name: app_name_from_class(class),
+            }))
+        };
+        // WM_CLASS class halves, as X11 reports them.
+        for class in [
+            "Gnome-terminal",
+            "gnome-terminal-server",
+            "org.gnome.Ptyxis",
+            "org.gnome.Console",
+            "konsole",
+            "kitty",
+            "Alacritty",
+            "com.mitchellh.ghostty",
+            "org.wezfurlong.wezterm",
+            "xfce4-terminal",
+            "Tilix",
+            "st-256color",
+            "kgx",
+        ] {
+            assert!(terminal(class), "{class}");
+        }
+        // xterm and urxvt don't bind Ctrl+Shift+V; non-terminals must keep Ctrl+V.
+        for class in [
+            "XTerm",
+            "URxvt",
+            "firefox",
+            "firefox-terminal",
+            "Code",
+            "org.gnome.TextEditor",
+            "libreoffice-writer",
+            "Slack",
+        ] {
+            assert!(!terminal(class), "{class}");
+        }
+        assert!(!is_terminal(None));
+        let target = |class: &str| FocusTarget {
+            window_id: "1".into(),
+            app_name: app_name_from_class(class),
+        };
+        for class in ["XTerm", "URxvt", "Gnome-terminal"] {
+            assert!(!replaces_selection(Some(&target(class))), "{class}");
+        }
+        assert!(replaces_selection(Some(&target("firefox"))));
+        assert_eq!(
+            class_from_wm_class(b"gnome-terminal-server\0Gnome-terminal\0").as_deref(),
+            Some("Gnome-terminal")
+        );
+        // mumbl's own window has an empty instance half.
+        assert_eq!(
+            class_from_wm_class(b"\0io.mumbl.Mumbl\0").as_deref(),
+            Some("io.mumbl.Mumbl")
+        );
+        assert_eq!(class_from_wm_class(b"only-instance\0"), None);
+        assert_eq!(
+            class_from_wm_class(b"cafe\0Caf\xe9\0").as_deref(),
+            Some("Caf\u{e9}")
+        );
+        assert_eq!(x11_paste_keys(false, "a\nb"), Some("ctrl+v"));
+        assert_eq!(x11_paste_keys(true, "ls -la"), Some("ctrl+shift+v"));
+        assert_eq!(x11_paste_keys(true, "rm -rf build\nls"), None);
+        assert_eq!(x11_paste_keys(true, "echo a\recho b"), None);
     }
 
     #[test]

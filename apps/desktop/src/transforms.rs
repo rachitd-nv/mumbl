@@ -412,7 +412,8 @@ fn transform_highlighted(
     if !idle() {
         bail!("Dictation started.");
     }
-    if moved || !paste {
+    // Terminals paste at the cursor instead of replacing the highlight.
+    if moved || !paste || !mumbl_platform::replaces_selection(target.as_ref()) {
         mumbl_platform::copy_text(&text)?;
         return Ok(if moved {
             "Selection changed; copied."
