@@ -25,7 +25,7 @@ before step 5, every time.
 ```bash
 git fetch -q --tags origin
 LAST=$(git describe --tags --abbrev=0 --match 'v[0-9]*' origin/main 2>/dev/null)  # empty = first release
-git log ${LAST:+$LAST..}origin/main --merges --format='%s%n%b' | grep -v '^$'
+git log ${LAST:+$LAST..}origin/main --first-parent --merges --format='%s%n%b' | grep -v '^$'
 ```
 
 Group the merged PRs as **Features** (new user-visible abilities), **Fixes**, and
@@ -59,16 +59,26 @@ The user merges the release PR. Never merge it yourself.
 
 ## 5. Tag and publish (after the user confirms)
 
+Find the release commit from the merged PR itself, not by searching commit messages.
+A squash or rebase merge has no "Merge pull request" commit. Stop at the first error,
+because `gh release create` would otherwise make the missing tag at the tip of `main`.
+
 ```bash
+set -euo pipefail
+PR=<release PR number>; VERSION=vX.Y.Z; changelog=/path/to/changelog.md
 git fetch -q origin
-MERGE=$(git log origin/main --merges --format=%H --grep='release/vX.Y.Z' -1)
-git tag -a vX.Y.Z "$MERGE" -m "mumbl vX.Y.Z"
-git push origin vX.Y.Z
-gh release create vX.Y.Z -R rachitd-nv/mumbl --title "mumbl vX.Y.Z" --notes-file <changelog.md>
+COMMIT=$(gh pr view "$PR" -R rachitd-nv/mumbl --json mergeCommit -q .mergeCommit.oid)
+test -n "$COMMIT"
+git merge-base --is-ancestor "$COMMIT" origin/main
+git show "$COMMIT:Cargo.toml" | grep -q "^version = \"${VERSION#v}\""
+git tag -a "$VERSION" "$COMMIT" -m "mumbl $VERSION"
+git push origin "$VERSION"
+git ls-remote --exit-code --tags origin "refs/tags/$VERSION"
+gh release create "$VERSION" -R rachitd-nv/mumbl --title "mumbl $VERSION" --notes-file "$changelog"
 ```
 
 Optionally build the `.deb` (`./scripts/package-deb.sh` from a checkout of the tag) and
-attach it with `gh release upload vX.Y.Z <file>`.
+attach it with `gh release upload "$VERSION" "$deb" -R rachitd-nv/mumbl`.
 
 ## 6. Install the release
 
