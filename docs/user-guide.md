@@ -162,7 +162,7 @@ must be running.
 
 **Manual mode** copies the completed transcript; you decide when and where to paste it. Enable it by turning off automatic delivery in Settings.
 
-**Automatic mode** copies the transcript and sends a paste shortcut to the application focused at delivery time. Test it in a disposable text editor first. Mumbl reports a paste attempt because arbitrary applications do not acknowledge receipt. Check the target field; if the text is missing, copy it from Overview and paste manually.
+**Automatic mode** copies the transcript and sends a paste shortcut to the application focused at delivery time. Test it in a disposable text editor first. Mumbl reports a paste attempt because arbitrary applications do not acknowledge receipt. Check the target field; if the text is missing, copy it from Overview and paste manually. On X11, if Mumbl cannot return focus to the window you dictated into, it leaves the transcript on the clipboard instead of pasting into another window.
 
 On X11, Mumbl recognises common terminals (GNOME Terminal, Ptyxis, Console, Konsole, kitty, Alacritty, Ghostty, WezTerm, Tilix, st and others) and pastes there with Ctrl+Shift+V instead of Ctrl+V. xterm and urxvt use other paste keys, and Wayland does not report the focused app, so use manual mode there. A trailing line break is dropped, and text with several lines is only copied, so a dictation never runs a command before you have read it. Each terminal dictation is pasted as a new command, without the joining space Mumbl adds when you continue dictating into the same editor or chat.
 

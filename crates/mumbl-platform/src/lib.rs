@@ -497,9 +497,11 @@ pub fn deliver_text_to_checked(
         || {
             if x11 {
                 let Some(keys) = keys else { return Ok(false) };
-                let mut command = Command::new("xdotool");
-                command.args(["key", "--clearmodifiers", keys]);
-                bounded_status(command, Duration::from_secs(2))
+                // Unbounded: killing it between key-down and key-up could leave Ctrl held.
+                Ok(Command::new("xdotool")
+                    .args(["key", "--clearmodifiers", keys])
+                    .status()?
+                    .success())
             } else if wayland {
                 Ok(Command::new("wtype")
                     .args(["-M", "ctrl", "v", "-m", "ctrl"])
@@ -557,13 +559,13 @@ fn deliver_with_steps(
     {
         return Ok(DeliveryOutcome::ManualRequired);
     }
-    if !is_current() {
-        return Ok(DeliveryOutcome::Cancelled);
-    }
     if let Some(target) = target
         && !is_focused(target)
     {
         return Ok(DeliveryOutcome::ManualRequired);
+    }
+    if !is_current() {
+        return Ok(DeliveryOutcome::Cancelled);
     }
     if paste()? {
         Ok(DeliveryOutcome::Attempted)
@@ -714,8 +716,12 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
-        let error = copy_with_command(helper.to_str().unwrap(), "hello").unwrap_err();
-        assert!(error.to_string().contains("clipboard-denied"));
+        // Another test's fork can briefly hold the just-written script open (ETXTBSY).
+        let error = (0..50)
+            .map(|_| copy_with_command(helper.to_str().unwrap(), "hello").unwrap_err())
+            .find(|error| !error.to_string().contains("Text file busy"))
+            .unwrap();
+        assert!(error.to_string().contains("clipboard-denied"), "{error}");
     }
 
     #[test]
