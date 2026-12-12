@@ -483,18 +483,23 @@ pub fn deliver_text_to_checked(
         copy_text,
         || thread::sleep(Duration::from_millis(80)),
         |target| {
-            Ok(Command::new("xdotool")
-                .args(["windowactivate", "--sync", &target.window_id])
-                .status()?
-                .success())
+            let mut command = Command::new("xdotool");
+            command.args(["windowactivate", "--sync", &target.window_id]);
+            bounded_status(command, Duration::from_secs(2))
+        },
+        // A refused or stolen activation still exits 0; check right before the key.
+        |target| {
+            let mut command = Command::new("xdotool");
+            command.arg("getactivewindow");
+            quick_output(command, Duration::from_millis(300))
+                .is_some_and(|active| active.trim() == target.window_id)
         },
         || {
             if x11 {
                 let Some(keys) = keys else { return Ok(false) };
-                Ok(Command::new("xdotool")
-                    .args(["key", "--clearmodifiers", keys])
-                    .status()?
-                    .success())
+                let mut command = Command::new("xdotool");
+                command.args(["key", "--clearmodifiers", keys]);
+                bounded_status(command, Duration::from_secs(2))
             } else if wayland {
                 Ok(Command::new("wtype")
                     .args(["-M", "ctrl", "v", "-m", "ctrl"])
@@ -507,6 +512,28 @@ pub fn deliver_text_to_checked(
     )
 }
 
+/// Whether a helper exited successfully within `timeout`; a slow one is killed.
+fn bounded_status(mut command: Command, timeout: Duration) -> Result<bool> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status.success());
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(false);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn deliver_with_steps(
     text: &str,
     target: Option<&FocusTarget>,
@@ -514,6 +541,7 @@ fn deliver_with_steps(
     copy: impl FnOnce(&str) -> Result<()>,
     settle: impl FnOnce(),
     activate: impl FnOnce(&FocusTarget) -> Result<bool>,
+    is_focused: impl FnOnce(&FocusTarget) -> bool,
     paste: impl FnOnce() -> Result<bool>,
 ) -> Result<DeliveryOutcome> {
     if !is_current() {
@@ -531,6 +559,11 @@ fn deliver_with_steps(
     }
     if !is_current() {
         return Ok(DeliveryOutcome::Cancelled);
+    }
+    if let Some(target) = target
+        && !is_focused(target)
+    {
+        return Ok(DeliveryOutcome::ManualRequired);
     }
     if paste()? {
         Ok(DeliveryOutcome::Attempted)
@@ -789,6 +822,7 @@ mod tests {
                     activations.set(activations.get() + 1);
                     Ok(true)
                 },
+                |_| true,
                 || {
                     pastes.set(pastes.get() + 1);
                     Ok(true)
@@ -823,6 +857,7 @@ mod tests {
             |_| Ok(()),
             || {},
             |_| Ok(false),
+            |_| true,
             || {
                 pasted.set(true);
                 Ok(true)
@@ -839,10 +874,46 @@ mod tests {
             |_| Ok(()),
             || {},
             |_| Ok(true),
+            |_| true,
             || Ok(false),
         )
         .unwrap();
         assert_eq!(outcome, DeliveryOutcome::ManualRequired);
+    }
+
+    #[test]
+    fn activation_that_leaves_another_window_focused_never_pastes() {
+        let target = FocusTarget {
+            window_id: "42".into(),
+            app_name: None,
+        };
+        let pasted = Cell::new(false);
+        let outcome = deliver_with_steps(
+            "text",
+            Some(&target),
+            || true,
+            |_| Ok(()),
+            || {},
+            |_| Ok(true),
+            |target| target.window_id == "7",
+            || {
+                pasted.set(true);
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, DeliveryOutcome::ManualRequired);
+        assert!(!pasted.get());
+    }
+
+    #[test]
+    fn slow_delivery_helper_is_killed_at_timeout() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exec sleep 2"]);
+        let start = Instant::now();
+        assert!(!bounded_status(command, Duration::from_millis(30)).unwrap());
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(bounded_status(Command::new("true"), Duration::from_secs(2)).unwrap());
     }
 
     #[test]
