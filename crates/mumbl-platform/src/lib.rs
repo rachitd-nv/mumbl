@@ -562,7 +562,11 @@ fn deliver_with_steps(
     if let Some(target) = target
         && !is_focused(target)
     {
-        return Ok(DeliveryOutcome::ManualRequired);
+        return Ok(if is_current() {
+            DeliveryOutcome::ManualRequired
+        } else {
+            DeliveryOutcome::Cancelled
+        });
     }
     if !is_current() {
         return Ok(DeliveryOutcome::Cancelled);
