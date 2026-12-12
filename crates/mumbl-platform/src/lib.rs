@@ -554,19 +554,23 @@ fn deliver_with_steps(
     if !is_current() {
         return Ok(DeliveryOutcome::Cancelled);
     }
+    // A cancel during the (slow) focus steps wins over their failure.
+    let manual = || {
+        Ok(if is_current() {
+            DeliveryOutcome::ManualRequired
+        } else {
+            DeliveryOutcome::Cancelled
+        })
+    };
     if let Some(target) = target
         && !activate(target)?
     {
-        return Ok(DeliveryOutcome::ManualRequired);
+        return manual();
     }
     if let Some(target) = target
         && !is_focused(target)
     {
-        return Ok(if is_current() {
-            DeliveryOutcome::ManualRequired
-        } else {
-            DeliveryOutcome::Cancelled
-        });
+        return manual();
     }
     if !is_current() {
         return Ok(DeliveryOutcome::Cancelled);
