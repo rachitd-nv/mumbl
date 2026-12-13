@@ -564,11 +564,16 @@ impl Shared {
             history.drain(..excess);
         }
         if keep_at_start && lock(&self.config).keep_history {
-            let saved = if trimmed {
-                crate::history::rewrite_to(&self.history_path, &history)
-            } else {
-                crate::history::append_to(&self.history_path, &entry)
-            };
+            // Trim from the file, not memory: memory also holds entries
+            // dictated while history was off, which must never reach disk.
+            let saved = crate::history::append_to(&self.history_path, &entry).and_then(|()| {
+                if trimmed {
+                    let kept = crate::history::load_from(&self.history_path);
+                    crate::history::rewrite_to(&self.history_path, &kept)
+                } else {
+                    Ok(())
+                }
+            });
             if let Err(error) = saved {
                 self.set_error(format!("save transcripts: {error:#}"));
             }
@@ -728,6 +733,29 @@ mod tests {
         shared.remember(&transcript(4), None, true);
         assert!(!path.exists());
         assert_eq!(lock(&shared.history).len(), 1);
+    }
+
+    #[test]
+    fn history_trim_never_saves_entries_remembered_while_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let shared = isolated_shared(path.clone());
+
+        shared.remember(&transcript(1), None, false);
+        shared.remember(&transcript(2), None, false);
+        lock(&shared.config).keep_history = true;
+        // 2 + 499 entries pushes memory one past the cap, forcing a trim.
+        for id in 3..=crate::history::MAX_ENTRIES as u64 + 1 {
+            shared.remember(&transcript(id), None, true);
+        }
+        let saved = crate::history::load_from(&path);
+        assert_eq!(saved.len(), crate::history::MAX_ENTRIES - 1);
+        assert_eq!(saved[0].text, "clean 3");
+        assert!(
+            saved
+                .iter()
+                .all(|entry| entry.text != "clean 1" && entry.text != "clean 2")
+        );
     }
 
     #[test]
