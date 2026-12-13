@@ -566,14 +566,16 @@ impl Shared {
         if keep_at_start && lock(&self.config).keep_history {
             // Trim from the file, not memory: memory also holds entries
             // dictated while history was off, which must never reach disk.
-            let saved = crate::history::append_to(&self.history_path, &entry).and_then(|()| {
-                if trimmed {
-                    let kept = crate::history::load_from(&self.history_path);
+            let saved = if trimmed {
+                crate::history::read_from(&self.history_path).and_then(|mut kept| {
+                    kept.push(entry);
+                    let excess = kept.len().saturating_sub(crate::history::MAX_ENTRIES);
+                    kept.drain(..excess);
                     crate::history::rewrite_to(&self.history_path, &kept)
-                } else {
-                    Ok(())
-                }
-            });
+                })
+            } else {
+                crate::history::append_to(&self.history_path, &entry)
+            };
             if let Err(error) = saved {
                 self.set_error(format!("save transcripts: {error:#}"));
             }
@@ -756,6 +758,13 @@ mod tests {
                 .iter()
                 .all(|entry| entry.text != "clean 1" && entry.text != "clean 2")
         );
+
+        // Past the cap the file itself, not only what loads, holds 500 lines.
+        shared.remember(&transcript(502), None, true);
+        shared.remember(&transcript(503), None, true);
+        let raw = fs::read_to_string(&path).unwrap();
+        assert_eq!(raw.lines().count(), crate::history::MAX_ENTRIES);
+        assert!(raw.lines().next().unwrap().contains("clean 4"));
     }
 
     #[test]

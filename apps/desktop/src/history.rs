@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::Write,
     os::unix::fs::OpenOptionsExt,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
@@ -34,17 +34,24 @@ pub(crate) fn now_ms() -> i64 {
 
 /// Entries on disk, oldest first. Unreadable lines are skipped.
 pub(crate) fn load_from(path: &Path) -> Vec<HistoryEntry> {
-    let Ok(file) = fs::File::open(path) else {
-        return Vec::new();
+    read_from(path).unwrap_or_default()
+}
+
+/// Like `load_from`, but fails when the file exists and can't be read, so a
+/// caller about to rewrite it never mistakes that for an empty history.
+pub(crate) fn read_from(path: &Path) -> Result<Vec<HistoryEntry>> {
+    let bytes = match fs::read(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        read => read.context("read transcript history")?,
     };
-    let mut entries: Vec<HistoryEntry> = BufReader::new(file)
+    // Lossy, so one corrupt line can't hide every entry after it.
+    let mut entries: Vec<HistoryEntry> = String::from_utf8_lossy(&bytes)
         .lines()
-        .map_while(Result::ok)
-        .filter_map(|line| serde_json::from_str(&line).ok())
+        .filter_map(|line| serde_json::from_str(line).ok())
         .collect();
     let excess = entries.len().saturating_sub(MAX_ENTRIES);
     entries.drain(..excess);
-    entries
+    Ok(entries)
 }
 
 fn open(append: bool, path: &Path) -> Result<fs::File> {
@@ -186,6 +193,21 @@ mod tests {
             .write_all(b"not json\n")
             .unwrap();
         assert_eq!(load_from(&path), entries[1..]);
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"\xff\n")
+            .unwrap();
+        append_to(&path, &entry(MAX_ENTRIES as i64 + 1)).unwrap();
+        assert_eq!(
+            load_from(&path),
+            entries[2..]
+                .iter()
+                .cloned()
+                .chain([entry(MAX_ENTRIES as i64 + 1)])
+                .collect::<Vec<_>>()
+        );
         rewrite_to(&path, &entries[1..]).unwrap();
         assert_eq!(load_from(&path), entries[1..]);
         assert!(!path.with_extension("jsonl.tmp").exists());
