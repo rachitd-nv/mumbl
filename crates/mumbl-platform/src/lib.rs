@@ -191,6 +191,13 @@ pub struct MonitorRect {
     pub height: i32,
 }
 
+// xdotool prints a nonzero decimal X11 window ID. Only accept that format
+// so passing the ID back to windowactivate cannot change its meaning.
+fn x11_window_id(value: &str) -> Option<u32> {
+    let id = value.parse::<u32>().ok()?;
+    (id != 0 && value == id.to_string()).then_some(id)
+}
+
 pub fn focused_window() -> Option<FocusTarget> {
     if env::var("XDG_SESSION_TYPE").ok().as_deref() != Some("x11") || !command_exists("xdotool") {
         return None;
@@ -199,14 +206,14 @@ pub fn focused_window() -> Option<FocusTarget> {
         .arg("getactivewindow")
         .output()
         .ok()?;
-    let window_id = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if window_id.is_empty() {
+    if !output.status.success() {
         return None;
     }
-    let app_name = window_class_name(&window_id);
+    let window_id = std::str::from_utf8(&output.stdout).ok()?.trim();
+    let window = x11_window_id(window_id)?;
     Some(FocusTarget {
-        window_id,
-        app_name,
+        window_id: window_id.to_owned(),
+        app_name: window_class_name(window),
     })
 }
 
@@ -297,9 +304,8 @@ pub fn primary_selection_time() -> Option<u32> {
 /// The window's class name (for example `firefox`, `code`), tidied for display.
 /// Read from WM_CLASS over X11 directly: xdotool 3.20160805 (Debian, Ubuntu
 /// 22.04-26.04) has no `getwindowclassname`, and this needs no extra package.
-fn window_class_name(window_id: &str) -> Option<String> {
+fn window_class_name(window: u32) -> Option<String> {
     use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
-    let window: u32 = window_id.parse().ok()?;
     let (connection, _) = x11rb::connect(None).ok()?;
     let reply = connection
         // 8192 longs, as Xlib's XGetClassHint reads (BUFSIZ).
@@ -394,8 +400,15 @@ fn copy_with_command(command: &str, text: &str) -> Result<()> {
     }
 }
 
+enum PasteTarget<'a> {
+    Original(Option<&'a FocusTarget>),
+    CurrentFocus,
+}
+
+/// Intentionally untargeted delivery for `mumblctl test-insert`. The user
+/// chooses a field during the countdown, even on X11.
 pub fn deliver_text(text: &str) -> Result<DeliveryOutcome> {
-    deliver_text_to(text, None)
+    deliver(text, PasteTarget::CurrentFocus, || true, || true)
 }
 
 pub fn deliver_text_to(text: &str, target: Option<&FocusTarget>) -> Result<DeliveryOutcome> {
@@ -469,6 +482,7 @@ fn x11_paste_keys(terminal: bool, text: &str) -> Option<&'static str> {
 }
 
 /// The caller checks its session before clipboard and keyboard side effects.
+/// On X11 a missing or invalid original window means clipboard only.
 pub fn deliver_text_to_checked(
     text: &str,
     target: Option<&FocusTarget>,
@@ -485,8 +499,23 @@ pub fn deliver_text_with_paste_check(
     is_current: impl Fn() -> bool,
     can_paste: impl FnOnce() -> bool,
 ) -> Result<DeliveryOutcome> {
+    deliver(text, PasteTarget::Original(target), is_current, can_paste)
+}
+
+fn deliver(
+    text: &str,
+    destination: PasteTarget<'_>,
+    is_current: impl Fn() -> bool,
+    can_paste: impl FnOnce() -> bool,
+) -> Result<DeliveryOutcome> {
     let session = env::var("XDG_SESSION_TYPE").unwrap_or_default();
-    let x11 = session == "x11" && command_exists("xdotool");
+    let target = match destination {
+        PasteTarget::Original(target) => target.filter(|t| x11_window_id(&t.window_id).is_some()),
+        PasteTarget::CurrentFocus => None,
+    };
+    let x11 = session == "x11"
+        && (target.is_some() || matches!(destination, PasteTarget::CurrentFocus))
+        && command_exists("xdotool");
     let wayland = session == "wayland" && command_exists("wtype");
     let terminal = is_terminal(target);
     // A trailing line break would press Enter in a shell and run the line.

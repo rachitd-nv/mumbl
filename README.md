@@ -41,7 +41,7 @@ target/release/mumblctl status
 target/release/mumblctl cancel
 ```
 
-To verify the desktop insertion adapter without recording, focus a disposable text field and run `mumblctl test-insert "Mumbl insertion test"`. It waits three seconds before attempting the paste.
+To test insertion without recording, run `mumblctl test-insert "Mumbl insertion test"` and focus a disposable text field during the three-second countdown. The test attempts to paste into the field focused at the end of the countdown.
 
 On GNOME, `mumblctl bind-gnome` creates a Windows-logo key + `T` dictation toggle shortcut and a Windows-logo key + `R` shortcut for `mumblctl transform`, which rewrites the highlighted text with the selected Polish or Prompt Engineer mode. It only changes GNOME settings when explicitly invoked. On KDE, add a global shortcut that runs the absolute path to `mumblctl toggle`.
 
