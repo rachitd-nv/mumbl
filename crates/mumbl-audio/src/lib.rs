@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail};
 use std::{
     fs,
     io::{Read, Seek, SeekFrom, Write},
+    os::{fd::AsRawFd, unix::process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -82,9 +83,37 @@ impl std::fmt::Display for RecordingTooShort {
 
 impl std::error::Error for RecordingTooShort {}
 
+/// The raw file has no directory entry once capture starts. Linux releases
+/// it on last close, including when the desktop exits without running Drop.
+pub struct CaptureBuffer {
+    file: fs::File,
+    path: PathBuf,
+}
+
+impl CaptureBuffer {
+    pub fn new_in(dir: &Path) -> Result<Self> {
+        let (file, name) = tempfile::NamedTempFile::new_in(dir)
+            .context("create protected recording buffer")?
+            .into_parts();
+        name.close().context("unlink recording buffer")?;
+        // The resident Whisper worker opens this path in a separate process.
+        let path = PathBuf::from(format!(
+            "/proc/{}/fd/{}",
+            std::process::id(),
+            file.as_raw_fd()
+        ));
+        Ok(Self { file, path })
+    }
+
+    /// Keep this buffer alive until all readers have opened their byte ranges.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
 pub struct Recorder {
     child: Option<Child>,
-    raw_path: Option<tempfile::TempPath>,
+    buffer: Option<Arc<CaptureBuffer>>,
     started: Instant,
     level: Arc<AtomicU32>,
     loudness: Arc<AtomicU32>,
@@ -92,6 +121,27 @@ pub struct Recorder {
     stop: Arc<AtomicBool>,
     segmenter: Option<JoinHandle<()>>,
     chunks: Option<Receiver<Chunk>>,
+}
+
+fn spawn_capture(mut command: Command) -> std::io::Result<Child> {
+    let parent = std::process::id();
+    // SAFETY: the child only makes Linux system calls and constructs errors
+    // from errno between fork and exec. It must not allocate or take locks.
+    unsafe {
+        command.pre_exec(move || {
+            let signal = libc::SIGKILL as libc::c_ulong;
+            let unused: libc::c_ulong = 0;
+            if libc::prctl(libc::PR_SET_PDEATHSIG, signal, unused, unused, unused) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // If the parent died before prctl, the signal was never armed for it.
+            if libc::getppid() as u32 != parent {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+    command.spawn()
 }
 
 impl Recorder {
@@ -113,13 +163,9 @@ impl Recorder {
         executable: &Path,
         dir: &Path,
     ) -> Result<Self> {
-        // Named temp files are opened exclusively with mode 0600 on Unix.
-        let (output, raw_path) = tempfile::Builder::new()
-            .prefix("recording-")
-            .suffix(".raw")
-            .tempfile_in(dir)
-            .context("create protected recording buffer")?
-            .into_parts();
+        let buffer = Arc::new(CaptureBuffer::new_in(dir)?);
+        // Reopen for an independent offset so seeking never moves parec's writer.
+        let reader = fs::File::open(buffer.path()).context("open recording for segmentation")?;
         let mut command = Command::new(executable);
         command.args([
             "--raw",
@@ -131,39 +177,45 @@ impl Recorder {
         if let Some(source) = source {
             command.arg(format!("--device={source}"));
         }
-        let child = command
-            .stdout(Stdio::from(output))
-            .stderr(Stdio::null())
-            .spawn()
-            .context("start microphone capture")?;
+        command
+            .stdout(Stdio::from(buffer.file.try_clone()?))
+            .stderr(Stdio::null());
         let level = Arc::new(AtomicU32::new(0));
         let loudness = Arc::new(AtomicU32::new(0));
         let heard_speech = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = mpsc::channel();
-        let thread_path = raw_path.to_path_buf();
-        let mut recorder = Self {
+        let mut processor = Segmenter::new(segmenter, sender, level.clone(), loudness.clone());
+        processor.heard_speech = heard_speech.clone();
+        let stopping = stop.clone();
+        // Linux ties the death signal to the spawning *thread*. The segmenter
+        // lives through stop/cancel, even when a control handler starts a take.
+        let (started, startup) = mpsc::sync_channel(0);
+        let segmenter = thread::Builder::new()
+            .name("mumbl-segmenter".into())
+            .spawn(move || {
+                let child = spawn_capture(command);
+                let running = child.is_ok();
+                if started.send(child).is_ok() && running {
+                    processor.run(reader, &stopping);
+                }
+            })
+            .context("start audio segmenter")?;
+        let child = startup
+            .recv()
+            .context("audio segmenter exited during startup")?
+            .context("start microphone capture")?;
+        Ok(Self {
             child: Some(child),
-            raw_path: Some(raw_path),
+            buffer: Some(buffer),
             started: Instant::now(),
-            level: level.clone(),
-            loudness: loudness.clone(),
-            heard_speech: heard_speech.clone(),
-            stop: stop.clone(),
-            segmenter: None,
+            level,
+            loudness,
+            heard_speech,
+            stop,
+            segmenter: Some(segmenter),
             chunks: Some(receiver),
-        };
-        recorder.segmenter = Some(
-            thread::Builder::new()
-                .name("mumbl-segmenter".into())
-                .spawn(move || {
-                    let mut segmenter = Segmenter::new(segmenter, sender, level, loudness);
-                    segmenter.heard_speech = heard_speech;
-                    segmenter.run(&thread_path, &stop);
-                })
-                .context("start audio segmenter")?,
-        );
-        Ok(recorder)
+        })
     }
 
     pub fn elapsed(&self) -> Duration {
@@ -172,7 +224,14 @@ impl Recorder {
 
     /// Location of the raw capture while the recording is active.
     pub fn path(&self) -> Option<PathBuf> {
-        self.raw_path.as_ref().map(|path| path.to_path_buf())
+        self.buffer
+            .as_ref()
+            .map(|buffer| buffer.path().to_path_buf())
+    }
+
+    /// Pin the descriptor for outstanding worker requests, even across cancel.
+    pub fn buffer(&self) -> Option<Arc<CaptureBuffer>> {
+        self.buffer.clone()
     }
 
     /// Latest microphone peak in 0..=1, published by the segmenter thread.
@@ -214,13 +273,13 @@ impl Recorder {
         self.child = None;
         // The capture is complete on disk; let the segmenter flush its tail chunk.
         self.finish_segmenter();
-        let raw_path = self.raw_path.take().context("capture buffer is missing")?;
-        let bytes = fs::metadata(&raw_path)?.len();
+        let buffer = self.buffer.take().context("capture buffer is missing")?;
+        let bytes = buffer.file.metadata()?.len();
         if bytes < 3_200 {
             return Err(RecordingTooShort.into());
         }
         Ok(Recording {
-            raw_path: raw_path.keep().context("retain completed recording")?,
+            buffer,
             duration: self.started.elapsed(),
             bytes,
         })
@@ -306,10 +365,7 @@ impl Segmenter {
         }
     }
 
-    fn run(mut self, path: &Path, stop: &AtomicBool) {
-        let Ok(mut file) = fs::File::open(path) else {
-            return;
-        };
+    fn run(mut self, mut file: fs::File, stop: &AtomicBool) {
         let mut buffer = vec![0_u8; 64 * 1024];
         let mut pending: Vec<u8> = Vec::with_capacity(2 * FRAME_BYTES);
         loop {
@@ -542,21 +598,21 @@ impl Drop for Recorder {
 }
 
 pub struct Recording {
-    pub raw_path: PathBuf,
+    pub buffer: Arc<CaptureBuffer>,
     pub duration: Duration,
     pub bytes: u64,
 }
 
 impl Recording {
     pub fn path(&self) -> &Path {
-        &self.raw_path
+        self.buffer.path()
     }
 
     /// Export the exact captured PCM as a playable 16 kHz, mono, 16-bit WAV.
     /// Publish atomically, never overwrite an existing snippet, and keep raw
     /// capture ownership unchanged so recognition and Drop still work normally.
     pub fn save_wav(&self, destination: &Path) -> Result<()> {
-        let mut source = fs::File::open(&self.raw_path).context("open recorded audio")?;
+        let mut source = fs::File::open(self.path()).context("open recorded audio")?;
         let length = source.metadata()?.len();
         if length == 0 || length % 2 != 0 || length > u32::MAX as u64 - 36 {
             bail!("recorded audio has an invalid PCM length")
@@ -590,39 +646,86 @@ impl Recording {
     }
 }
 
-impl Drop for Recording {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.raw_path);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    #[test]
-    fn capture_process_stop_and_cancel_clean_up_raw_audio() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let capture = dir.path().join("fake-parec");
+    fn start_fake_capture(dir: &Path) -> Recorder {
+        let capture = dir.join("fake-parec");
+        // A stalled source must stop even if it never writes another byte.
         fs::write(
             &capture,
-            "#!/bin/sh\ndd if=/dev/zero bs=6400 count=1 2>/dev/null\nexec sleep 5\n",
+            "#!/bin/sh\nhead -c 6400 /dev/zero\nexec sleep 10\n",
         )
         .unwrap();
         fs::set_permissions(&capture, fs::Permissions::from_mode(0o700)).unwrap();
-        let mut recorder = Recorder::start_with_capture(
-            None,
-            SegmenterConfig::streaming(true),
-            &capture,
-            dir.path(),
-        )
-        .unwrap();
-        let raw = recorder.path().unwrap();
+        Recorder::start_with_capture(None, SegmenterConfig::streaming(true), &capture, dir).unwrap()
+    }
+
+    #[test]
+    fn capture_survives_start_handler_but_dies_with_the_app() {
+        const OWNER_DIR: &str = "MUMBL_TEST_CAPTURE_OWNER_DIR";
+        if let Some(dir) = std::env::var_os(OWNER_DIR) {
+            let dir = PathBuf::from(dir);
+            // Like a mumblctl start handler, this thread returns the recorder
+            // to the app and exits immediately.
+            let mut recorder =
+                thread::scope(|scope| scope.spawn(|| start_fake_capture(&dir)).join().unwrap());
+            let raw = recorder.path().unwrap();
+            let child = recorder.child.as_mut().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while fs::metadata(&raw).unwrap().len() < 6400 {
+                assert!(child.try_wait().unwrap().is_none());
+                assert!(Instant::now() < deadline, "capture never started");
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(child.try_wait().unwrap().is_none());
+            fs::write(dir.join("pid"), child.id().to_string()).unwrap();
+            std::process::exit(0); // Bypass Recorder::drop, just like an abrupt exit.
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::capture_survives_start_handler_but_dies_with_the_app",
+                "--nocapture",
+            ])
+            .env(OWNER_DIR, dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let pid = fs::read_to_string(dir.path().join("pid")).unwrap();
+        // An orphan can stay a zombie until reaped, but its audio fd must close.
+        let stdout = PathBuf::from(format!("/proc/{pid}/fd/1"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while stdout.exists() {
+            assert!(Instant::now() < deadline, "capture survived the app");
+            thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(
-            fs::metadata(&raw).unwrap().permissions().mode() & 0o777,
-            0o600
+            fs::read_dir(dir.path()).unwrap().count(),
+            2,
+            "abandoned audio file"
+        );
+    }
+
+    #[test]
+    fn capture_process_stop_and_cancel_clean_up_raw_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut recorder = start_fake_capture(dir.path());
+        let raw = recorder.path().unwrap();
+        let metadata = fs::metadata(&raw).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            metadata.nlink(),
+            0,
+            "audio must never have a directory entry"
         );
         let chunks = recorder.take_chunks().unwrap();
         for _ in 0..100 {
@@ -634,20 +737,22 @@ mod tests {
         let recording = recorder.stop().unwrap();
         assert_eq!(recording.bytes, 6400);
         assert_eq!(chunks.into_iter().count(), 1);
-        let recorder = Recorder::start_with_capture(
-            None,
-            SegmenterConfig::streaming(true),
-            &capture,
-            dir.path(),
-        )
-        .unwrap();
-        let second_raw = recorder.path().unwrap();
-        assert_ne!(raw, second_raw);
+        let completed = Arc::downgrade(&recording.buffer);
+        let recorder = start_fake_capture(dir.path());
+        let pending = recorder.buffer().unwrap();
+        let cancelled = Arc::downgrade(&pending);
+        assert_ne!(raw, pending.path());
         recorder.cancel();
-        assert!(!second_raw.exists());
-        assert_eq!(fs::read(&raw).unwrap(), vec![0; 6400]);
+        // An outstanding worker request pins its own descriptor across cancel.
+        assert!(pending.path().exists());
+        drop(pending);
+        assert!(cancelled.upgrade().is_none());
+        // The worker opens the completed buffer from another process.
+        let read = Command::new("cat").arg(&raw).output().unwrap();
+        assert!(read.status.success());
+        assert_eq!(read.stdout, vec![0; 6400]);
         drop(recording);
-        assert!(!raw.exists());
+        assert!(completed.upgrade().is_none());
     }
 
     #[test]
@@ -669,14 +774,15 @@ mod tests {
     #[test]
     fn wav_export_preserves_samples_and_survives_recording_cleanup() {
         let dir = tempfile::tempdir().unwrap();
-        let raw_path = dir.path().join("capture.raw");
+        let buffer = Arc::new(CaptureBuffer::new_in(dir.path()).unwrap());
+        let raw_path = buffer.path().to_owned();
         let samples = [-32768_i16, -1024, 0, 1024, 32767]
             .into_iter()
             .flat_map(i16::to_le_bytes)
             .collect::<Vec<_>>();
         fs::write(&raw_path, &samples).unwrap();
         let recording = Recording {
-            raw_path: raw_path.clone(),
+            buffer,
             duration: Duration::from_millis(1),
             bytes: samples.len() as u64,
         };
@@ -703,33 +809,29 @@ mod tests {
         assert_eq!(&wav[44..], samples);
         assert!(recording.save_wav(&wav_path).is_err());
         assert_eq!(fs::read(&wav_path).unwrap(), wav);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::metadata(&wav_path).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-        }
+        assert_eq!(
+            fs::metadata(&wav_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         drop(recording);
-        assert!(!raw_path.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         assert!(wav_path.exists());
     }
 
     #[test]
     fn failed_export_leaves_no_partial_snippet() {
         let dir = tempfile::tempdir().unwrap();
-        let raw_path = dir.path().join("capture.raw");
-        fs::write(&raw_path, [1, 2, 3]).unwrap();
+        let buffer = Arc::new(CaptureBuffer::new_in(dir.path()).unwrap());
+        fs::write(buffer.path(), [1, 2, 3]).unwrap();
         let recording = Recording {
-            raw_path,
+            buffer,
             duration: Duration::from_millis(1),
             bytes: 3,
         };
         let destination = dir.path().join("snippet.wav");
         assert!(recording.save_wav(&destination).is_err());
         assert!(!destination.exists());
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     fn tone(ms: i64, amplitude: f32) -> Vec<u8> {

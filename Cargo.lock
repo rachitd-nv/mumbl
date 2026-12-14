@@ -1374,6 +1374,7 @@ name = "mumbl-audio"
 version = "0.5.3"
 dependencies = [
  "anyhow",
+ "libc",
  "mumbl-platform",
  "tempfile",
 ]

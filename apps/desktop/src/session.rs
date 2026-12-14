@@ -177,12 +177,14 @@ impl Shared {
                 let chunks = recorder
                     .take_chunks()
                     .context("recorder did not provide a chunk stream")?;
-                let audio_path = recorder.path().context("recording buffer is missing")?;
+                let buffer = recorder.buffer().context("recording buffer is missing")?;
                 let shared = self.clone();
                 let pump = thread::Builder::new()
                     .name("mumbl-chunk-pump".into())
                     .spawn(move || {
-                        let pieces = shared.pump_chunks(id, chunks, audio_path, &config);
+                        // Keep the fd alive until the pump finishes, including if a
+                        // cancelled session is still waiting for a worker response.
+                        let pieces = shared.pump_chunks(id, chunks, buffer.path(), &config);
                         (pieces, config)
                     })
                     .context("start chunk transcription")?;
@@ -223,7 +225,7 @@ impl Shared {
         self: &Arc<Self>,
         id: u64,
         chunks: Receiver<Chunk>,
-        audio_path: PathBuf,
+        audio_path: &Path,
         config: &UserConfig,
     ) -> Result<Vec<SpokenPiece>> {
         let model = mumbl_asr::model_path(&config.model);
@@ -248,7 +250,7 @@ impl Shared {
             let committed = mumbl_core::join_pieces(&pieces);
             let request = WorkerRequest {
                 id,
-                audio_path: audio_path.clone(),
+                audio_path: audio_path.to_owned(),
                 language: language.clone(),
                 chunk: Some(chunk.index),
                 byte_offset: Some(chunk.byte_offset),
@@ -856,7 +858,7 @@ mod tests {
                 .unwrap();
         }
         drop(sender);
-        let pieces = shared.pump_chunks(id, receiver, audio, &config).unwrap();
+        let pieces = shared.pump_chunks(id, receiver, &audio, &config).unwrap();
         assert_eq!(pieces.len(), 2);
         let raw = mumbl_core::join_pieces(&pieces);
         assert_eq!(raw, "Hello. world.");
@@ -914,10 +916,10 @@ mod tests {
         lock(&shared.machine)
             .transition(id, SessionPhase::Finalizing)
             .unwrap();
-        let raw_path = home.join("audio.raw");
-        fs::write(&raw_path, vec![0_u8; 6400]).unwrap();
+        let buffer = Arc::new(mumbl_audio::CaptureBuffer::new_in(&home).unwrap());
+        fs::write(buffer.path(), vec![0_u8; 6400]).unwrap();
         let recording = mumbl_audio::Recording {
-            raw_path,
+            buffer,
             // What Recorder::stop reports after the overlay's auto-stop.
             duration: Duration::from_secs(mumbl_core::MAX_RECORDING_SECONDS)
                 + Duration::from_millis(250),

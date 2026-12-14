@@ -53,7 +53,9 @@ Finished phrases are recognised during natural pauses while you are still speaki
 
 The app stores settings under `$XDG_CONFIG_HOME/mumbl`, models under `$XDG_DATA_HOME/mumbl/models`, and its control socket and temporary audio under `$XDG_RUNTIME_DIR/mumbl`. When `XDG_RUNTIME_DIR` is unset, Mumbl uses `mumbl-<uid>/mumbl` under the temporary directory (normally `/tmp`). Both fallback directories must be real directories owned by your user. Mumbl sets their permissions to `0700` and creates each recording with mode `0600`.
 
-Temporary audio is deleted after recognition or cancellation. The Overview page keeps recent transcripts in memory while Mumbl runs. Persistent history is off by default; turn on **Keep transcripts** on the Text page to save the newest 500 entries in `$XDG_DATA_HOME/mumbl/history.jsonl` (readable only by you). Turning it off deletes the saved history.
+Mumbl removes the temporary file's directory entry before recording starts. The local Whisper worker reads the audio through `/proc/<pid>/fd`. If Mumbl exits unexpectedly, Linux stops `parec` and releases the audio when the last file handle closes.
+
+The Overview page keeps recent transcripts in memory while Mumbl runs. Persistent history is off by default. Turn on **Keep transcripts** on the Text page to save the newest 500 entries in `$XDG_DATA_HOME/mumbl/history.jsonl` (readable only by you). Turning it off deletes the saved history.
 
 ## Safety behavior
 
