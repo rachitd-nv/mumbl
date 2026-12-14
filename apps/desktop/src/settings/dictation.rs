@@ -4,14 +4,9 @@ use egui::{Response, Ui};
 impl MumblApp {
     pub(super) fn settings_dictation(&mut self, ui: &mut Ui) {
         let hold = self.shared.push_to_talk_ready.load(Ordering::SeqCst);
-        let (mut tap, mut streaming, mut paste, first) = {
+        let (mut tap, mut streaming, first) = {
             let config = lock(&self.shared.config);
-            (
-                config.tap_to_toggle,
-                config.streaming,
-                config.automatic_delivery,
-                !config.has_dictated,
-            )
+            (config.tap_to_toggle, config.streaming, !config.has_dictated)
         };
         section(ui, "Recording");
         group(ui, |ui| {
@@ -81,34 +76,21 @@ impl MumblApp {
                 },
             );
         });
-        ui.add_space(20.);
-        section(ui, "Delivery");
-        group(ui, |ui| {
-            let unavailable = self
+        ui.add_space(12.);
+        let paste_unavailable = !self.shared.automatic_paste_allowed()
+            || self
                 .settings_cache
                 .desktop()
                 .report
                 .as_ref()
                 .is_some_and(|r| r.automatic_delivery.is_none());
-            let detail = if unavailable && paste {
-                "Automatic paste is unavailable here. Copy your text from History."
-            } else {
-                "When off, Mumbl copies the text to your clipboard."
-            };
-            row(
-                ui,
-                Some(Icon::Paste),
-                "Paste automatically",
-                detail,
-                42.,
-                |ui| {
-                    if switch(ui, "Paste automatically", &mut paste).changed() {
-                        self.edit_config(|c| c.automatic_delivery = paste);
-                    }
-                },
+        if paste_unavailable {
+            ui.label(
+                muted("Automatic paste is unavailable here. Copy your text from History.")
+                    .size(13.),
             );
-        });
-        ui.add_space(4.);
+            ui.add_space(8.);
+        }
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 6.;
             ui.spacing_mut().interact_size.y = 22.;
@@ -122,7 +104,9 @@ impl MumblApp {
                     } else {
                         ui.label("On Wayland, enable keyboard access for Super + Ctrl. For a GNOME toggle shortcut, run mumblctl bind-gnome.");
                     }
-                    ui.label("Check the destination after automatic paste. You can always copy the transcript from History.");
+                    if !paste_unavailable {
+                        ui.label("Mumbl pastes automatically. If the text is missing, copy it from History.");
+                    }
                 });
         });
     }

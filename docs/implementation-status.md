@@ -23,7 +23,7 @@
 - Session state machine, one-recording rule, 120-second bound, cancellation invalidation, and late-result suppression.
 - Microphone selection and live input-level feedback.
 - Raw/clean transcript separation and ordered literal phrase replacements.
-- Manual copy by default; capability-aware automatic clipboard paste when enabled.
+- Automatic paste with clipboard and History recovery when insertion is unavailable.
 - Last-result recovery in process memory and no persistent transcript history.
 - Protected per-user runtime directory, control socket, and temporary audio files.
 - `mumblctl` diagnostics, recording controls, detached app launch through `mumblctl show`, GNOME shortcut installer, and delayed insertion test.

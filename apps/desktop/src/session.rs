@@ -133,10 +133,7 @@ impl Shared {
         let (mut config, failure) = match load_config(&config_path) {
             Ok(config) => (config, None),
             Err(error) => (
-                UserConfig {
-                    automatic_delivery: false,
-                    ..UserConfig::default()
-                },
+                UserConfig::default(),
                 Some(format!(
                     "Could not read {}. Automatic paste is off. Fix the file and restart Mumbl to save changes. {error:#}",
                     config_path.display()
@@ -540,7 +537,7 @@ impl Shared {
         if !is_current() {
             bail!("session was cancelled");
         }
-        if config.automatic_delivery {
+        if self.automatic_paste_allowed() {
             let target = lock(&self.focus_target).take();
             match mumbl_platform::deliver_text_to_checked(
                 &transcript.cleaned,
@@ -693,6 +690,12 @@ impl Shared {
         Ok(())
     }
 
+    /// An unreadable profile starts in recovery mode. Never send keystrokes
+    /// with fallback settings, even if the desktop supports pasting.
+    pub(crate) fn automatic_paste_allowed(&self) -> bool {
+        !self.config_load_failed
+    }
+
     pub(crate) fn begin_delivery(&self) -> (MutexGuard<'_, ()>, MutexGuard<'_, ()>) {
         (lock(&self.clipboard), lock(&self.delivery_gate))
     }
@@ -768,11 +771,9 @@ impl Shared {
         // Never publish an opt-in until the save has succeeded.
         let revoked = {
             let mut current = lock(&self.config);
-            let revoked = (current.automatic_delivery && !next.automatic_delivery)
-                || (current.keep_history && !next.keep_history)
+            let revoked = (current.keep_history && !next.keep_history)
                 || (current.screen_context && !next.screen_context)
                 || (current.save_audio_snippets && !next.save_audio_snippets);
-            current.automatic_delivery &= next.automatic_delivery;
             current.keep_history &= next.keep_history;
             current.screen_context &= next.screen_context;
             current.save_audio_snippets &= next.save_audio_snippets;
@@ -981,6 +982,29 @@ mod tests {
     }
 
     #[test]
+    fn new_and_legacy_profiles_use_automatic_paste() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let load = || Shared::from_files(path.clone(), dir.path().join("history.jsonl"), None);
+        assert!(load().automatic_paste_allowed());
+        fs::write(
+            &path,
+            r#"{"model":"tiny.en","automatic_delivery":false,"tap_to_toggle":true}"#,
+        )
+        .unwrap();
+        let shared = load();
+        assert!(shared.automatic_paste_allowed());
+        shared.mark_dictated();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["automatic_delivery"], true);
+        let reloaded = load();
+        assert!(reloaded.automatic_paste_allowed());
+        let config = lock(&reloaded.config);
+        assert!(config.tap_to_toggle && config.has_dictated);
+        assert_eq!(config.model, "tiny.en");
+    }
+
+    #[test]
     fn invalid_config_survives_initial_setup_and_edits() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
@@ -992,7 +1016,7 @@ mod tests {
                 .unwrap()
                 .contains("Automatic paste is off")
         );
-        assert!(!lock(&shared.config).automatic_delivery);
+        assert!(!shared.automatic_paste_allowed());
         shared.mark_dictated();
         assert!(shared.update_config(|c| c.tap_to_toggle = true).is_err());
         assert_eq!(fs::read(path).unwrap(), b"{invalid");
@@ -1238,7 +1262,6 @@ mod tests {
             bytes: 6400,
         };
         let config = UserConfig {
-            automatic_delivery: false,
             save_audio_snippets: true,
             ..UserConfig::default()
         };
@@ -1290,9 +1313,21 @@ fn load_config(path: &Path) -> Result<UserConfig> {
 }
 
 fn save_config(path: &Path, config: &UserConfig) -> Result<()> {
+    // Older builds reject the whole file without this key. Keep it on disk
+    // for downgrades, outside the preferences we read or let users change.
+    #[derive(serde::Serialize)]
+    struct SavedConfig<'a> {
+        #[serde(flatten)]
+        config: &'a UserConfig,
+        automatic_delivery: bool,
+    }
+    let saved = SavedConfig {
+        config,
+        automatic_delivery: true,
+    };
     fs::create_dir_all(path.parent().context("config path has no parent")?)?;
     let temporary = path.with_extension("json.tmp");
-    fs::write(&temporary, serde_json::to_vec_pretty(config)?)?;
+    fs::write(&temporary, serde_json::to_vec_pretty(&saved)?)?;
     fs::rename(temporary, path)?;
     Ok(())
 }

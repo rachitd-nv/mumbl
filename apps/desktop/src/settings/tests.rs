@@ -205,11 +205,12 @@ fn every_daily_setting_fits_even_with_full_history() {
             "Speech model",
             "Language",
             "Transcribe while recording",
-            "Paste automatically",
+            "How to dictate",
         ]
         .map(|title| label(&out, title));
         assert!(rows.windows(2).all(|r| r[0].bottom() < r[1].top()));
         assert!(rows[6].bottom() < 620.);
+        assert!(!labels(&out).any(|(s, _)| matches!(s, "Delivery" | "Paste automatically")));
         assert_eq!(first.get_or_insert(rows), &rows);
         assert!(!labels(&out).any(|(s, _)| s.contains("microphone test")));
     }
@@ -347,6 +348,11 @@ fn render_settings() {
     app.shared
         .set_error("Could not load the speech model. Open All models to repair it.");
     capture(&mut app, "Error", MIN, SessionPhase::Error);
+
+    let mut app = fixture(SettingsPage::Dictation, "Studio microphone");
+    lock(&app.shared.config).has_dictated = false;
+    app.settings_cache.fixture_report().automatic_delivery = None;
+    capture(&mut app, "Paste unavailable", DEFAULT, SessionPhase::Idle);
 
     let mut app = fixture(SettingsPage::Dictation, LONG_DEVICE);
     app.settings_cache
@@ -748,12 +754,11 @@ fn failed_opt_out_still_clears_history_and_stops_saving() {
             .update_config(|c| {
                 c.save_audio_snippets = false;
                 c.screen_context = false;
-                c.automatic_delivery = false;
             })
             .is_err()
     );
     let config = lock(&app.shared.config);
-    assert!(!config.save_audio_snippets && !config.screen_context && !config.automatic_delivery);
+    assert!(!config.save_audio_snippets && !config.screen_context);
 }
 
 #[test]
@@ -1139,6 +1144,7 @@ fn a_keyboard_unavailable_wayland_session_keeps_manual_recovery_visible() {
     desktop.automatic_delivery = None;
     let (_, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
     label(&out, "Hold the dash");
+    assert!(!labels(&out).any(|(s, _)| matches!(s, "Delivery" | "Paste automatically")));
     label(
         &out,
         "Automatic paste is unavailable here. Copy your text from History.",

@@ -100,7 +100,6 @@ pub struct UserConfig {
     pub transforms: TransformConfig,
     pub microphone: Option<String>,
     pub model: String,
-    pub automatic_delivery: bool,
     /// Transcribe committed phrases while the recording is still in progress.
     #[serde(default = "default_true")]
     pub streaming: bool,
@@ -145,7 +144,6 @@ impl Default for UserConfig {
             transforms: TransformConfig::default(),
             microphone: None,
             model: "large-v3-turbo-q5_0".into(),
-            automatic_delivery: true,
             streaming: true,
             save_audio_snippets: false,
             replacements: Vec::new(),

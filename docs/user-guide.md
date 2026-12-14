@@ -43,7 +43,7 @@ The Settings sidebar and **Diagnostics → Copy diagnostics** show the build. `v
 
 1. Start **Mumbl** from the application menu, or run `mumblctl show`.
 2. A small dash appears at the bottom of the monitor containing your focused window.
-3. Right-click the dash or open **Mumbl** from the application menu to open Settings. **Dictation** opens first. Choose a microphone and check the speech model, language and **Paste automatically**. If you see **Setup needed**, click **Download** for Whisper Turbo Q5, or open **All models** for other choices.
+3. Right-click the dash or open **Mumbl** from the application menu to open Settings. **Dictation** opens first. Choose a microphone, speech model and language. If you see **Setup needed**, click **Download** for Whisper Turbo Q5, or open **All models** for other choices.
 4. Focus a text field. Hold the left mouse button on the dash while speaking, then release it. You can instead hold **Windows-logo key + Ctrl** and release either key. Linux calls the Windows-logo key `Super` internally. On Wayland, first [enable keyboard access](#enable-wayland-hold-to-talk), or use the dash or a desktop-configured toggle shortcut.
 
    To dictate hands-free, turn on **Tap to toggle** in **Dictation → Recording**. Then tap the chord to start, and press it again to finish. Escape cancels. Holding the chord still works as before.
@@ -56,7 +56,7 @@ The installed app starts automatically when you sign in. Closing Settings leaves
 
 ## Finding settings
 
-- **Dictation** controls the shortcut, microphone, model, language, transcription timing and paste behaviour. **System default** follows the desktop input. Choosing a device pins that microphone. Select the speech model to compare options. If the selected model fails to load, choose **Verify / repair**.
+- **Dictation** controls the shortcut, microphone, model, language and transcription timing. **System default** follows the desktop input. Choosing a device pins that microphone. Select the speech model to compare options. If the selected model fails to load, choose **Verify / repair**.
 - **Audio** shows silence detection and manages audio snippets. **Change microphone** returns to the input picker.
 - **Output** controls cleanup, vocabulary, screen context, app styles and phrase replacements.
 - **Transforms** sets the local Ollama model, mode and instructions.
@@ -79,8 +79,8 @@ Right-click the overlay to open Settings.
 Scratchpad opens an editable window. Write or dictate into its focused editor,
 copy everything, or insert your last transcript. Its contents survive closing
 and reopening the window while Mumbl runs, but are not saved when you quit.
-Automatic paste must be enabled for dictation to insert directly into the editor;
-otherwise paste from the clipboard or use **Insert last transcript**.
+Mumbl pastes directly into the focused editor where supported. If the text
+is missing, use **Insert last transcript**.
 
 ## Local text transforms
 
@@ -130,9 +130,9 @@ model works, then briefly shows the outcome, such as “Polished” or “Highli
 some text first.” Full errors appear in Settings. `mumblctl transform` does the
 same from a terminal and prints the outcome.
 
-It uses the same automatic paste path as dictation: on X11 it returns focus to
-the window and pastes; where automatic paste is off or unavailable the result
-is copied for you to paste. Selections over about 6,000 characters are refused
+On X11, Mumbl returns focus to the original window before pasting. If the
+selection changes or automatic paste is unavailable, Mumbl copies the result
+to the clipboard. Selections over about 6,000 characters are refused
 so the local model sees all of the text. On X11 some apps keep their last
 highlight after you click away, so highlight the text right before pressing
 <kbd>Super</kbd>+<kbd>R</kbd>. Reading the selection needs `xclip` on X11 or
@@ -174,7 +174,7 @@ Normal shortcut workflow (after `mumblctl bind-gnome`, or your own shortcut runn
 2. Press Windows-logo key + `T` to start recording.
 3. Speak.
 4. Press Windows-logo key + `T` again to stop and transcribe.
-5. In manual mode, press `Ctrl+V`. In automatic mode, Mumbl attempts the paste for you.
+5. Mumbl pastes automatically. Check the field and copy from **History** if needed.
 
 Change the key later in **GNOME Settings → Keyboard → Keyboard Shortcuts → Custom Shortcuts**.
 
@@ -190,13 +190,13 @@ Add a second shortcut running `/usr/bin/mumblctl transform` to transform the
 highlighted text. Choose key combinations that are not already assigned. Mumbl
 must be running.
 
-## Delivery modes
+## Automatic paste
 
-**Manual mode** copies the completed transcript; you decide when and where to paste it. Enable it by turning off **Dictation → Paste automatically**.
+Mumbl copies each completed dictation and sends a paste shortcut where supported. This also applies if you turned off automatic paste in an earlier version. Applications rarely confirm receipt, so check the target field. If the text is missing, copy it from **History** and paste it manually.
 
-**Automatic mode** copies the transcript and sends a paste shortcut to the application focused at delivery time. Test it in a disposable text editor first. Mumbl reports a paste attempt because arbitrary applications do not acknowledge receipt. Check the target field; if the text is missing, copy it from **History** and paste manually. On X11, if Mumbl cannot return focus to the window you dictated into, it leaves the transcript on the clipboard instead of pasting into another window.
+On X11, Mumbl tries to return to the original window. If that fails, it leaves the transcript on the clipboard. On Wayland, keep the intended field focused until the text appears.
 
-On X11, Mumbl recognises common terminals (GNOME Terminal, Ptyxis, Console, Konsole, kitty, Alacritty, Ghostty, WezTerm, Tilix, st and others) and pastes there with Ctrl+Shift+V instead of Ctrl+V. xterm and urxvt use other paste keys, and Wayland does not report the focused app, so use manual mode there. A trailing line break is dropped, and text with several lines is only copied, so a dictation never runs a command before you have read it. Each terminal dictation is pasted as a new command, without the joining space Mumbl adds when you continue dictating into the same editor or chat.
+For recognised X11 terminals such as GNOME Terminal, Konsole and kitty, Mumbl uses `Ctrl+Shift+V`, removes trailing line breaks and leaves multiline text on the clipboard for review. Each dictation starts a new command without a leading space. For xterm, urxvt and Wayland terminals, dictate into Scratchpad first and copy the reviewed text into the terminal.
 
 ## Save an audio snippet
 

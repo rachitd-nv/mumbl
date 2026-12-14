@@ -12,7 +12,6 @@ pub(crate) enum Icon {
     Keyboard,
     Tap,
     Language,
-    Paste,
     Clock,
     Chevron,
     Down,
@@ -137,12 +136,6 @@ pub(super) fn draw(painter: &Painter, center: Pos2, icon: Icon, color: Color32) 
             path(&[(-5, -2), (-1, 2)]);
             path(&[(0, 7), (4, -2), (7, 7)]);
             path(&[(2, 4), (6, 4)]);
-        }
-        Icon::Paste => {
-            rect(11., 12., 2, 1.);
-            rect(5., 3., 1, -5.5);
-            path(&[(-3, 0), (3, 0)]);
-            path(&[(-3, 3), (1, 3)]);
         }
         Icon::Chevron => {
             path(&[(-2, -4), (2, 0), (-2, 4)]);

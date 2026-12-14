@@ -400,10 +400,7 @@ fn transform_highlighted(
         let machine = lock(&shared.machine);
         machine.id() == session && !dictating(machine.phase())
     };
-    let (config, paste) = {
-        let config = lock(&shared.config);
-        (config.transforms.clone(), config.automatic_delivery)
-    };
+    let config = lock(&shared.config).transforms.clone();
     let text = preserve_delivery_boundaries(&selection, &transform(&config, &selection, idle)?);
     // If the highlight moved while the model ran, Ctrl+V would replace the
     // wrong text. Leave the result on the clipboard instead.
@@ -413,7 +410,10 @@ fn transform_highlighted(
         bail!("Dictation started.");
     }
     // Terminals paste at the cursor instead of replacing the highlight.
-    if moved || !paste || !mumbl_platform::replaces_selection(target.as_ref()) {
+    if moved
+        || !shared.automatic_paste_allowed()
+        || !mumbl_platform::replaces_selection(target.as_ref())
+    {
         mumbl_platform::copy_text(&text)?;
         return Ok(if moved {
             "Selection changed; copied."

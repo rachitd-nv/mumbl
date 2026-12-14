@@ -9,10 +9,10 @@ Mumbl is an offline-first voice dictation application for GNOME and KDE. A tiny 
 - X11 hold-to-talk through a native global key grab, with target-preserving paste through `xclip` + `xdotool`
 - Wayland Super + Ctrl hold-to-talk after [opt-in keyboard access](docs/user-guide.md#enable-wayland-hold-to-talk)
 - Wayland automatic paste when `wl-copy` + `wtype` work in the compositor
-- Safe manual-copy mode everywhere a supported clipboard command is available
+- Clipboard fallback when automatic paste is unavailable
 - Native Rust desktop window on X11 and Wayland
 
-GNOME/KDE Wayland behavior must be certified on each declared OS release. Run `mumblctl doctor` to see what the current machine supports. Automatic delivery is enabled by default when a supported delivery path is available and never presses Enter.
+GNOME/KDE Wayland behavior must be certified on each declared OS release. Run `mumblctl doctor` to see what the current machine supports. Mumbl pastes each completed dictation automatically where supported. It never presses Enter.
 
 ## Build and run
 
@@ -24,7 +24,7 @@ For a fresh Debian or Ubuntu x86-64 desktop, run the user-local installer from t
 
 It needs network access for the initial package, toolchain, and model downloads. It requests `sudo` for system packages; run the script as your desktop user. On other Linux distributions, install the equivalents of the packages listed in `scripts/install-user.sh` and the Rust toolchain from `rust-toolchain.toml` before building manually.
 
-For a manual build, prerequisites are Rust 1.95.0, C/C++ build tools, CMake, clang/libclang, PulseAudio utilities (`parec`, `pactl`), `curl`, and the desktop helpers for the desired delivery mode.
+For a manual build, prerequisites are Rust 1.95.0, C/C++ build tools, CMake, clang/libclang, PulseAudio utilities (`parec`, `pactl`), `curl`, and the clipboard and paste helpers for your desktop.
 
 ```bash
 cargo build --release --workspace
@@ -33,7 +33,7 @@ target/release/mumblctl install-model large-v3-turbo-q5_0   # also fetches the S
 target/release/mumblctl show
 ```
 
-The idle dash appears near the bottom of the active monitor. Hold the left mouse button on the dash while speaking and release it to transcribe, or use **Windows-logo key + Ctrl** the same way on X11 or on Wayland after enabling keyboard access. Wayland sessions can also use the dash or a desktop-configured toggle shortcut. Right-click the dash or launch **Mumbl** from the application menu to open Settings. **Dictation** brings the microphone, speech model, language and paste options together. Select the current speech model to compare models. Open the **…** menu beside an installed model to verify or repair it. The local model worker is preloaded in the background, and installed builds start automatically when you sign in. In another terminal you can also use the control commands:
+The idle dash appears near the bottom of the active monitor. Hold the left mouse button on the dash while speaking and release it to transcribe, or use **Windows-logo key + Ctrl** the same way on X11 or on Wayland after enabling keyboard access. Wayland sessions can also use the dash or a desktop-configured toggle shortcut. Right-click the dash or launch **Mumbl** from the application menu to open Settings. **Dictation** brings the microphone, speech model, language and transcription timing options together. Select the current speech model to compare models. Open the **…** menu beside an installed model to verify or repair it. The local model worker is preloaded in the background, and installed builds start automatically when you sign in. In another terminal you can also use the control commands:
 
 ```bash
 target/release/mumblctl toggle

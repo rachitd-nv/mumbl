@@ -10,7 +10,7 @@
 
 | Area | Required validation | Current state |
 |---|---|---|
-| GNOME and KDE text delivery | Exact intended insertion, wrong-target and duplicate detection across native apps, browsers, Electron editors, and manual terminal mode; include focus and clipboard changes during processing. | Procedure and recording table in [compatibility.md](compatibility.md); certification cells remain untested. |
+| GNOME and KDE text delivery | Exact intended insertion, wrong-target and duplicate detection across native apps, browsers, Electron editors, and terminals with multiline clipboard fallback. Include focus and clipboard changes during processing. | Procedure and recording table in [compatibility.md](compatibility.md); certification cells remain untested. |
 | Shortcuts and permissions | Physical press/release, multi-keyboard changes, lock/unlock, revoke/regrant, restart, and reboot on X11 and Wayland. | Pure Wayland chord tracking is unit tested; compositor and device behavior are not certified. |
 | Real microphone quality | Device selection, mute, disconnect, Bluetooth, suspend/resume, accents, noise, names, and numbers. | Fake capture lifecycle and synthetic segmenter tests pass; the real audio fixture test is manual. |
 | Install and upgrade | User-local install and `.deb` install, upgrade, and removal on fresh supported images; check runtime libraries and user-data preservation. | Package contents are tested; clean-system behavior is pending. |
