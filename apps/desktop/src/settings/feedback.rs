@@ -156,8 +156,7 @@ pub(crate) struct SettingsCache {
 
 impl SettingsCache {
     pub(super) fn recently_copied(&self, target: Copied) -> bool {
-        self.last_copy
-            .is_some_and(|(last, when)| last == target && when.elapsed() < COPY_FEEDBACK)
+        self.last_copy.is_some_and(|(last, _)| last == target)
     }
 
     pub(crate) fn new(shared: &crate::session::Shared) -> Self {
@@ -268,19 +267,23 @@ impl MumblApp {
     }
 
     pub(super) fn poll_copy(&mut self, ctx: &egui::Context) {
-        let Some(rx) = &self.settings_cache.pending_copy else {
-            return;
-        };
-        match rx.try_recv() {
-            Err(TryRecvError::Empty) => return,
-            Ok(Copied::Path) => self.shared.notify("File path copied."),
-            Ok(target) => {
-                self.settings_cache.last_copy = Some((target, Instant::now()));
-                ctx.request_repaint_after(COPY_FEEDBACK);
+        if let Some(rx) = &self.settings_cache.pending_copy {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                Ok(Copied::Path) => self.shared.notify("File path copied."),
+                Ok(target) => self.settings_cache.last_copy = Some((target, Instant::now())),
+                Err(TryRecvError::Disconnected) => {}
             }
-            Err(TryRecvError::Disconnected) => {}
+            self.settings_cache.pending_copy = None;
         }
-        self.settings_cache.pending_copy = None;
+        // Pointer movement can consume a delayed repaint before the checkmark expires.
+        if let Some((_, since)) = self.settings_cache.last_copy {
+            if let Some(remaining) = COPY_FEEDBACK.checked_sub(since.elapsed()) {
+                ctx.request_repaint_after(remaining);
+            } else {
+                self.settings_cache.last_copy = None;
+            }
+        }
     }
 }
 

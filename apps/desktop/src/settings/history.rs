@@ -68,9 +68,10 @@ impl MumblApp {
                 return;
             }
             self.history_clear_armed = Some((Instant::now(), revision));
-            ui.ctx().request_repaint_after(CONFIRM);
         }
-        if self.history_clear_armed.is_some() {
+        if let Some((since, _)) = self.history_clear_armed {
+            ui.ctx()
+                .request_repaint_after(CONFIRM.saturating_sub(since.elapsed()));
             let message = match count {
                 0 => "Delete saved copies from this device?".to_owned(),
                 1 if !keep => "Clear 1 transcript from this session?".to_owned(),

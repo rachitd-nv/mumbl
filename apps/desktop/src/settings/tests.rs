@@ -650,7 +650,12 @@ fn copy_icon_keeps_its_focus_and_only_confirms_the_completed_row() {
                 epoch: app.settings_cache.history_epoch + 1,
             })
     );
-    app.settings_cache.last_copy.as_mut().unwrap().1 -= Duration::from_secs(2);
+    // An intervening frame must still schedule the reset while the app is idle.
+    app.settings_cache.last_copy.as_mut().unwrap().1 -= Duration::from_millis(500);
+    let idle = input(&mut app, &ctx, vec![]);
+    assert!(idle.viewport_output[&egui::ViewportId::ROOT].repaint_delay <= Duration::from_secs(1));
+    app.settings_cache.last_copy.as_mut().unwrap().1 -= Duration::from_secs(1);
+    input(&mut app, &ctx, vec![]);
     assert!(!app.settings_cache.recently_copied(target));
 
     // A retry that loses the clipboard reservation must not show a checkmark.
