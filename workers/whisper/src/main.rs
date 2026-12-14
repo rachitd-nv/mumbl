@@ -24,6 +24,10 @@ struct Engine {
     detected: Option<(u64, &'static str)>,
 }
 
+/// Speech needed before a detected language is kept for the rest of a
+/// dictation; detection on 1–1.5 s phrases often picks the wrong language.
+const LOCK_LANGUAGE_SAMPLES: usize = 3 * 16_000;
+
 /// Silence kept around the detected speech envelope.
 const VAD_PAD_MS: usize = 150;
 
@@ -244,8 +248,8 @@ fn transcribe(engine: &mut Engine, request: &WorkerRequest) -> Result<String> {
     params.set_suppress_nst(true);
     params.set_temperature(0.0);
     // whisper.cpp defaults to "en"; None must reach it as null to auto-detect.
-    // Detect once per dictation: short later chunks misdetect (an English
-    // "Thanks." reads as German) and each detection runs the encoder twice.
+    // Keep a confident detection for the dictation: short chunks misdetect (an
+    // English "Thanks." reads as German) and each detection encodes twice.
     let detected = engine
         .detected
         .filter(|(id, _)| *id == request.id)
@@ -259,7 +263,7 @@ fn transcribe(engine: &mut Engine, request: &WorkerRequest) -> Result<String> {
         .state
         .full(params, audio)
         .context("run transcription")?;
-    if request.language.is_none() {
+    if request.language.is_none() && detected.is_none() && audio.len() >= LOCK_LANGUAGE_SAMPLES {
         engine.detected = whisper_rs::get_lang_str(engine.state.full_lang_id_from_state())
             .map(|l| (request.id, l));
     }
@@ -382,37 +386,35 @@ mod language_tests {
             detected: None,
         };
         let dir = tempfile::tempdir().unwrap();
-        // (dictation id, voice, speech, expected language, expected word)
-        for (id, voice, text, language, word) in [
+        let german = "Guten Morgen, ich möchte heute eine Nachricht an meinen Bruder schreiben.";
+        // (dictation id, voice, speech, expected language and word; None: unchecked)
+        for (id, voice, text, expected) in [
             (
                 1,
                 "es",
                 "Hola, hoy quiero escribir un mensaje a mi hermana sobre la cena del sábado.",
-                "es",
-                "hermana",
+                Some(("es", "hermana")),
             ),
-            (
-                2,
-                "de",
-                "Guten Morgen, ich möchte heute eine Nachricht an meinen Bruder schreiben.",
-                "de",
-                "Nachricht",
-            ),
+            (2, "de", german, Some(("de", "Nachricht"))),
             (
                 3,
                 "en",
                 "I would like to schedule a meeting with the team tomorrow morning.",
-                "en",
-                "meeting",
+                Some(("en", "meeting")),
             ),
             // Alone this short chunk is detected as German; it keeps dictation 3's English.
-            (3, "en", "Thanks.", "en", "Thanks"),
+            (3, "en", "Thanks.", Some(("en", "Thanks"))),
+            // A short first chunk may be misdetected, so it must not decide the dictation.
+            (4, "de", "Hallo Tim, okay.", None),
+            (4, "de", german, Some(("de", "Nachricht"))),
         ] {
             let request = WorkerRequest::whole_file(id, speech(dir.path(), voice, text), None);
             let text = transcribe(&mut engine, &request).unwrap();
             let detected = whisper_rs::get_lang_str(engine.state.full_lang_id_from_state());
-            assert_eq!(detected, Some(language), "{text}");
-            assert!(text.contains(word), "{text}");
+            if let Some((language, word)) = expected {
+                assert_eq!(detected, Some(language), "{text}");
+                assert!(text.contains(word), "{text}");
+            }
         }
     }
 }
