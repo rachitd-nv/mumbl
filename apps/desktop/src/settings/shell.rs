@@ -1,0 +1,483 @@
+use super::*;
+use egui::{
+    Align, Color32, FontId, Key, Layout, Rect, RichText, Sense, Stroke, TextStyle, Ui, UiBuilder,
+    vec2,
+};
+
+const NAV: f32 = 196.;
+const CONTENT: f32 = 780. - NAV;
+const HEADER: f32 = 56.;
+
+fn child(ui: &mut Ui, rect: Rect) -> Ui {
+    ui.new_child(
+        UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::top_down(Align::Min)),
+    )
+}
+
+impl MumblApp {
+    pub(crate) fn navigate(&mut self, page: SettingsPage) {
+        if self.settings_page == page {
+            return;
+        }
+        if self.settings_page == SettingsPage::Output {
+            self.flush_vocabulary();
+        }
+        if self.settings_page == SettingsPage::History {
+            self.history_clear_armed = None;
+            self.settings_cache.history_epoch += 1;
+        }
+        self.settings_cache.focus = None;
+        self.settings_page = page;
+    }
+
+    pub(super) fn go_to(&mut self, destination: Destination) {
+        self.navigate(SettingsPage::Dictation);
+        self.settings_cache.focus = Some(destination);
+    }
+
+    pub(crate) fn close_settings(&mut self) {
+        self.flush_vocabulary();
+        self.history_clear_armed = None;
+        self.history_copied = None;
+        self.settings_cache.pending_copy = None;
+        self.settings_cache.diagnostics_copied = None;
+        self.history_query.clear();
+        self.history_limit = crate::overlay::HISTORY_PAGE;
+        self.settings_cache.history_epoch += 1;
+        self.settings_cache.focus = None;
+        self.settings_cache.refresh();
+        self.settings_open = false;
+    }
+
+    pub(crate) fn settings_ui(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &egui::Context,
+        phase: SessionPhase,
+    ) -> bool {
+        // egui treats repeated Enter and Space as new button clicks. A held key
+        // must never confirm its own Clear all action or toggle retention twice.
+        // Text input and arrow-key navigation continue to receive their own events.
+        ui.input_mut(|input| {
+            input.events.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::Key {
+                        key: Key::Enter | Key::Space,
+                        repeat: true,
+                        ..
+                    }
+                )
+            });
+        });
+        self.poll_copy(ctx);
+        let style = ui.style_mut();
+        apply_settings_style(style);
+        style
+            .text_styles
+            .insert(TextStyle::Button, FontId::proportional(13.));
+        style.text_styles.insert(
+            TextStyle::Heading,
+            FontId::new(18., crate::fonts::semibold()),
+        );
+        style
+            .text_styles
+            .insert(TextStyle::Monospace, FontId::monospace(12.));
+        style.spacing.button_padding = vec2(10., 5.);
+        style.spacing.item_spacing = vec2(8., 0.);
+        style.visuals.window_fill = theme::CARD;
+        ui.painter().rect_filled(ui.max_rect(), 0., theme::WINDOW);
+        self.settings_cache
+            .update(ctx, &self.shared, self.settings_page);
+        let rect = ui.max_rect();
+        let mut nav = rect;
+        nav.max.x = nav.left() + NAV;
+        self.sidebar(&mut child(ui, nav.shrink2(vec2(10., 12.))));
+        let mut pane = rect.shrink(8.);
+        pane.min.x = nav.right();
+        ui.painter().rect(
+            pane,
+            9.,
+            theme::SIDEBAR,
+            Stroke::new(1., theme::CARD_STROKE),
+            egui::StrokeKind::Inside,
+        );
+        let content_width = pane.width().min(CONTENT);
+        let side = (pane.width() - content_width) / 2.;
+        let mut head = pane.shrink2(vec2(side + 16., 0.));
+        head.max.y = head.top() + HEADER;
+        let page = self.settings_page;
+        let mut header = ui.new_child(
+            UiBuilder::new()
+                .max_rect(head)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        if page == SettingsPage::AllModels {
+            let (rect, back) = header.allocate_exact_size(vec2(24., 32.), Sense::click());
+            if back.hovered() {
+                header.painter().rect_filled(rect, 5., theme::FIELD_HOVER);
+            }
+            icons::draw(header.painter(), rect.center(), Icon::Back, theme::TEXT);
+            focus_ring(&header, &back, 5);
+            back.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Back to Dictation")
+            });
+            let escape_for_recording = (phase == SessionPhase::Recording
+                && lock(&self.shared.config).tap_to_toggle)
+                || lock(&self.shared.escape_cancelled_at)
+                    .is_some_and(|at| at.elapsed() < Duration::from_millis(250));
+            if back.on_hover_text("Back to Dictation").clicked()
+                || (!escape_for_recording
+                    && !egui::Popup::is_any_open(ctx)
+                    && header.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)))
+            {
+                self.go_to(Destination::Model);
+                ctx.request_repaint();
+            }
+        }
+        header.heading(page.title());
+        let reveal_error = header
+            .with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.status_ui(ui, phase)
+            })
+            .inner;
+        let y = head.bottom();
+        ui.painter()
+            .hline(pane.x_range(), y, Stroke::new(1., theme::CARD_STROKE));
+        if phase == SessionPhase::Recording {
+            let loudness = lock(&self.shared.recorder)
+                .as_ref()
+                .map_or(0., mumbl_audio::Recorder::loudness);
+            ui.painter().hline(
+                pane.left()..=pane.left() + pane.width() * loudness.clamp(0., 1.),
+                y,
+                Stroke::new(3., theme::ACCENT_TEXT),
+            );
+            ctx.request_repaint_after(Duration::from_millis(66));
+        }
+        let mut body = pane.shrink(1.);
+        body.min.y = y + 1.;
+        let mut body_ui = child(ui, body);
+        body_ui.set_clip_rect(body);
+        egui::ScrollArea::vertical()
+            .id_salt(("settings-body", page))
+            .auto_shrink([false, false])
+            .show(&mut body_ui, |ui| {
+                let width = (ui.available_width() - 30.).min(CONTENT - 32.);
+                let offset = (ui.available_width() - width) / 2.;
+                let mut area = ui.available_rect_before_wrap();
+                area.min.x += offset;
+                area.max.x = area.left() + width;
+                let mut content = child(ui, area);
+                let navigating = self.settings_cache.focus.is_some();
+                content.push_id(page, |ui| {
+                    ui.set_width(width);
+                    ui.add_space(16.);
+                    // Transient notices must not change the IDs of page controls.
+                    ui.scope(|ui| {
+                        self.alert_ui(ui, reveal_error);
+                        if !phase_busy(phase)
+                            && let Some((message, at)) = *lock(&self.shared.notice)
+                            && let Some(remaining) =
+                                Duration::from_secs(6).checked_sub(at.elapsed())
+                        {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(message)
+                                        .size(13.)
+                                        .color(theme::ACCENT_TEXT),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(12.);
+                            ctx.request_repaint_after(remaining);
+                        }
+                        if phase_busy(phase)
+                            && matches!(
+                                page,
+                                SettingsPage::Dictation
+                                    | SettingsPage::Audio
+                                    | SettingsPage::Output
+                                    | SettingsPage::Transforms
+                            )
+                        {
+                            ui.label(muted("Changes apply to your next recording.").size(12.));
+                            ui.add_space(12.);
+                        }
+                    });
+                    match page {
+                        SettingsPage::Dictation => self.settings_dictation(ui),
+                        SettingsPage::Audio => self.settings_audio(ui),
+                        SettingsPage::Output => self.settings_output(ui),
+                        SettingsPage::Transforms => self.settings_transforms(ui),
+                        SettingsPage::History => self.settings_history(ui),
+                        SettingsPage::Diagnostics => self.settings_diagnostics(ui, phase),
+                        SettingsPage::AllModels => self.settings_model(ui),
+                    }
+                    ui.add_space(20.);
+                });
+                ui.advance_cursor_after_rect(content.min_rect());
+                if !navigating
+                    && let Some(id) = ui.memory(|m| m.focused())
+                    && let Some(response) = ctx.read_response(id)
+                    && response.gained_focus()
+                    && response.layer_id == ui.layer_id()
+                    && content.min_rect().contains(response.rect.center())
+                {
+                    response.scroll_to_me(None);
+                }
+            });
+        if self.settings_page != page {
+            ctx.request_repaint();
+        }
+        false
+    }
+
+    fn sidebar(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.add_space(4.);
+            let icon = app_icon_texture(ui.ctx());
+            ui.add(egui::Image::new(&icon).fit_to_exact_size(vec2(32., 32.)));
+            ui.label(
+                RichText::new("Mumbl")
+                    .size(16.)
+                    .family(crate::fonts::semibold()),
+            );
+        });
+        ui.add_space(20.);
+        for (index, page) in SettingsPage::ALL.into_iter().enumerate() {
+            if page == SettingsPage::Diagnostics {
+                ui.add_space(10.);
+                hairline(ui);
+                ui.add_space(4.);
+            }
+            let selected = self.settings_page == page
+                || (self.settings_page == SettingsPage::AllModels
+                    && page == SettingsPage::Dictation);
+            let icon = match page {
+                SettingsPage::Dictation | SettingsPage::AllModels => Icon::Wave,
+                SettingsPage::Audio => Icon::Mic,
+                SettingsPage::Output => Icon::Text,
+                SettingsPage::Transforms => Icon::Sparkle,
+                SettingsPage::History => Icon::History,
+                SettingsPage::Diagnostics => Icon::Pulse,
+            };
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::hover());
+            let id = ui.make_persistent_id(("nav", page));
+            let response = ui
+                .interact(rect, id, Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::SelectableLabel,
+                    true,
+                    selected,
+                    page.title(),
+                )
+            });
+            if selected || response.hovered() {
+                ui.painter().rect_filled(
+                    rect,
+                    6.,
+                    if selected {
+                        theme::ACCENT.gamma_multiply(0.18)
+                    } else {
+                        theme::SIDEBAR
+                    },
+                );
+            }
+            let foreground = if selected || response.hovered() {
+                theme::TEXT
+            } else {
+                theme::MUTED
+            };
+            icons::draw(
+                ui.painter(),
+                rect.left_center() + vec2(18., 0.),
+                icon,
+                if selected {
+                    theme::ACCENT_TEXT
+                } else {
+                    theme::MUTED
+                },
+            );
+            let font = if selected {
+                FontId::new(13., crate::fonts::semibold())
+            } else {
+                FontId::proportional(13.)
+            };
+            ui.painter().text(
+                rect.left_center() + vec2(36., 0.),
+                egui::Align2::LEFT_CENTER,
+                page.title(),
+                font,
+                foreground,
+            );
+            focus_ring(ui, &response, 6);
+            if response.clicked() {
+                self.navigate(page);
+            }
+            if response.has_focus() {
+                let next = ui.input_mut(|input| {
+                    if input.consume_key(egui::Modifiers::NONE, Key::ArrowDown) {
+                        Some((index + 1) % SettingsPage::ALL.len())
+                    } else if input.consume_key(egui::Modifiers::NONE, Key::ArrowUp) {
+                        Some((index + SettingsPage::ALL.len() - 1) % SettingsPage::ALL.len())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(next) = next {
+                    let next = SettingsPage::ALL[next];
+                    let next_id = ui.make_persistent_id(("nav", next));
+                    ui.memory_mut(|m| {
+                        m.move_focus(egui::FocusDirection::None);
+                        m.request_focus(next_id);
+                    });
+                    self.navigate(next);
+                    ui.ctx().request_repaint();
+                }
+            }
+            ui.add_space(3.);
+        }
+        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            let (rect, quit) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::click());
+            quit.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Quit Mumbl")
+            });
+            let color = if quit.hovered() {
+                theme::TEXT
+            } else {
+                theme::MUTED
+            };
+            icons::draw(
+                ui.painter(),
+                rect.left_center() + vec2(18., 0.),
+                Icon::Quit,
+                color,
+            );
+            ui.painter().text(
+                rect.left_center() + vec2(36., 0.),
+                egui::Align2::LEFT_CENTER,
+                "Quit Mumbl",
+                FontId::proportional(13.),
+                color,
+            );
+            focus_ring(ui, &quit, 5);
+            if quit.clicked() {
+                self.flush_vocabulary();
+                ui.ctx()
+                    .send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+            }
+            ui.add_space(8.);
+            ui.horizontal(|ui| {
+                ui.add_space(10.);
+                ui.add(egui::Label::new(muted(build()).size(11.)).wrap());
+            });
+        });
+    }
+
+    fn alert_ui(&self, ui: &mut Ui, reveal: bool) {
+        let error = lock(&self.shared.error).clone();
+        if let Some(message) = error {
+            let alert = egui::Frame::new()
+                .fill(theme::DANGER.gamma_multiply(0.10))
+                .inner_margin(12)
+                .corner_radius(8)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [(ui.available_width() - 86.).max(100.), 0.],
+                            egui::Label::new(RichText::new(&message).color(theme::TEXT).size(13.))
+                                .wrap(),
+                        );
+                        if ui.small_button("Dismiss").clicked() {
+                            let mut current = lock(&self.shared.error);
+                            if current.as_deref() == Some(&message) {
+                                *current = None;
+                            }
+                        }
+                    });
+                });
+            if reveal {
+                alert.response.scroll_to_me(Some(Align::Min));
+            }
+            ui.add_space(12.);
+        }
+    }
+
+    fn status_ui(&self, ui: &mut Ui, phase: SessionPhase) -> bool {
+        if phase_busy(phase) && quiet_button(ui, "Cancel").clicked() {
+            self.shared.cancel();
+        }
+        let (label, color) = self.header_status(phase);
+        let open = if !phase_busy(phase) && lock(&self.shared.error).is_some() {
+            let button = ui.add(
+                egui::Button::new(RichText::new("View error").size(12.).color(theme::DANGER))
+                    .frame(false),
+            );
+            focus_ring(ui, &button, 5);
+            button.clicked()
+        } else {
+            ui.label(RichText::new(label).size(12.).color(color));
+            false
+        };
+        let (mark, _) = ui.allocate_exact_size(vec2(7., 7.), Sense::hover());
+        ui.painter().circle_filled(mark.center(), 3.5, color);
+        open
+    }
+
+    pub(super) fn header_status(&self, phase: SessionPhase) -> (String, Color32) {
+        if phase == SessionPhase::Recording {
+            let elapsed = lock(&self.shared.recorder)
+                .as_ref()
+                .map_or(0., |r| r.elapsed().as_secs_f32());
+            return (format!("Recording  {elapsed:.1} s"), theme::ACCENT_TEXT);
+        }
+        if phase_busy(phase) {
+            return ("Processing".into(), theme::INFO);
+        }
+        if lock(&self.shared.error).is_some() {
+            return ("Failed".into(), theme::DANGER);
+        }
+        let config = lock(&self.shared.config);
+        if self.settings_page == SettingsPage::History {
+            return (
+                if config.keep_history {
+                    "Local history"
+                } else {
+                    "Session only"
+                }
+                .into(),
+                theme::MUTED,
+            );
+        }
+        if self.settings_cache.target.is_some() {
+            return ("Checking model…".into(), theme::INFO);
+        }
+        match self
+            .settings_cache
+            .models()
+            .availability(&config.model, &config.model)
+        {
+            Availability::Missing => ("Setup needed".into(), theme::WARN),
+            Availability::Checking => ("Checking model…".into(), theme::MUTED),
+            _ if self.shared.model_load_failed.load(Ordering::SeqCst) => {
+                ("Model unavailable".into(), theme::WARN)
+            }
+            _ => ("Idle".into(), theme::MUTED),
+        }
+    }
+}
+
+pub(super) fn build() -> &'static str {
+    if cfg!(test) {
+        "v0.5.3 (4fef240)"
+    } else {
+        env!("MUMBL_BUILD")
+    }
+}

@@ -14,9 +14,9 @@ The model is stored in your user account and is not bundled into the package. In
 mumblctl install-model large-v3-turbo-q5_0
 ```
 
-This also downloads the small Silero voice activity model (under 1 MB). It trims silence before recognition, speeds up short dictations, and stops silent recordings from producing phantom words. If that download fails, the speech model still works; retry with `mumblctl install-model silero-vad`.
+This also downloads the small Silero voice activity model (under 1 MB). It trims silence before recognition, speeds up short dictations, and stops silent recordings from producing phantom words. If that download fails, the speech model still works. Run `mumblctl install-model silero-vad` and restart Mumbl to add silence detection.
 
-`large-v3-turbo-q5_0` is the default, shown as **Best (compact)** with a Recommended badge in Settings. It is roughly 574 MB, recognises any language, and is the most accurate choice that still runs acceptably on a CPU. For a GPU, **Best (faster)** (`large-v3-turbo`, 1.6 GB) uses the unquantised Turbo model, while **Best (accuracy)** (`large-v3`, 3.1 GB) prioritises accuracy over speed. The English-only profiles are smaller and faster: Fast (`tiny.en`, 75 MB), Balanced (`base.en`, 142 MB), Accurate (`small.en`, 466 MB), and Precise (`medium.en`, 1.5 GB, slow without a GPU). Each row on the Model page shows whether a profile is English-only or handles any language. Install any of them from Settings or with `mumblctl install-model NAME`. The model download is verified against the checksum supplied by the model host. Mumbl works offline after installation.
+`large-v3-turbo-q5_0` is the default, shown as **Best (compact)** and marked Recommended in Settings. It is roughly 574 MB, recognises any language, and is the most accurate choice that still runs acceptably on a CPU. For a GPU, **Best (faster)** (`large-v3-turbo`, 1.6 GB) uses the unquantised Turbo model, while **Best (accuracy)** (`large-v3`, 3.1 GB) prioritises accuracy over speed. The English-only profiles are smaller and faster: Fast (`tiny.en`, 75 MB), Balanced (`base.en`, 142 MB), Accurate (`small.en`, 466 MB), and Precise (`medium.en`, 1.5 GB, slow without a GPU). Each row in **Dictation → All models** shows whether a profile is English-only or handles any language. Install any of them from Settings or with `mumblctl install-model NAME`. The model download is verified against the checksum supplied by the model host. Mumbl works offline after installation.
 
 ### Which build am I running?
 
@@ -26,16 +26,31 @@ The Settings sidebar and **Diagnostics → Copy diagnostics** show the build. `v
 
 1. Start **Mumbl** from the application menu, or run `mumblctl show`.
 2. A small dash appears at the bottom of the monitor containing your focused window.
-3. Right-click the dash or open **Mumbl** from the application menu to open Settings. On the Audio page choose the microphone nearest to you. On the Model page keep the recommended Best (compact) model, or pick a smaller English-only one on a slow machine. On the Text page confirm automatic paste is enabled and choose whether to keep transcripts after quitting.
-4. Focus a text field. Hold the left mouse button on the dash while speaking, then release it. You can instead hold **Windows-logo key + Ctrl** and release either key. Linux calls the Windows-logo key `Super` internally. On Wayland, first [enable keyboard access](#enable-wayland-hold-to-talk), or use the dash, Settings controls, or a desktop-configured toggle shortcut.
+3. Right-click the dash or open **Mumbl** from the application menu to open Settings. **Dictation** opens first. Choose a microphone and check the speech model, language and **Paste automatically**. If you see **Setup needed**, click **Download** for Best (compact), or open **All models** for other choices.
+4. Focus a text field. Hold the left mouse button on the dash while speaking, then release it. You can instead hold **Windows-logo key + Ctrl** and release either key. Linux calls the Windows-logo key `Super` internally. On Wayland, first [enable keyboard access](#enable-wayland-hold-to-talk), or use the dash or a desktop-configured toggle shortcut.
 
-   To dictate hands-free, turn on **Tap to toggle** at the bottom of the Settings Overview page. Then tap the chord to start, and press it again to finish. Escape cancels. Holding the chord still works as before.
+   To dictate hands-free, turn on **Tap to toggle** in **Dictation → Recording**. Then tap the chord to start, and press it again to finish. Escape cancels. Holding the chord still works as before.
 5. The dash expands into a live volume waveform while recording and a small pulsing indicator while transcribing. Mumbl then copies the cleaned text and attempts automatic paste when the current desktop supports it.
-6. If insertion is unavailable, open Settings and use **Copy** next to the last transcript on the Overview page.
+6. If insertion is unavailable, open Settings and use **Copy** next to the latest transcript in **History**.
 
-Mumbl never presses Enter. Recent transcripts appear in Overview while the app runs. **Keep transcripts** is off by default; enabling it saves the newest 500 transcripts locally until you clear them or turn the setting off. Recorded audio is saved only if you enable **Save audio snippets**.
+Mumbl never presses Enter. To stop a recording or cancel processing, use **Cancel** at the top of any Settings page. Changes to recording preferences apply to your next recording.
 
-The installed app starts automatically when you sign in. Use the **Quit** button in settings to stop it for the current session.
+The installed app starts automatically when you sign in. Closing Settings leaves the dash running. Select **Quit Mumbl** in the sidebar to stop it for the current session.
+
+## Finding settings
+
+- **Dictation** controls the shortcut, microphone, model, language, transcription timing and paste behaviour. **System default** follows the desktop input. Choosing a device pins that microphone. Select the current speech model to open **All models**. Use **Verify / repair** if the selected model will not load. English-only models use English while preserving your language preference for multilingual models.
+- **Audio** shows silence detection and manages audio snippets. **Change microphone** returns to the input picker.
+- **Output** controls cleanup, vocabulary, screen context, app styles and phrase replacements.
+- **Transforms** sets the local Ollama model, mode and instructions.
+- **History** lets you search, copy and clear transcripts or keep them after quitting.
+- **Diagnostics** shows desktop capabilities, storage paths and helper commands. Select **Refresh** after reconnecting a microphone. **Copy diagnostics** includes the build and local paths. Review it before sharing.
+
+### Transcript history
+
+History starts in **Session only** mode. **Keep transcripts after quitting** saves up to 500 recent transcripts locally. Mumbl checks this preference at both the start and end of a recording. Enabling it leaves earlier session-only entries in memory until you quit or clear them.
+
+Turning retention off clears History and deletes saved copies. Clearing History also removes the current session’s transcript from `mumblctl copy-last`. **Clear all…** covers every entry, even when you have filtered the list. Confirm within four seconds. If deletion fails, use **Clear all…** again after fixing the file permissions. Clearing History leaves audio snippets alone. Audio recording files are kept only when **Audio → Save audio snippets** is enabled.
 
 ## Overlay hover controls and Scratchpad
 
@@ -160,9 +175,9 @@ must be running.
 
 ## Delivery modes
 
-**Manual mode** copies the completed transcript; you decide when and where to paste it. Enable it by turning off automatic delivery in Settings.
+**Manual mode** copies the completed transcript; you decide when and where to paste it. Enable it by turning off **Dictation → Paste automatically**.
 
-**Automatic mode** copies the transcript and sends a paste shortcut to the application focused at delivery time. Test it in a disposable text editor first. Mumbl reports a paste attempt because arbitrary applications do not acknowledge receipt. Check the target field; if the text is missing, copy it from Overview and paste manually. On X11, if Mumbl cannot return focus to the window you dictated into, it leaves the transcript on the clipboard instead of pasting into another window.
+**Automatic mode** copies the transcript and sends a paste shortcut to the application focused at delivery time. Test it in a disposable text editor first. Mumbl reports a paste attempt because arbitrary applications do not acknowledge receipt. Check the target field; if the text is missing, copy it from **History** and paste manually. On X11, if Mumbl cannot return focus to the window you dictated into, it leaves the transcript on the clipboard instead of pasting into another window.
 
 On X11, Mumbl recognises common terminals (GNOME Terminal, Ptyxis, Console, Konsole, kitty, Alacritty, Ghostty, WezTerm, Tilix, st and others) and pastes there with Ctrl+Shift+V instead of Ctrl+V. xterm and urxvt use other paste keys, and Wayland does not report the focused app, so use manual mode there. A trailing line break is dropped, and text with several lines is only copied, so a dictation never runs a command before you have read it. Each terminal dictation is pasted as a new command, without the joining space Mumbl adds when you continue dictating into the same editor or chat.
 
@@ -170,13 +185,13 @@ On X11, Mumbl recognises common terminals (GNOME Terminal, Ptyxis, Console, Kons
 
 Enable **Settings → Audio → Save audio snippets**, then dictate normally. Each completed recording is saved as a playable WAV containing the original microphone audio, before trimming or text cleanup. This also saves recordings whose transcription fails. Cancelled recordings and taps too short to capture usable audio are discarded.
 
-Use **Open latest snippet**, **Copy file path**, or **Open snippets folder** in Audio settings or Overview to find the recording and attach it for troubleshooting. Files are saved under `~/.local/share/mumbl/snippets` (or your XDG data directory), with unique filenames. WAV files are mono, 16 kHz, 16-bit PCM, roughly 32 KB per second.
+Use **Open latest snippet**, **Copy file path**, or **Open snippets folder** in **Audio** to find the recording and attach it for troubleshooting. Files are saved under `~/.local/share/mumbl/snippets` (or your XDG data directory), with unique filenames. WAV files are mono, 16 kHz, 16-bit PCM, roughly 32 KB per second.
 
 Saving is off by default and the switch applies when you start a recording. Files remain local until you choose to share them. Turning saving off stops new exports; use the snippets folder to delete saved files when you no longer need them. This cannot recover audio from earlier dictations made with saving disabled.
 
 ## Text cleanup
 
-Open **Settings → Text → Text cleanup**. Settings are captured when recording starts; changes apply to the next recording. Cleanup runs locally after the recognized chunks have been joined, with no additional model or download. The raw transcript remains available alongside the cleaned result.
+Open **Settings → Output → Text cleanup**. Changes apply to the next recording. Cleanup runs locally after the recognized chunks have been joined, with no additional model or download. The raw transcript remains available alongside the cleaned result.
 
 **Smart punctuation** is on by default. It collapses extra spaces, fixes ordinary punctuation spacing, capitalizes sentence starts, and adds terminal periods. It preserves single line breaks and paragraphs and avoids rewriting addresses, decimals, and common abbreviations.
 
@@ -223,4 +238,4 @@ It waits three seconds before attempting the paste.
 
 `mumblctl show` launches Mumbl if it is not running and brings the existing window back when it is running. The status, recording, cancellation, and transcript commands require the app to be running.
 
-If no text appears, use **Copy** on the Overview page, return to the destination, and paste manually. For poor recognition, first check that the ribbon clearly reacts to speech, choose the microphone physically closest to you, and use the recommended Best (compact) model or, with a GPU, Best (accuracy). Fast and Balanced use less CPU but make more recognition errors.
+If no text appears, use **Copy** in **History**, return to the destination, and paste manually. For poor recognition, first check that the ribbon clearly reacts to speech, choose the microphone physically closest to you, and use the recommended Best (compact) model or, with a GPU, Best (accuracy). Fast and Balanced use less CPU but make more recognition errors.

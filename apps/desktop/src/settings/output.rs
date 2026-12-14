@@ -1,0 +1,265 @@
+use super::*;
+use egui::Ui;
+
+impl MumblApp {
+    pub(super) fn flush_vocabulary(&mut self) {
+        let Some(draft) = self.vocabulary_draft.as_ref() else {
+            return;
+        };
+        // A valid existing term may contain a comma. Opening Output alone
+        // must not turn that term into two entries.
+        if *draft == lock(&self.shared.config).vocabulary.join("\n") {
+            self.vocabulary_draft = None;
+            return;
+        }
+        let terms: Vec<String> = draft
+            .split(['\n', ','])
+            .map(str::trim)
+            .filter(|term| !term.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if lock(&self.shared.config).vocabulary != terms
+            && let Err(error) = self.shared.update_config(|c| c.vocabulary = terms)
+        {
+            self.shared
+                .set_error(format!("Could not save vocabulary. {error:#}"));
+            return;
+        }
+        self.vocabulary_draft = None;
+    }
+
+    pub(super) fn settings_output(&mut self, ui: &mut Ui) {
+        let mut options = lock(&self.shared.config).text_cleanup.clone();
+        section(ui, "Text cleanup");
+        let mut changed = false;
+        group(ui, |ui| {
+            changed |= switch_row(
+                ui,
+                "Smart punctuation",
+                "Format sentences and spacing while keeping line breaks.",
+                &mut options.smart_punctuation,
+            );
+            rule(ui);
+            changed |= switch_row(
+                ui,
+                "English cleanup",
+                "Apply the English rules below in addition to punctuation.",
+                &mut options.english,
+            );
+            ui.add_enabled_ui(options.english, |ui| {
+                rule(ui);
+                changed |= switch_row(
+                    ui,
+                    "Remove fillers",
+                    "Remove pauses like “um” and “uh”.",
+                    &mut options.remove_fillers,
+                );
+                rule(ui);
+                changed |= switch_row(
+                    ui,
+                    "Spoken commands",
+                    "Say “new line”, “comma” or “scratch that”. Say “literal” to keep the words.",
+                    &mut options.spoken_commands,
+                );
+                rule(ui);
+                changed |= switch_row(
+                    ui,
+                    "Self-corrections",
+                    "Turn “Tuesday, I mean Wednesday” into “Wednesday”.",
+                    &mut options.self_corrections,
+                );
+                rule(ui);
+                changed |= switch_row(
+                    ui,
+                    "Numbers and dates",
+                    "Format times, dates, addresses and quantities.",
+                    &mut options.normalize_numbers_dates,
+                );
+                rule(ui);
+                ui.add_enabled_ui(options.normalize_numbers_dates, |ui| {
+                    changed |= switch_row(
+                        ui,
+                        "Always use digits",
+                        "Write “one” as 1, except in phrases like “no one”.",
+                        &mut options.numbers_as_digits,
+                    );
+                });
+            });
+        });
+        if changed {
+            self.edit_config(|c| c.text_cleanup = options);
+        }
+        ui.add_space(24.);
+        section(ui, "Vocabulary");
+        card(ui, |ui| {
+            ui.label(
+                muted("Add names and specialist terms, one per line or separated by commas.")
+                    .size(12.),
+            );
+            let draft = self
+                .vocabulary_draft
+                .get_or_insert_with(|| lock(&self.shared.config).vocabulary.join("\n"));
+            let response = ui.add(
+                egui::TextEdit::multiline(draft)
+                    .id(egui::Id::new("settings-vocabulary"))
+                    .hint_text("Kubernetes\nNeMo\nMumbl")
+                    .desired_rows(4)
+                    .desired_width(f32::INFINITY)
+                    .margin(egui::Margin::symmetric(10, 8)),
+            );
+            if response.lost_focus() {
+                self.flush_vocabulary();
+            }
+            let mut context = lock(&self.shared.config).screen_context;
+            if switch_row(
+                ui,
+                "Use screen context",
+                "Use the window title and selected text to recognise names. Read locally when recording starts. Off by default.",
+                &mut context,
+            ) {
+                self.edit_config(|c| c.screen_context = context);
+            }
+        });
+        ui.add_space(24.);
+        section(ui, "App styles");
+        card(ui, |ui| self.app_styles(ui));
+        ui.add_space(24.);
+        section(ui, "Phrase replacements");
+        card(ui, |ui| self.phrase_rules(ui));
+    }
+
+    fn app_styles(&mut self, ui: &mut Ui) {
+        ui.label(muted("Chat drops the final period. Raw skips automatic capitals and periods. Other apps use Prose. App detection requires X11.").size(12.));
+        let last = lock(&self.shared.last_app).clone();
+        let compact = ui.available_width() < 390.;
+        if compact {
+            text_field(ui, &mut self.profile_app, "App name", ui.available_width());
+        }
+        ui.horizontal(|ui| {
+            if !compact {
+                text_field(
+                    ui,
+                    &mut self.profile_app,
+                    "App name",
+                    ui.available_width() - 138.,
+                );
+            }
+            let response = value_button(ui, "App style", self.profile_style.label(), Icon::Down);
+            dictation::picker(
+                &response,
+                150.,
+                &mut self.profile_style,
+                mumbl_core::AppStyle::ALL.map(|style| (style, style.label())),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if primary_button(ui, "Add", !self.profile_app.trim().is_empty()).clicked() {
+                    let app = self.profile_app.trim().to_owned();
+                    if self.edit_config(|c| {
+                        c.app_profiles.retain(|p| !p.app.eq_ignore_ascii_case(&app));
+                        c.app_profiles.push(mumbl_core::AppProfile {
+                            app,
+                            style: self.profile_style,
+                        });
+                    }) {
+                        self.profile_app.clear();
+                    }
+                }
+            });
+        });
+        if let Some(last) = last.filter(|_| self.profile_app.is_empty())
+            && ui
+                .add(
+                    egui::Button::new(muted(format!("Use last dictated app · {last}")).size(13.))
+                        .wrap()
+                        .frame(false),
+                )
+                .clicked()
+        {
+            self.profile_app = last;
+        }
+        let profiles = lock(&self.shared.config).app_profiles.clone();
+        for (index, profile) in profiles.iter().enumerate() {
+            rule(ui);
+            let remove = ui
+                .push_id(index, |ui| {
+                    control_row(ui, &profile.app, profile.style.label(), 76., |ui| {
+                        subtle_button(ui, "Remove").clicked()
+                    })
+                })
+                .inner;
+            if remove {
+                self.edit_config(|c| {
+                    c.app_profiles.remove(index);
+                });
+                break;
+            }
+        }
+    }
+
+    fn phrase_rules(&mut self, ui: &mut Ui) {
+        ui.label(muted("Rules run in order. Leave the replacement blank to remove a phrase. The raw transcript stays available in History.").size(12.));
+        let width = ui.available_width();
+        if width < 400. {
+            text_field(ui, &mut self.replacement_from, "Heard phrase", width);
+            text_field(ui, &mut self.replacement_to, "Replace with", width);
+        } else {
+            ui.horizontal(|ui| {
+                let half = (width - ui.spacing().item_spacing.x) / 2.;
+                text_field(ui, &mut self.replacement_from, "Heard phrase", half);
+                text_field(ui, &mut self.replacement_to, "Replace with", half);
+            });
+        }
+        ui.horizontal(|ui| {
+            switch(ui, "Whole words only", &mut self.replacement_whole_word);
+            ui.label("Whole words only");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if primary_button(ui, "Add", !self.replacement_from.trim().is_empty()).clicked()
+                    && self.edit_config(|c| {
+                        c.replacements.push(mumbl_core::Replacement {
+                            from: self.replacement_from.clone(),
+                            to: self.replacement_to.clone(),
+                            whole_word: self.replacement_whole_word,
+                        })
+                    })
+                {
+                    self.replacement_from.clear();
+                    self.replacement_to.clear();
+                }
+            });
+        });
+        let rules = lock(&self.shared.config).replacements.clone();
+        if rules.is_empty() {
+            ui.label(muted("No replacements yet.").size(12.));
+        }
+        for (index, rule_data) in rules.iter().enumerate() {
+            rule(ui);
+            let target = if rule_data.to.is_empty() {
+                "Delete phrase"
+            } else {
+                &rule_data.to
+            };
+            let where_ = if rule_data.whole_word {
+                "Whole words"
+            } else {
+                "Anywhere"
+            };
+            let remove = ui
+                .push_id(index, |ui| {
+                    control_row(
+                        ui,
+                        &rule_data.from,
+                        &format!("{target} · {where_}"),
+                        76.,
+                        |ui| subtle_button(ui, "Remove").clicked(),
+                    )
+                })
+                .inner;
+            if remove {
+                self.edit_config(|c| {
+                    c.replacements.remove(index);
+                });
+                break;
+            }
+        }
+    }
+}

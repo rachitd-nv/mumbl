@@ -33,7 +33,7 @@ target/release/mumblctl install-model large-v3-turbo-q5_0   # also fetches the S
 target/release/mumblctl show
 ```
 
-The idle dash appears near the bottom of the active monitor. Hold the left mouse button on the dash while speaking and release it to transcribe, or use **Windows-logo key + Ctrl** the same way on X11 or on Wayland after enabling keyboard access. Wayland sessions can also use the dash, the Settings controls, or a desktop-configured toggle shortcut. Right-click the dash or launch **Mumbl** from the application menu to open its separate Settings window. The local model worker is preloaded in the background, and installed builds start automatically when you sign in. In another terminal you can also use the control commands:
+The idle dash appears near the bottom of the active monitor. Hold the left mouse button on the dash while speaking and release it to transcribe, or use **Windows-logo key + Ctrl** the same way on X11 or on Wayland after enabling keyboard access. Wayland sessions can also use the dash or a desktop-configured toggle shortcut. Right-click the dash or launch **Mumbl** from the application menu to open Settings. **Dictation** brings the microphone, speech model, language and paste options together. Select the current speech model to open **All models** and install or repair a model. The local model worker is preloaded in the background, and installed builds start automatically when you sign in. In another terminal you can also use the control commands:
 
 ```bash
 target/release/mumblctl toggle
@@ -49,13 +49,13 @@ Run the installer again after `git pull` to update. It restarts a running Mumbl 
 
 Both the user-local installer and the Debian package install the same Mumbl launcher icon in scalable SVG and 256-pixel PNG formats. The desktop app also embeds the PNG for its windows.
 
-Finished phrases are recognised during natural pauses while you are still speaking, so after release only the last phrase remains to process. This can be turned off with **Transcribe while recording** on the Audio page of Settings to transcribe the whole recording at once. With the Silero voice activity model, which is installed with any speech model, the worker also trims leading and trailing silence and returns nothing for silent recordings instead of guessing.
+Finished phrases are recognised during natural pauses while you are still speaking, so after release only the last phrase remains to process. This can be turned off with **Transcribe while recording** in **Settings → Dictation** to transcribe the whole recording at once. With the Silero voice activity model, which is installed with any speech model, the worker also trims leading and trailing silence and returns nothing for silent recordings instead of guessing.
 
 The app stores settings under `$XDG_CONFIG_HOME/mumbl`, models under `$XDG_DATA_HOME/mumbl/models`, and its control socket and temporary audio under `$XDG_RUNTIME_DIR/mumbl`. When `XDG_RUNTIME_DIR` is unset, Mumbl uses `mumbl-<uid>/mumbl` under the temporary directory (normally `/tmp`). Both fallback directories must be real directories owned by your user. Mumbl sets their permissions to `0700` and creates each recording with mode `0600`.
 
 Mumbl removes the temporary file's directory entry before recording starts. The local Whisper worker reads the audio through `/proc/<pid>/fd`. If Mumbl exits unexpectedly, Linux stops `parec` and releases the audio when the last file handle closes.
 
-The Overview page keeps recent transcripts in memory while Mumbl runs. Persistent history is off by default. Turn on **Keep transcripts** on the Text page to save the newest 500 entries in `$XDG_DATA_HOME/mumbl/history.jsonl` (readable only by you). Turning it off deletes the saved history.
+Open **History** to search or copy recent transcripts. By default, they disappear when you quit. **Keep transcripts after quitting** saves up to 500 entries in `$XDG_DATA_HOME/mumbl/history.jsonl` (readable only by you). A recording qualifies only if history is enabled when it starts and when it finishes. Turning this off clears History, including saved copies. Audio snippets have a separate setting under **Audio**.
 
 ## Safety behavior
 

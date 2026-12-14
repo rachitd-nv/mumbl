@@ -180,7 +180,7 @@ impl TransformMode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct TransformConfig {
     pub enabled: bool,
@@ -244,6 +244,11 @@ impl SessionMachine {
     }
     pub fn last(&self) -> Option<&Transcript> {
         self.last.as_ref()
+    }
+
+    /// Drop the copy-last source without cancelling an active recording.
+    pub fn forget_transcript(&mut self) {
+        self.last = None;
     }
 
     pub fn start(&mut self) -> Result<u64, SessionError> {

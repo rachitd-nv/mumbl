@@ -1,186 +1,200 @@
 use super::*;
 
+struct Check {
+    label: &'static str,
+    value: String,
+    hint: &'static str,
+    ok: bool,
+}
+
 impl MumblApp {
-    pub(crate) fn settings_diagnostics(&mut self, ui: &mut egui::Ui) {
-        let Some(report) = self.settings_cache.report.clone() else {
+    pub(super) fn settings_diagnostics(&mut self, ui: &mut egui::Ui, phase: SessionPhase) {
+        let desktop = self.settings_cache.desktop();
+        let models = self.settings_cache.models();
+        let (model, source) = {
+            let config = lock(&self.shared.config);
+            (config.model.clone(), config.microphone.clone())
+        };
+        let state = models.availability(&model, &model);
+        let (Some(report), Some(vad), true) =
+            (&desktop.report, models.vad, state != Availability::Checking)
+        else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Checking desktop capabilities…");
+            });
             return;
         };
-        let hold_to_talk = self.shared.push_to_talk_ready.load(Ordering::SeqCst);
-        let vad = mumbl_asr::installed_vad_model().is_some();
-        let model = lock(&self.shared.config).model.clone();
-        let model_installed = mumbl_asr::model_path(&model).is_file();
-        let microphones = self.settings_cache.sources.len();
-        let status = lock(&self.shared.status).clone();
-
-        // (ok, name, value, hint on failure)
-        let capabilities: Vec<(bool, &str, String, &str)> = vec![
-            (
-                report.automatic_delivery.is_some(),
-                "Automatic paste",
-                report
+        let wayland = report.session_type == "wayland";
+        let hold = self.shared.push_to_talk_ready.load(Ordering::SeqCst);
+        let found = state == Availability::Selected;
+        let load_failed = self.shared.model_load_failed.load(Ordering::SeqCst);
+        let capture = report
+            .commands
+            .iter()
+            .any(|c| c.name == "parec" && c.available);
+        let microphones = desktop.sources().len();
+        let input_ok = if source.is_some() {
+            desktop.device(source.as_deref()).is_some()
+        } else {
+            microphones > 0
+        };
+        let checks = [
+            Check {
+                label: "Automatic paste",
+                ok: report.automatic_delivery.is_some(),
+                value: report
                     .automatic_delivery
                     .clone()
-                    .unwrap_or_else(|| "unavailable".to_owned()),
-                if report.session_type == "wayland" {
-                    "Install wl-copy and wtype, or use manual copy."
+                    .unwrap_or_else(|| "Manual copy only".into()),
+                hint: if wayland {
+                    "Install wl-copy and wtype, or copy from History."
                 } else {
-                    "Install xclip and xdotool."
+                    "Install xclip and xdotool, or copy from History."
                 },
-            ),
-            (
-                hold_to_talk,
-                "Hold-to-talk chord",
-                if hold_to_talk {
-                    if report.session_type == "wayland" {
-                        "Super + Ctrl via keyboard device".to_owned()
+            },
+            Check {
+                label: "Hold to dictate",
+                ok: hold,
+                value: if hold {
+                    if wayland {
+                        "Super + Ctrl via keyboard device"
                     } else {
-                        "Super + Ctrl via XInput2".to_owned()
+                        "Super + Ctrl via XInput2"
                     }
-                } else if report.session_type == "wayland" {
-                    "keyboard access not enabled".to_owned()
                 } else {
-                    "unavailable".to_owned()
-                },
-                if report.session_type == "wayland" {
-                    "See the user guide to enable keyboard access, or use the dash."
+                    "Keyboard unavailable"
+                }
+                .into(),
+                hint: if wayland {
+                    "Enable keyboard access as described in the user guide, or hold the dash."
                 } else {
-                    "Use the dash or Overview controls. On GNOME, run `mumblctl bind-gnome` for a toggle shortcut."
+                    "Hold the dash. On GNOME, run mumblctl bind-gnome for a toggle shortcut."
                 },
-            ),
-            (
-                model_installed,
-                "Recognition model",
-                if model_installed {
-                    model.clone()
+            },
+            Check {
+                label: "Speech model",
+                ok: found && !load_failed,
+                value: if found && load_failed {
+                    format!("Could not load {model}")
+                } else if found {
+                    model
                 } else {
                     format!("{model} is not installed")
                 },
-                "Download a model on the Model page.",
-            ),
-            (
-                microphones > 0,
-                "Microphone",
-                format!(
-                    "{microphones} device{} · 16 kHz mono via parec",
-                    if microphones == 1 { "" } else { "s" }
-                ),
-                "Check that PulseAudio or PipeWire is running.",
-            ),
-            (
-                vad,
-                "Voice activity detection",
-                if vad {
-                    "Silero installed".to_owned()
+                hint: if found && load_failed {
+                    "Use Verify / repair or choose a different model."
                 } else {
-                    "not installed".to_owned()
+                    "Download a speech model or select an installed one."
                 },
-                "Installed with any speech model. Retry with `mumblctl install-model silero-vad`.",
+            },
+            Check {
+                label: "Microphone",
+                ok: input_ok && capture,
+                value: if !capture {
+                    "The parec recording command is missing".into()
+                } else if input_ok {
+                    format!(
+                        "{microphones} {} · 16 kHz mono via parec",
+                        if microphones == 1 {
+                            "device"
+                        } else {
+                            "devices"
+                        }
+                    )
+                } else if let Some(name) = source {
+                    format!("{name} is unavailable")
+                } else {
+                    "No microphones detected".into()
+                },
+                hint: if capture {
+                    "Check PulseAudio or PipeWire and select an available input."
+                } else {
+                    "Install the PulseAudio utilities, then refresh."
+                },
+            },
+            Check {
+                label: "Voice activity detection",
+                ok: vad,
+                value: if vad {
+                    "Silero installed"
+                } else {
+                    "Silero missing"
+                }
+                .into(),
+                hint: "Run mumblctl install-model silero-vad to trim silence.",
+            },
+        ];
+        let paths = [
+            ("Desktop", report.desktop.clone()),
+            ("Session type", report.session_type.clone()),
+            (
+                "Runtime directory",
+                report.runtime_dir.display().to_string(),
+            ),
+            ("Models", models.directory.display().to_string()),
+            (
+                "Settings file",
+                self.shared.config_path.display().to_string(),
             ),
         ];
-
+        let mut refresh = false;
+        let mut copy = false;
+        let mut destination = None;
+        ui.horizontal(|ui| {
+            let copied = self
+                .settings_cache
+                .diagnostics_copied
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
+            refresh = quiet_button(ui, "Refresh").clicked();
+            copy = quiet_button(ui, if copied { "Copied" } else { "Copy diagnostics" }).clicked();
+        });
+        ui.add_space(16.);
+        section(ui, "Capabilities");
+        group(ui, |ui| {
+            for (index, check) in checks.iter().enumerate() {
+                if index > 0 {
+                    rule(ui);
+                }
+                ui.add_space(6.);
+                ui.horizontal(|ui| {
+                    status_mark(ui, check.ok);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.;
+                        ui.label(check.label);
+                        ui.label(muted(&check.value).size(12.));
+                        if !check.ok {
+                            ui.add(egui::Label::new(muted(check.hint).size(12.)).wrap());
+                            let target = match index {
+                                0 => ("Open History", SettingsPage::History),
+                                1 | 3 => ("Open Dictation", SettingsPage::Dictation),
+                                2 => ("All models", SettingsPage::AllModels),
+                                _ => ("Open Audio", SettingsPage::Audio),
+                            };
+                            if ui.link(target.0).clicked() {
+                                destination = Some((target.1, index == 3));
+                            }
+                        }
+                    });
+                });
+                ui.add_space(6.);
+            }
+        });
+        ui.add_space(24.);
+        section(ui, "Session");
         card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("Capabilities")
-                        .size(15.5)
-                        .family(crate::fonts::semibold()),
+            for (name, value) in &paths {
+                ui.label(*name);
+                ui.add(
+                    egui::Label::new(muted(value).size(12.).monospace())
+                        .wrap()
+                        .selectable(true),
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if quiet_button(ui, "Copy diagnostics").clicked() {
-                        let mut text = format!(
-                            "Mumbl {}\n{} ({})\nstatus: {}\n",
-                            env!("MUMBL_BUILD"),
-                            report.desktop,
-                            report.session_type,
-                            status
-                        );
-                        for (ok, name, value, _) in &capabilities {
-                            text.push_str(&format!(
-                                "{} {}: {}\n",
-                                if *ok { "ok  " } else { "FAIL" },
-                                name,
-                                value
-                            ));
-                        }
-                        for command in &report.commands {
-                            text.push_str(&format!(
-                                "{} {}\n",
-                                if command.available { "ok  " } else { "miss" },
-                                command.name
-                            ));
-                        }
-                        text.push_str(&format!(
-                            "runtime: {}\nmodels: {}\nconfig: {}\n",
-                            report.runtime_dir.display(),
-                            mumbl_platform::model_dir().display(),
-                            mumbl_platform::config_path().display()
-                        ));
-                        match mumbl_platform::copy_text(&text) {
-                            Ok(()) => self.shared.set_status("Diagnostics copied."),
-                            Err(error) => self.shared.set_error(format!("{error:#}")),
-                        }
-                    }
-                    if quiet_button(ui, "Refresh").clicked() {
-                        self.settings_cache.refresh();
-                    }
-                });
-            });
-            ui.add_space(6.0);
-            for (index, (ok, name, value, hint)) in capabilities.iter().enumerate() {
-                if index > 0 {
-                    ui.add_space(6.0);
-                }
-                ui.horizontal(|ui| {
-                    status_mark(ui, *ok);
-                    ui.label(*name);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(muted(value).size(13.0)).truncate());
-                    });
-                });
-                if !ok {
-                    ui.horizontal(|ui| {
-                        ui.add_space(28.0);
-                        ui.add(egui::Label::new(muted(*hint).size(12.5)).wrap());
-                    });
-                }
             }
         });
-        ui.add_space(14.0);
-
+        ui.add_space(24.);
+        section(ui, "Helper commands");
         card(ui, |ui| {
-            card_title(ui, "Session");
-            let rows = [
-                ("Desktop", report.desktop.clone()),
-                ("Session type", report.session_type.clone()),
-                (
-                    "Runtime directory",
-                    report.runtime_dir.display().to_string(),
-                ),
-                ("Models", mumbl_platform::model_dir().display().to_string()),
-                (
-                    "Settings file",
-                    mumbl_platform::config_path().display().to_string(),
-                ),
-            ];
-            for (index, (name, value)) in rows.iter().enumerate() {
-                if index > 0 {
-                    ui.add_space(4.0);
-                }
-                ui.horizontal(|ui| {
-                    ui.label(muted(*name).size(13.0));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(value).monospace().size(12.5))
-                                .truncate(),
-                        );
-                    });
-                });
-            }
-        });
-        ui.add_space(14.0);
-
-        card(ui, |ui| {
-            card_title(ui, "Helper commands");
             ui.horizontal_wrapped(|ui| {
                 for command in &report.commands {
                     chip(
@@ -194,8 +208,52 @@ impl MumblApp {
                     );
                 }
             });
-            ui.add_space(4.0);
-            ui.label(muted("Highlighted commands were found on PATH. xclip and xdotool drive paste on X11; wl-copy and wtype on Wayland.").size(12.5));
+            ui.label(muted("Highlighted commands are available. Paste uses xclip and xdotool on X11, or wl-copy and wtype on Wayland.").size(12.));
         });
+        if copy {
+            let mut text = format!(
+                "Mumbl {}\n{} ({})\nstatus: {}\n",
+                shell::build(),
+                report.desktop,
+                report.session_type,
+                self.header_status(phase).0
+            );
+            if let Some((notice, _)) = *lock(&self.shared.notice) {
+                text.push_str(&format!("last outcome: {notice}\n"));
+            }
+            for check in &checks {
+                text.push_str(&format!(
+                    "{} {}: {}\n",
+                    if check.ok { "ok  " } else { "FAIL" },
+                    check.label,
+                    check.value
+                ));
+            }
+            for command in &report.commands {
+                text.push_str(&format!(
+                    "{} {}\n",
+                    if command.available { "ok  " } else { "miss" },
+                    command.name
+                ));
+            }
+            text.push_str(&format!(
+                "runtime: {}\nmodels: {}\nconfig: {}\n",
+                report.runtime_dir.display(),
+                models.directory.display(),
+                self.shared.config_path.display()
+            ));
+            self.copy_in_settings(text, feedback::Copied::Diagnostics);
+        }
+        if refresh {
+            self.settings_cache.refresh();
+            ui.ctx().request_repaint();
+        }
+        if let Some((page, microphone)) = destination {
+            if microphone {
+                self.go_to(Destination::Microphone);
+            } else {
+                self.navigate(page);
+            }
+        }
     }
 }

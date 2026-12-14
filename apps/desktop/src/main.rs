@@ -67,51 +67,66 @@ fn main() -> Result<()> {
             if let Some(monitor) = monitor {
                 thread::spawn(move || mumbl_platform::position_overlay(monitor));
             }
-            Ok(Box::new(MumblApp {
-                input_shape: InputShape::new(cc),
-                monitor,
-                resize_requested_at: None,
+            Ok(Box::new(MumblApp::new(
                 shared,
-                replacement_from: String::new(),
-                replacement_to: String::new(),
-                vocabulary_draft: None,
-                replacement_whole_word: true,
-                profile_app: String::new(),
-                profile_style: mumbl_core::AppStyle::Chat,
-                history_query: String::new(),
-                history_limit: overlay::HISTORY_PAGE,
-                history_copied: None,
-                history_clear_armed: None,
-                settings_open: false,
-                hover_left_at: None,
-                hover_expanded: false,
-                hover_motion: hover::HoverMotion::new(),
-                hover_buttons: std::array::from_fn(|_| hover::HoverMotion::new()),
-                hover_label: None,
-                hover_label_motion: hover::HoverMotion::new(),
-                recording_from_hover: 0.0,
-                recording_close_at: 0.0,
-                scratchpad_open: false,
-                scratchpad_focus: false,
-                scratchpad_text: String::new(),
-                scratchpad_undo: None,
-                scratchpad_job: None,
-                scratchpad_error: None,
-                transform_menu_open: false,
-                transform_menu_focused: false,
-                transform_menu_target: None,
-                mouse_recording: false,
-                overlay_mode: OverlayMode::Idle,
-                mode_since: std::time::Instant::now(),
-                processing_exit: None,
-                error_shown_at: None,
-                wave: WaveAnimation::new(),
-                meter: LevelMeter::new(),
-                settings_page: SettingsPage::Overview,
-                settings_cache: SettingsCache::default(),
-            }))
+                InputShape::new(cc),
+                monitor,
+            )))
         }),
     );
     let _ = fs::remove_file(socket);
     result.map_err(|error| anyhow::anyhow!(error.to_string()))
+}
+
+impl MumblApp {
+    fn new(
+        shared: Arc<Shared>,
+        input_shape: Option<InputShape>,
+        monitor: Option<mumbl_platform::MonitorRect>,
+    ) -> Self {
+        let settings_cache = SettingsCache::new(&shared);
+        Self {
+            input_shape,
+            monitor,
+            resize_requested_at: None,
+            shared,
+            replacement_from: String::new(),
+            replacement_to: String::new(),
+            vocabulary_draft: None,
+            replacement_whole_word: true,
+            profile_app: String::new(),
+            profile_style: mumbl_core::AppStyle::Chat,
+            history_query: String::new(),
+            history_limit: overlay::HISTORY_PAGE,
+            history_copied: None,
+            history_clear_armed: None,
+            settings_open: false,
+            hover_left_at: None,
+            hover_expanded: false,
+            hover_motion: hover::HoverMotion::new(),
+            hover_buttons: std::array::from_fn(|_| hover::HoverMotion::new()),
+            hover_label: None,
+            hover_label_motion: hover::HoverMotion::new(),
+            recording_from_hover: 0.0,
+            recording_close_at: 0.0,
+            scratchpad_open: false,
+            scratchpad_focus: false,
+            scratchpad_text: String::new(),
+            scratchpad_undo: None,
+            scratchpad_job: None,
+            scratchpad_error: None,
+            transform_menu_open: false,
+            transform_menu_focused: false,
+            transform_menu_target: None,
+            mouse_recording: false,
+            overlay_mode: OverlayMode::Idle,
+            mode_since: std::time::Instant::now(),
+            processing_exit: None,
+            error_shown_at: None,
+            wave: WaveAnimation::new(),
+            meter: LevelMeter::new(),
+            settings_page: SettingsPage::Dictation,
+            settings_cache,
+        }
+    }
 }

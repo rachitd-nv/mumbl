@@ -61,6 +61,7 @@ pub(crate) fn is_recording(shared: &Shared) -> bool {
 /// when hands are off the chord.
 pub(crate) fn cancel_on_escape(shared: &Shared) {
     if lock(&shared.config).tap_to_toggle && is_recording(shared) {
+        *lock(&shared.escape_cancelled_at) = Some(Instant::now());
         shared.cancel();
     }
 }

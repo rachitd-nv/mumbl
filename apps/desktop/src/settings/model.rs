@@ -1,205 +1,194 @@
 use super::*;
 
+pub(super) enum Action {
+    Install,
+    Use,
+    Remove,
+}
+
 impl MumblApp {
-    pub(crate) fn settings_model(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn settings_model(&mut self, ui: &mut egui::Ui) {
         let model = lock(&self.shared.config).model.clone();
-        let installing = self.shared.model_installing.load(Ordering::SeqCst);
-        card(ui, |ui| {
-            card_title(ui, "Models");
-            ui.add(
-                egui::Label::new(muted(
-                    "Larger models recognise names, punctuation, and long phrases more reliably. Models download once and stay on this machine.",
-                ))
-                .wrap(),
-            );
-            ui.add_space(8.0);
-            let mut remove: Option<&'static str> = None;
-            for profile in mumbl_asr::MODEL_PROFILES.iter() {
-                let installed = mumbl_asr::model_path(profile.name).is_file();
-                let active = model == profile.name;
-                // The active row carries the accent; everything else stays quiet.
-                let frame = egui::Frame::new()
-                    .fill(if active {
-                        theme::ACCENT.gamma_multiply(0.08)
-                    } else {
-                        egui::Color32::TRANSPARENT
-                    })
-                    .stroke(if active {
-                        egui::Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.35))
-                    } else {
-                        egui::Stroke::NONE
-                    })
-                    .corner_radius(egui::CornerRadius::same(10))
-                    .inner_margin(egui::Margin::symmetric(12, 10));
-                let requested = frame
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            let control_width = 210.0;
-                            ui.vertical(|ui| {
-                                ui.set_width(
-                                    (ui.available_width() - control_width - 12.0).max(160.0),
-                                );
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(profile.label)
-                                            .size(15.0)
-                                            .family(crate::fonts::semibold()),
-                                    );
-                                    if active {
-                                        chip(ui, "Active", theme::ACCENT_TEXT);
-                                    } else if profile.recommended {
-                                        chip(ui, "Recommended", theme::INFO);
-                                    }
-                                    chip(
-                                        ui,
-                                        if profile.multilingual {
-                                            "Any language"
-                                        } else {
-                                            "English only"
-                                        },
-                                        theme::MUTED,
-                                    );
-                                });
-                                ui.add(
-                                    egui::Label::new(
-                                        muted(format!(
-                                            "{} · {} · {}",
-                                            profile.name,
-                                            profile.approximate_size,
-                                            profile.description
-                                        ))
-                                        .size(13.0),
-                                    )
-                                    .wrap(),
-                                );
-                            });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if active {
-                                    chip(ui, "In use", theme::ACCENT_TEXT);
-                                    ui.add_enabled(
-                                        !installing,
-                                        egui::Button::new("Verify / repair"),
-                                    )
-                                    .clicked()
-                                } else if installed {
-                                    let use_it = quiet_button(ui, "Use").clicked();
-                                    let remove_it = ui
-                                        .add(
-                                            egui::Button::new(muted("Remove").size(13.5))
-                                                .fill(egui::Color32::TRANSPARENT)
-                                                .stroke(egui::Stroke::NONE)
-                                                .min_size(egui::vec2(0.0, 34.0)),
-                                        )
-                                        .on_hover_text(format!(
-                                            "Delete the {} file from this machine",
-                                            profile.approximate_size
-                                        ))
-                                        .clicked();
-                                    if remove_it {
-                                        remove = Some(profile.name);
-                                    }
-                                    use_it
+        let target = self.settings_cache.target;
+        let mut request = None;
+        let busy = phase_busy(lock(&self.shared.machine).phase());
+        if busy {
+            ui.label(muted("Finish dictating to change or remove models.").size(12.));
+            ui.add_space(12.);
+        }
+        group(ui, |ui| {
+            for (i, profile) in mumbl_asr::MODEL_PROFILES.iter().enumerate() {
+                let state = self
+                    .settings_cache
+                    .models()
+                    .availability(profile.name, &model);
+                if i > 0 {
+                    rule(ui);
+                }
+                let language = if profile.multilingual {
+                    "Any language"
+                } else {
+                    "English only"
+                };
+                let hint = if profile.recommended {
+                    "Recommended · "
+                } else {
+                    ""
+                };
+                let label = if state == Availability::Selected {
+                    format!("{}  ·  Selected", profile.label)
+                } else {
+                    profile.label.to_owned()
+                };
+                let description = format!(
+                    "{hint}{} · {language} · {}\n{}",
+                    profile.approximate_size, profile.name, profile.description
+                );
+                let width = match state {
+                    Availability::Installed => 228.,
+                    Availability::Selected => 122.,
+                    _ => 102.,
+                };
+                ui.push_id(profile.name, |ui| {
+                    control_row(ui, &label, &description, width, |ui| {
+                        if target == Some(profile.name) {
+                            ui.label(muted("Working…").size(12.));
+                            ui.spinner();
+                            return;
+                        }
+                        ui.add_enabled_ui(target.is_none() && !busy, |ui| match state {
+                            Availability::Checking => {
+                                ui.label(muted("Checking…"));
+                            }
+                            Availability::Selected | Availability::Missing => {
+                                let label = if state == Availability::Selected {
+                                    "Verify / repair"
                                 } else {
-                                    ui.add_enabled(
-                                        !installing,
-                                        egui::Button::new(if installing {
-                                            "Waiting…"
-                                        } else {
-                                            "Download"
-                                        })
-                                        .min_size(egui::vec2(0.0, 34.0))
-                                        .corner_radius(egui::CornerRadius::same(8)),
-                                    )
-                                    .clicked()
+                                    "Download"
+                                };
+                                if quiet_button(ui, label).clicked() {
+                                    request = Some((profile.name, Action::Install));
                                 }
-                            })
-                            .inner
-                        })
-                        .inner
-                    })
-                    .inner;
-                if requested {
-                    self.request_model(profile);
-                }
-                ui.add_space(2.0);
-            }
-            if let Some(name) = remove {
-                match mumbl_asr::remove_model(name) {
-                    Ok(()) => self.shared.set_status(format!("Removed {name}.")),
-                    Err(error) => self.shared.set_error(format!("remove model: {error:#}")),
-                }
-            }
-            if installing {
-                hairline(ui);
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(muted("Checking or repairing the selected model…"));
+                            }
+                            Availability::Installed => {
+                                if quiet_button(ui, "Use").clicked() {
+                                    request = Some((profile.name, Action::Use));
+                                }
+                                if subtle_button(ui, "Repair")
+                                    .on_hover_text("Verify, repair and use this model")
+                                    .clicked()
+                                {
+                                    request = Some((profile.name, Action::Install));
+                                }
+                                if subtle_button(ui, "Remove")
+                                    .on_hover_text(format!(
+                                        "Delete the {} model file",
+                                        profile.approximate_size
+                                    ))
+                                    .clicked()
+                                {
+                                    request = Some((profile.name, Action::Remove));
+                                }
+                            }
+                        });
+                    });
                 });
             }
-            let reclaimable: u64 = mumbl_asr::MODEL_PROFILES
-                .iter()
-                .filter(|profile| profile.name != model)
-                .filter_map(|profile| mumbl_asr::installed_model_size(profile.name))
-                .sum();
-            if reclaimable > 0 {
-                ui.add_space(6.0);
-                ui.label(
-                    muted(format!(
-                        "{} MB of installed models are not in use.",
-                        reclaimable / 1_000_000
-                    ))
-                    .size(12.5),
-                );
-            }
         });
-        ui.add_space(14.0);
-
-        card(ui, |ui| {
-            card_title(ui, "Language");
-            let english_only = model.ends_with(".en");
-            let mut language = lock(&self.shared.config).language.clone();
-            let label = |code: &Option<String>| {
-                code.as_deref()
-                    .and_then(|code| mumbl_asr::LANGUAGES.iter().find(|(c, _)| *c == code))
-                    .map_or("Detect automatically", |(_, name)| *name)
-            };
-            let changed = setting_row(
-                ui,
-                "Recognition language",
-                if english_only {
-                    "The active model only recognises English. Choose an Any language model to use another language."
-                } else {
-                    "Choosing your language avoids misdetection on short phrases."
-                },
-                |ui| {
-                    ui.add_enabled_ui(!english_only, |ui| {
-                        let before = language.clone();
-                        egui::ComboBox::from_id_salt("language")
-                            .width(ui.available_width().min(220.0))
-                            .selected_text(if english_only {
-                                "English"
-                            } else {
-                                label(&language)
-                            })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut language, None, "Detect automatically");
-                                for (code, name) in mumbl_asr::LANGUAGES {
-                                    ui.selectable_value(&mut language, Some(code.to_owned()), name);
-                                }
-                            });
-                        language != before
-                    })
-                    .inner
-                },
+        if let Some((name, action)) = request {
+            self.request_model(name, action);
+        }
+        ui.add_space(12.);
+        let reclaimable: u64 = self
+            .settings_cache
+            .models()
+            .sizes
+            .iter()
+            .filter(|(name, _)| name.as_str() != model)
+            .filter_map(|(_, size)| *size)
+            .sum();
+        if reclaimable > 0 {
+            ui.label(
+                muted(format!(
+                    "Other installed models use {} MB.",
+                    reclaimable / 1_000_000
+                ))
+                .size(12.),
             );
-            if changed {
-                let mut config = lock(&self.shared.config);
-                config.language = language;
-                let snapshot = config.clone();
-                drop(config);
-                self.save_config_or_report(&snapshot);
+        }
+    }
+
+    pub(super) fn request_model(&mut self, name: &'static str, action: Action) {
+        let shared = self.shared.clone();
+        if shared.model_installing.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.settings_cache.target = Some(name);
+        thread::spawn(move || {
+            let result = match action {
+                Action::Use => mumbl_asr::verify_installed_model(name)
+                    .and_then(|_| shared.activate_model(name)),
+                Action::Install => {
+                    mumbl_asr::install_model(name).and_then(|_| shared.activate_model(name))
+                }
+                Action::Remove if lock(&shared.config).model == name => Err(anyhow::anyhow!(
+                    "Choose another model before removing this one."
+                )),
+                Action::Remove => mumbl_asr::remove_model(name),
+            };
+            if let Err(error) = result {
+                shared.set_error(format!("Could not update {name}. {error:#}"));
             }
+            shared.model_installing.store(false, Ordering::SeqCst);
+            shared.repaint();
         });
+    }
+
+    pub(super) fn language_row(&self, ui: &mut egui::Ui) {
+        let (model, mut language) = {
+            let config = lock(&self.shared.config);
+            (config.model.clone(), config.language.clone())
+        };
+        let english = model.ends_with(".en");
+        let description = if english {
+            "This model recognises English only."
+        } else {
+            ""
+        };
+        let before = language.clone();
+        row(
+            ui,
+            Some(Icon::Language),
+            "Language",
+            description,
+            136.,
+            |ui| {
+                ui.add_enabled_ui(!english, |ui| {
+                    let selected = language
+                        .as_deref()
+                        .and_then(|code| mumbl_asr::LANGUAGES.iter().find(|(c, _)| *c == code))
+                        .map_or("Automatic", |(_, name)| *name);
+                    let response = value_button(
+                        ui,
+                        "Language",
+                        if english { "English" } else { selected },
+                        Icon::Down,
+                    );
+                    dictation::picker(
+                        &response,
+                        214.,
+                        &mut language,
+                        std::iter::once((None, "Detect automatically")).chain(
+                            mumbl_asr::LANGUAGES
+                                .into_iter()
+                                .map(|(code, name)| (Some(code.to_owned()), name)),
+                        ),
+                    );
+                });
+            },
+        );
+        if language != before {
+            self.edit_config(|c| c.language = language);
+        }
     }
 }

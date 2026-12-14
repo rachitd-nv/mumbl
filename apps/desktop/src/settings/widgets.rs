@@ -1,29 +1,59 @@
 //! Reusable pieces of the Settings look: cards, rows, chips, buttons, toggles.
 
-use super::theme;
+use super::{
+    icons::{self, Icon},
+    theme,
+};
 use eframe::{egui, emath};
-use mumbl_core::SessionPhase;
+
+pub(crate) fn section(ui: &mut egui::Ui, title: &str) {
+    egui::Frame::new()
+        .inner_margin(egui::Margin {
+            left: 16,
+            ..Default::default()
+        })
+        .show(ui, |ui| {
+            ui.label(muted(title).size(14.).family(crate::fonts::semibold()));
+        });
+    ui.add_space(8.);
+}
+
+pub(crate) fn group<R>(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::new()
+        .fill(theme::CARD)
+        .stroke(egui::Stroke::new(1., theme::CARD_STROKE))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(15, 0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.;
+            contents(ui)
+        })
+        .inner
+}
+
+pub(crate) fn rule(ui: &mut egui::Ui) {
+    let r = ui.available_rect_before_wrap();
+    ui.painter().hline(
+        (r.left() - 15.)..=(r.right() + 15.),
+        r.top(),
+        egui::Stroke::new(1., theme::CARD_STROKE),
+    );
+    ui.add_space(1.);
+}
 
 pub(crate) fn card<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::Frame::new()
         .fill(theme::CARD)
         .stroke(egui::Stroke::new(1.0, theme::CARD_STROKE))
-        .corner_radius(egui::CornerRadius::same(14))
-        .inner_margin(egui::Margin::symmetric(20, 18))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(15, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 8.;
             add_contents(ui)
         })
         .inner
-}
-
-pub(crate) fn card_title(ui: &mut egui::Ui, title: &str) {
-    ui.label(
-        egui::RichText::new(title)
-            .size(15.5)
-            .family(crate::fonts::semibold()),
-    );
-    ui.add_space(6.0);
 }
 
 pub(crate) fn muted(text: impl Into<String>) -> egui::RichText {
@@ -42,53 +72,129 @@ pub(crate) fn hairline(ui: &mut egui::Ui) {
     ui.add_space(8.0);
 }
 
-/// A settings row: title and description on the left, a control on the right.
+/// Fixed-size controls align on the right. Wider editors move below the
+/// label when both columns would no longer fit, before any input is handled.
+fn columns(width: f32, control: f32) -> Option<f32> {
+    let label = width - control - 16.0;
+    (label >= 160.0).then_some(label)
+}
+
+pub(crate) fn switch_row(
+    ui: &mut egui::Ui,
+    title: &str,
+    description: &str,
+    value: &mut bool,
+) -> bool {
+    setting_row(ui, title, description, |ui| {
+        switch(ui, title, value).changed()
+    })
+}
+
 pub(crate) fn setting_row<R>(
     ui: &mut egui::Ui,
     title: &str,
     description: &str,
-    control_ui: impl FnOnce(&mut egui::Ui) -> R,
+    control: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
-    // Text gets the width the control leaves, and short text is centred on a
-    // taller control. Both sizes are measured each frame and reused on the
-    // next, so there is no fixed reservation.
-    let id = ui.id().with(("setting-row", title));
-    let (control, text_height) = ui
-        .data(|d| d.get_temp::<(egui::Vec2, f32)>(id))
-        .unwrap_or((egui::vec2(48.0, 0.0), 0.0));
-    // Consecutive rows read as one grouped list: a divider goes between rows
-    // that directly follow each other, wherever their parent Ui is nested.
-    let follows_row = egui::Id::new(("setting-row-end", ui.ctx().viewport_id()));
-    let pass = ui.ctx().cumulative_pass_nr();
-    if ui.data(|d| d.get_temp::<(u64, f32)>(follows_row)) == Some((pass, ui.cursor().top())) {
-        hairline(ui);
+    control_row(ui, title, description, 42., control)
+}
+
+pub(crate) fn control_row<R>(
+    ui: &mut egui::Ui,
+    title: &str,
+    description: &str,
+    control_width: f32,
+    control: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    row(ui, None, title, description, control_width, control)
+}
+
+pub(super) fn row<R>(
+    ui: &mut egui::Ui,
+    icon: Option<Icon>,
+    title: &str,
+    description: &str,
+    control_width: f32,
+    control: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let mut rect = ui.available_rect_before_wrap();
+    let start = rect.min;
+    if icon.is_some() {
+        rect.min.x += 26.;
     }
-    let row = ui.horizontal(|ui| {
-        let text_width = (ui.available_width() - control.x - 24.0).max(160.0);
-        let text = ui.vertical(|ui| {
-            ui.set_width(text_width);
-            ui.spacing_mut().item_spacing.y = 3.0;
-            ui.add_space(((control.y - text_height) / 2.0).max(0.0));
-            let top = ui.cursor().top();
-            ui.label(egui::RichText::new(title).size(14.5));
-            if !description.is_empty() {
-                ui.add(egui::Label::new(muted(description).size(13.0)).wrap());
-            }
-            ui.min_rect().bottom() - top
-        });
-        let inner = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control_ui);
-        let measured = (inner.response.rect.size(), text.inner);
-        if (measured.0 - control).length() > 0.5 || (measured.1 - text_height).abs() > 0.5 {
-            ui.data_mut(|d| d.insert_temp(id, measured));
-            // Redo the pass with the new sizes before anything is shown; the
-            // repaint covers a change measured in egui's last allowed pass.
-            ui.ctx().request_discard("setting row measured");
-            ui.ctx().request_repaint();
+    let width = rect.width();
+    let split = columns(width, control_width).or_else(|| {
+        // A short, single-line label (for example Mode) only needs its measured
+        // width. Descriptions always retain the full reading column.
+        if !description.is_empty() {
+            return None;
         }
-        inner.inner
+        let available = width - control_width - 16.;
+        let label =
+            ui.painter()
+                .layout_no_wrap(title.into(), egui::FontId::proportional(14.), theme::TEXT);
+        (label.size().x <= available).then_some(available)
     });
-    ui.data_mut(|d| d.insert_temp(follows_row, (pass, ui.cursor().top())));
-    row.inner
+    let text_width = split.unwrap_or(width);
+    let title_galley = ui.painter().layout(
+        title.into(),
+        egui::FontId::proportional(14.),
+        theme::TEXT,
+        text_width,
+    );
+    let detail = (!description.is_empty()).then(|| {
+        ui.painter().layout(
+            description.into(),
+            egui::FontId::proportional(12.),
+            theme::MUTED,
+            text_width,
+        )
+    });
+    let copy_height = title_galley.size().y + detail.as_ref().map_or(0., |d| d.size().y + 4.);
+    let height = (copy_height + 18.).max(if detail.is_some() { 60. } else { 44. });
+    let label_pos = rect.left_top() + egui::vec2(0., (height - copy_height) / 2.);
+    if let Some(icon) = icon {
+        icons::draw(
+            ui.painter(),
+            egui::pos2(start.x + 8., label_pos.y + title_galley.size().y / 2.),
+            icon,
+            theme::MUTED,
+        );
+    }
+    let mut label = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+        label_pos,
+        egui::vec2(text_width, copy_height),
+    )));
+    label.spacing_mut().item_spacing.y = 4.;
+    label.add(egui::Label::new(title_galley));
+    if let Some(detail) = detail {
+        label.add(egui::Label::new(detail));
+    }
+    let control_rect = match split {
+        Some(left) => egui::Rect::from_min_size(
+            rect.left_top() + egui::vec2(left + 16., 0.),
+            egui::vec2(control_width, height),
+        ),
+        None => egui::Rect::from_min_size(
+            rect.left_top() + egui::vec2(0., height - 2.),
+            egui::vec2(width, 34.),
+        ),
+    };
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(title)
+            .max_rect(control_rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    child.spacing_mut().item_spacing.y = 6.;
+    let result = control(&mut child);
+    let bottom = child.min_rect().bottom().max(control_rect.bottom())
+        + if split.is_some() { 0. } else { 10. };
+    ui.advance_cursor_after_rect(egui::Rect::from_min_max(
+        start,
+        egui::pos2(rect.right(), bottom),
+    ));
+    result
 }
 
 /// A single-line field `width` wide, with the standard padding.
@@ -100,6 +206,7 @@ pub(crate) fn text_field(
 ) -> egui::Response {
     ui.add(
         egui::TextEdit::singleline(text)
+            .id(egui::Id::new(("settings-field", hint)))
             .hint_text(hint)
             .desired_width(width.max(60.0))
             .margin(egui::Margin::symmetric(10, 8)),
@@ -108,12 +215,14 @@ pub(crate) fn text_field(
 
 /// A text-only secondary action such as Remove; quiet until hovered.
 pub(crate) fn subtle_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.add(
+    let response = ui.add(
         egui::Button::new(muted(text).size(13.5))
             .fill(egui::Color32::TRANSPARENT)
             .stroke(egui::Stroke::NONE)
             .min_size(egui::vec2(0.0, 30.0)),
-    )
+    );
+    focus_ring(ui, &response, 6);
+    response
 }
 
 /// A small tinted pill with fixed size; safe inside any layout.
@@ -174,9 +283,12 @@ pub(crate) fn segmented<T: PartialEq + Copy, const N: usize>(
         .fill(theme::FIELD)
         .stroke(egui::Stroke::new(1.0, theme::CARD_STROKE))
         .corner_radius(egui::CornerRadius::same(9))
-        .inner_margin(egui::Margin::same(3))
+        .inner_margin(egui::Margin::same(2))
+        .outer_margin(egui::Margin::symmetric(0, 4))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
+            ui.spacing_mut().interact_size.y = 28.;
+            ui.spacing_mut().button_padding.y = 4.;
             let mut options = options.to_vec();
             // Keep reading order when placed in a right-to-left setting row.
             if ui.layout().prefer_right_to_left() {
@@ -232,13 +344,15 @@ pub(crate) fn focus_ring(ui: &egui::Ui, response: &egui::Response, radius: u8) {
 
 /// An animated on/off switch. Returns true when toggled this frame.
 pub(crate) fn toggle(ui: &mut egui::Ui, on: &mut bool) -> bool {
+    switch(ui, "Toggle", on).changed()
+}
+
+pub(crate) fn switch(ui: &mut egui::Ui, label: &str, on: &mut bool) -> egui::Response {
     let size = egui::vec2(42.0, 24.0);
     let (rect, mut response) = ui.allocate_exact_size(size, egui::Sense::click());
-    let mut changed = false;
     if response.clicked() {
         *on = !*on;
         response.mark_changed();
-        changed = true;
     }
     let t = ui.ctx().animate_bool(response.id, *on);
     let track = theme::FIELD_HOVER.lerp_to_gamma(theme::ACCENT, t);
@@ -257,7 +371,56 @@ pub(crate) fn toggle(ui: &mut egui::Ui, on: &mut bool) -> bool {
     let knob = theme::TEXT.lerp_to_gamma(theme::ACCENT_INK, t);
     ui.painter()
         .circle_filled(egui::pos2(x, rect.center().y), radius, knob);
-    changed
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *on, label)
+    });
+    focus_ring(ui, &response, 12);
+    response
+}
+
+pub(super) fn value_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    text: &str,
+    icon: Icon,
+) -> egui::Response {
+    let font = egui::FontId::new(13., crate::fonts::semibold());
+    let galley = ui.painter().layout(
+        text.into(),
+        font,
+        theme::TEXT,
+        (ui.available_width() - 24.).max(20.),
+    );
+    let size = egui::vec2(galley.size().x + 24., 32f32.max(galley.size().y + 8.));
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let response = ui.interact(
+        rect,
+        ui.make_persistent_id(("value", label)),
+        egui::Sense::click(),
+    );
+    if response.hovered() {
+        ui.painter().rect_filled(rect, 5., theme::FIELD_HOVER);
+    }
+    ui.painter().galley(
+        rect.left_center() + egui::vec2(4., -galley.size().y * 0.5),
+        galley,
+        theme::TEXT,
+    );
+    icons::draw(
+        ui.painter(),
+        rect.right_center() - egui::vec2(7., 0.),
+        icon,
+        theme::MUTED,
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            format!("{label}, {text}"),
+        )
+    });
+    focus_ring(ui, &response, 5);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 pub(crate) fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
@@ -266,7 +429,7 @@ pub(crate) fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> eg
     } else {
         theme::ACCENT.gamma_multiply(0.35)
     };
-    ui.add_enabled(
+    let response = ui.add_enabled(
         enabled,
         egui::Button::new(
             egui::RichText::new(text)
@@ -277,15 +440,19 @@ pub(crate) fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> eg
         .stroke(egui::Stroke::NONE)
         .corner_radius(egui::CornerRadius::same(8))
         .min_size(egui::vec2(0.0, 34.0)),
-    )
+    );
+    focus_ring(ui, &response, 6);
+    response
 }
 
 pub(crate) fn quiet_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.add(
+    let response = ui.add(
         egui::Button::new(text)
             .min_size(egui::vec2(0.0, 34.0))
             .corner_radius(egui::CornerRadius::same(8)),
-    )
+    );
+    focus_ring(ui, &response, 6);
+    response
 }
 
 /// A painted check mark or exclamation mark; the default font has neither glyph.
@@ -313,15 +480,12 @@ pub(crate) fn status_mark(ui: &mut egui::Ui, ok: bool) {
     }
 }
 
-pub(crate) fn phase_presentation(phase: SessionPhase) -> (&'static str, egui::Color32) {
-    match phase {
-        SessionPhase::Recording => ("Recording", theme::ACCENT_TEXT),
-        SessionPhase::Finalizing | SessionPhase::Transcribing | SessionPhase::Transforming => {
-            ("Processing", theme::INFO)
-        }
-        SessionPhase::Ready | SessionPhase::DeliveryAttempted => ("Ready", theme::ACCENT_TEXT),
-        SessionPhase::Error => ("Failed", theme::DANGER),
-        SessionPhase::Cancelled => ("Cancelled", theme::MUTED),
-        SessionPhase::Idle => ("Idle", theme::MUTED),
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn columns_give_way_before_controls_overlap() {
+        assert_eq!(super::columns(385., 210.), None);
+        assert_eq!(super::columns(386., 210.), Some(160.));
+        assert_eq!(super::columns(387., 210.), Some(161.));
     }
 }

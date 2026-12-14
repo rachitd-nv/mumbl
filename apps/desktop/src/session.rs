@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc::Receiver,
     },
     thread,
@@ -49,18 +49,38 @@ fn continuation(
 /// How long a delivery stays open for continuation.
 const CONTINUE_WITHIN: Duration = Duration::from_secs(5 * 60);
 
+pub(crate) fn phase_busy(phase: SessionPhase) -> bool {
+    matches!(
+        phase,
+        SessionPhase::Recording
+            | SessionPhase::Finalizing
+            | SessionPhase::Transcribing
+            | SessionPhase::Transforming
+    )
+}
+
 pub(crate) struct Shared {
     /// Keeps start, stop and cancel from taking each other's recorder state.
     pub(crate) session_gate: Mutex<()>,
     pub(crate) machine: Mutex<SessionMachine>,
     pub(crate) recorder: Mutex<Option<Recorder>>,
     pub(crate) pump: Mutex<Option<ChunkPump>>,
-    pub(crate) worker: Mutex<Option<WorkerClient>>,
-    /// Serializes cancellation with the final clipboard and paste attempt.
-    pub(crate) delivery_gate: Mutex<()>,
+    worker: Mutex<Option<(PathBuf, WorkerClient)>>,
+    worker_generation: AtomicU64,
+    /// Failed startup for the configured model, even after its error banner was dismissed.
+    pub(crate) model_load_failed: AtomicBool,
+    config_load_failed: bool,
+    config_write: Mutex<()>,
+    pub(crate) config_path: PathBuf,
+    /// Native clipboard ownership is independent of cancellation. Delivery
+    /// takes these locks in order. Cancel only waits on delivery_gate.
+    clipboard: Mutex<()>,
+    delivery_gate: Mutex<()>,
     pub(crate) last_snippet: Mutex<Option<(u64, PathBuf)>>,
     pub(crate) config: Mutex<UserConfig>,
     pub(crate) status: Mutex<String>,
+    // Short non-sensitive feedback for Settings, separate from model readiness.
+    pub(crate) notice: Mutex<Option<(&'static str, Instant)>>,
     pub(crate) error: Mutex<Option<String>>,
     pub(crate) context: Mutex<Option<egui::Context>>,
     pub(crate) focus_target: Mutex<Option<mumbl_platform::FocusTarget>>,
@@ -72,11 +92,14 @@ pub(crate) struct Shared {
     /// Transcripts, oldest first.
     pub(crate) history: Mutex<Vec<crate::history::HistoryEntry>>,
     history_path: PathBuf,
+    pub(crate) history_revision: AtomicU64,
     pub(crate) model_installing: AtomicBool,
     pub(crate) push_to_talk_ready: AtomicBool,
     /// A recording was started by holding the dash; the X11 input thread stops
     /// it when the left button is released anywhere on screen.
     pub(crate) mouse_release_pending: AtomicBool,
+    /// The global listener and the Settings window can receive the same Escape.
+    pub(crate) escape_cancelled_at: Mutex<Option<Instant>>,
     /// X server time of the last click or plain keystroke, which clears or
     /// replaces a highlight; 0 when the X11 input thread is not running.
     pub(crate) last_deselect_input: AtomicU32,
@@ -99,28 +122,68 @@ pub(crate) struct SelectionNote {
 
 impl Shared {
     pub(crate) fn new() -> Self {
-        let config = load_config().unwrap_or_default();
-        let history_path = mumbl_platform::history_path();
+        Self::from_files(
+            mumbl_platform::config_path(),
+            mumbl_platform::history_path(),
+            latest_snippet(),
+        )
+    }
+
+    fn from_files(config_path: PathBuf, history_path: PathBuf, snippet: Option<PathBuf>) -> Self {
+        let (config, failure) = match load_config(&config_path) {
+            Ok(config) => (config, None),
+            Err(error) => (
+                UserConfig {
+                    automatic_delivery: false,
+                    ..UserConfig::default()
+                },
+                Some(format!(
+                    "Could not read {}. Automatic paste is off. Fix the file and restart Mumbl to save changes. {error:#}",
+                    config_path.display()
+                )),
+            ),
+        };
         let history = if config.keep_history {
             crate::history::load_from(&history_path)
         } else {
             Vec::new()
         };
         let initial_status = if mumbl_asr::model_path(&config.model).is_file() {
-            "Ready for offline dictation."
+            "Checking the local speech model."
         } else {
-            "Ready. Install a model before first dictation."
+            "Install a speech model before first dictation."
         };
+        let mut shared = Self::from_parts(config, history_path, history, snippet, initial_status);
+        shared.config_path = config_path;
+        shared.config_load_failed = failure.is_some();
+        *lock(&shared.error) = failure;
+        shared
+    }
+
+    pub(crate) fn from_parts(
+        config: UserConfig,
+        history_path: PathBuf,
+        history: Vec<crate::history::HistoryEntry>,
+        snippet: Option<PathBuf>,
+        initial_status: &str,
+    ) -> Self {
         Self {
             session_gate: Mutex::new(()),
             machine: Mutex::new(SessionMachine::default()),
             recorder: Mutex::new(None),
             pump: Mutex::new(None),
             worker: Mutex::new(None),
+            worker_generation: AtomicU64::new(0),
+            model_load_failed: AtomicBool::new(false),
+            config_load_failed: false,
+            config_write: Mutex::new(()),
+            config_path: mumbl_platform::config_path(),
+            clipboard: Mutex::new(()),
             delivery_gate: Mutex::new(()),
-            last_snippet: Mutex::new(latest_snippet().map(|path| (0, path))),
+            last_snippet: Mutex::new(snippet.map(|path| (0, path))),
             config: Mutex::new(config),
             status: Mutex::new(initial_status.into()),
+            notice: Mutex::new(None),
             error: Mutex::new(None),
             context: Mutex::new(None),
             focus_target: Mutex::new(None),
@@ -128,9 +191,11 @@ impl Shared {
             last_delivery: Mutex::new(None),
             history: Mutex::new(history),
             history_path,
+            history_revision: AtomicU64::new(0),
             model_installing: AtomicBool::new(false),
             push_to_talk_ready: AtomicBool::new(false),
             mouse_release_pending: AtomicBool::new(false),
+            escape_cancelled_at: Mutex::new(None),
             last_deselect_input: AtomicU32::new(0),
             show_settings_requested: AtomicBool::new(false),
             selection_busy: AtomicBool::new(false),
@@ -150,6 +215,11 @@ impl Shared {
         *lock(&self.status) = value.into();
         self.repaint();
     }
+    pub(crate) fn notify(&self, text: &'static str) {
+        *lock(&self.notice) = Some((text, Instant::now()));
+        self.repaint();
+    }
+
     pub(crate) fn set_error(&self, value: impl Into<String>) {
         *lock(&self.error) = Some(value.into());
         self.repaint();
@@ -277,11 +347,23 @@ impl Shared {
         request: &WorkerRequest,
     ) -> Result<String> {
         let mut worker_guard = lock(&self.worker);
-        let worker = match worker_guard.as_mut() {
-            Some(worker) => worker,
-            None => worker_guard.insert(WorkerClient::spawn_preferred(model)?),
-        };
         let is_current = || lock(&self.machine).id() == request.id;
+        if !is_current() {
+            bail!("session was cancelled");
+        }
+        let start_worker = || {
+            let result = WorkerClient::spawn_preferred(model);
+            self.model_load_failed
+                .store(result.is_err(), Ordering::SeqCst);
+            result
+        };
+        if worker_guard.as_ref().is_some_and(|(path, _)| path != model) {
+            *worker_guard = None;
+        }
+        let (_, worker) = match worker_guard.as_mut() {
+            Some(worker) => worker,
+            None => worker_guard.insert((model.to_owned(), start_worker()?)),
+        };
         match worker.transcribe_checked(request, is_current) {
             Ok(text) => Ok(text),
             Err(first) => {
@@ -289,11 +371,11 @@ impl Shared {
                 if !is_current() {
                     return Err(first);
                 }
-                let mut replacement = WorkerClient::spawn_preferred(model)?;
+                let mut replacement = start_worker()?;
                 let retry = replacement
                     .transcribe_checked(request, is_current)
                     .with_context(|| format!("inference retry after: {first:#}"))?;
-                *worker_guard = Some(replacement);
+                *worker_guard = Some((model.to_owned(), replacement));
                 Ok(retry)
             }
         }
@@ -446,7 +528,7 @@ impl Shared {
         }
         self.remember(&transcript, app, config.keep_history);
         self.set_status("Transcript ready");
-        let _delivery = lock(&self.delivery_gate);
+        let _delivery = self.begin_delivery();
         let is_current = || lock(&self.machine).id() == id;
         if !is_current() {
             bail!("session was cancelled");
@@ -474,20 +556,26 @@ impl Shared {
                             None => "Paste attempted. Check the field; your transcript is available in Settings.".to_owned(),
                         },
                     );
+                    self.notify("Paste attempted. Check the destination or copy from History.");
                     self.mark_dictated();
                 }
-                mumbl_platform::DeliveryOutcome::ManualRequired => self.set_status(
-                    "Automatic paste is unavailable here; the transcript is on the clipboard.",
-                ),
+                mumbl_platform::DeliveryOutcome::ManualRequired => {
+                    lock(&self.machine).transition(id, SessionPhase::Idle)?;
+                    self.set_status(
+                        "Automatic paste is unavailable here. The transcript is on the clipboard.",
+                    );
+                    self.notify("Paste unavailable. Your transcript is on the clipboard.");
+                    self.mark_dictated();
+                }
                 mumbl_platform::DeliveryOutcome::Cancelled => {}
             }
         } else {
             *lock(&self.focus_target) = None;
             mumbl_platform::copy_text(&transcript.cleaned)?;
-            if !is_current() {
-                bail!("session was cancelled");
-            }
+            // A completed copy is terminal. Quitting cancels only unfinished takes.
+            lock(&self.machine).transition(id, SessionPhase::Idle)?;
             self.set_status("Copied to the clipboard.");
+            self.notify("Transcript copied to the clipboard.");
             self.mark_dictated();
         }
         Ok(())
@@ -496,10 +584,8 @@ impl Shared {
     /// Records the first successful dictation so Settings can stop leading
     /// with the tutorial.
     pub(crate) fn mark_dictated(&self) {
-        let mut config = lock(&self.config);
-        if !config.has_dictated {
-            config.has_dictated = true;
-            let _ = save_config(&config);
+        if !lock(&self.config).has_dictated {
+            let _ = self.update_config(|c| c.has_dictated = true);
         }
     }
 
@@ -541,6 +627,7 @@ impl Shared {
         let _delivery = lock(&self.delivery_gate);
         *lock(&self.focus_target) = None;
         self.set_status("Cancelled. Late results will be ignored.");
+        self.notify("Dictation cancelled.");
     }
 
     /// Add a transcript to memory and persist it only if history was enabled
@@ -562,6 +649,7 @@ impl Shared {
             memory_only: !keep_on_disk,
         };
         history.push(entry.clone());
+        self.history_revision.fetch_add(1, Ordering::SeqCst);
         let trimmed = history.len() > crate::history::MAX_ENTRIES;
         if trimmed {
             let excess = history.len() - crate::history::MAX_ENTRIES;
@@ -579,20 +667,71 @@ impl Shared {
         }
     }
 
-    pub(crate) fn clear_history(&self) {
+    pub(crate) fn has_unretained_history(&self) -> bool {
+        !lock(&self.config).keep_history && crate::history::saved_copies_exist(&self.history_path)
+    }
+
+    /// Recheck the confirmation target while holding the same lock as remember.
+    pub(crate) fn clear_history(&self, expected: Option<u64>) -> Result<()> {
         let mut history = lock(&self.history);
-        history.clear();
-        if let Err(error) = crate::history::delete_at(&self.history_path) {
-            self.set_error(format!("clear transcripts: {error:#}"));
+        if expected.is_some_and(|revision| revision != self.history_revision.load(Ordering::SeqCst))
+        {
+            bail!("History changed. Review the new entries before clearing.")
         }
+        crate::history::delete_at(&self.history_path)?;
+        history.clear();
+        lock(&self.machine).forget_transcript();
+        *lock(&self.last_delivery) = None;
+        self.history_revision.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub(crate) fn begin_delivery(&self) -> (MutexGuard<'_, ()>, MutexGuard<'_, ()>) {
+        (lock(&self.clipboard), lock(&self.delivery_gate))
+    }
+
+    // Hold the reservation until the backend flushes native clipboard output.
+    // Reject a competing Cut before text is removed from its editor.
+    pub(crate) fn reserve_clipboard(&self, ui: &egui::Ui) -> Option<MutexGuard<'_, ()>> {
+        let copy_event = |e: &egui::Event| matches!(e, egui::Event::Copy | egui::Event::Cut);
+        if !ui.input(|i| i.events.iter().any(copy_event)) {
+            return None;
+        }
+        if let Ok(guard) = self.clipboard.try_lock() {
+            return Some(guard);
+        }
+        ui.input_mut(|i| i.events.retain(|e| !copy_event(e)));
+        self.set_error("Mumbl is delivering text. Copy or cut again when it finishes.");
+        None
+    }
+
+    /// A competing clipboard write between automatic copy and paste could
+    /// insert private text into the wrong window. Never queue it for later.
+    pub(crate) fn copy_manually(&self, text: &str) -> Result<()> {
+        let _clipboard = self.clipboard.try_lock().map_err(|_| {
+            anyhow::anyhow!("Mumbl is delivering text. Copy again when it finishes.")
+        })?;
+        mumbl_platform::copy_text(text)
+    }
+
+    // Match the History and Scratchpad actions. An in-flight transform is
+    // eligible only once remember publishes it, even if History was cleared.
+    fn last_text(&self) -> Result<String> {
+        let history = lock(&self.history);
+        // Preserve the CLI contract: a fresh process has no last dictation,
+        // even if it restored older entries for the History page.
+        if self.history_revision.load(Ordering::SeqCst) == 0 {
+            bail!("there is no transcript to copy");
+        }
+        history
+            .last()
+            .map(|entry| entry.text.clone())
+            .context("there is no transcript to copy")
     }
 
     pub(crate) fn copy_last(&self) -> Result<()> {
-        let text = lock(&self.machine)
-            .last()
-            .map(|t| t.cleaned.clone())
-            .context("there is no transcript to copy")?;
-        mumbl_platform::copy_text(&text)?;
+        let text = self.last_text()?;
+        self.copy_manually(&text)?;
         self.set_status("Last transcript copied.");
         Ok(())
     }
@@ -606,30 +745,76 @@ impl Shared {
         }
     }
 
+    // Writers share the same temporary file. Apply each change to the latest
+    // configuration and publish only successfully persisted selections.
+    pub(crate) fn update_config(&self, edit: impl FnOnce(&mut UserConfig)) -> Result<()> {
+        if self.config_load_failed {
+            bail!(
+                "Fix {} and restart Mumbl before changing settings.",
+                self.config_path.display()
+            );
+        }
+        let _write = lock(&self.config_write);
+        let mut next = lock(&self.config).clone();
+        edit(&mut next);
+        // Revocation must also take effect when the settings file is read-only.
+        // Never publish an opt-in until the save has succeeded.
+        let revoked = {
+            let mut current = lock(&self.config);
+            let revoked = (current.automatic_delivery && !next.automatic_delivery)
+                || (current.keep_history && !next.keep_history)
+                || (current.screen_context && !next.screen_context)
+                || (current.save_audio_snippets && !next.save_audio_snippets);
+            current.automatic_delivery &= next.automatic_delivery;
+            current.keep_history &= next.keep_history;
+            current.screen_context &= next.screen_context;
+            current.save_audio_snippets &= next.save_audio_snippets;
+            revoked
+        };
+        if let Err(error) = save_config(&self.config_path, &next) {
+            if revoked {
+                return Err(error.context(
+                    "Disabled for this session. Check this preference after restarting.",
+                ));
+            }
+            return Err(error);
+        }
+        *lock(&self.config) = next;
+        Ok(())
+    }
+
     pub(crate) fn prewarm_worker(self: &Arc<Self>) {
         let shared = self.clone();
+        let generation = self.worker_generation.load(Ordering::SeqCst);
+        let selected = lock(&self.config).model.clone();
         thread::spawn(move || {
-            let config = lock(&shared.config).clone();
-            let model = mumbl_asr::model_path(&config.model);
+            let model = mumbl_asr::model_path(&selected);
             if !model.is_file() {
                 return;
             }
-            let worker = match WorkerClient::spawn_preferred(&model) {
-                Ok(worker) => worker,
-                Err(error) => {
-                    shared.set_error(format!("Could not load model: {error:#}"));
-                    shared.set_status("Model unavailable; open Models to repair it.");
-                    return;
+            // Reserve the worker slot before startup. A first recording waits
+            // for this worker instead of loading a second copy of the model.
+            // Neither recording cancellation nor Settings holds this lock.
+            let mut slot = lock(&shared.worker);
+            if shared.worker_generation.load(Ordering::SeqCst) != generation || slot.is_some() {
+                return;
+            }
+            let result = WorkerClient::spawn_preferred(&model);
+            shared
+                .model_load_failed
+                .store(result.is_err(), Ordering::SeqCst);
+            match result {
+                Ok(worker) => {
+                    let backend = worker.backend().to_owned();
+                    *slot = Some((model, worker));
+                    shared.set_status(format!(
+                        "Ready for offline dictation ({backend} inference)."
+                    ));
                 }
-            };
-            let backend = worker.backend().to_owned();
-            let mut current = lock(&shared.worker);
-            if current.is_none() {
-                *current = Some(worker);
-                drop(current);
-                shared.set_status(format!(
-                    "Ready for offline dictation ({backend} inference)."
-                ));
+                Err(error) => {
+                    shared.set_error(format!("Could not load {selected}. Open Dictation → All models to repair it. {error:#}"));
+                    shared.set_status("Model unavailable. Open Dictation → All models.");
+                }
             }
         });
     }
@@ -638,13 +823,21 @@ impl Shared {
         if !mumbl_asr::model_path(model).is_file() {
             bail!("model '{model}' is not installed")
         }
-        {
-            let mut config = lock(&self.config);
-            config.model = model.to_owned();
-            save_config(&config)?;
+        // A cancelled pump can still be waiting for worker startup. Never
+        // hold the recording gate while waiting for it to release the slot.
+        let mut slot = lock(&self.worker);
+        let session = lock(&self.session_gate);
+        if phase_busy(lock(&self.machine).phase()) {
+            bail!("Finish dictating, then choose Use in All models.")
         }
-        *lock(&self.worker) = None;
-        self.set_status(format!("Using {model}. Loading it for offline dictation…"));
+        self.update_config(|c| c.model = model.to_owned())?;
+        self.worker_generation.fetch_add(1, Ordering::SeqCst);
+        self.model_load_failed.store(false, Ordering::SeqCst);
+        let old = slot.take();
+        drop(slot);
+        drop(session);
+        drop(old);
+        self.set_status(format!("Loading {model} for offline dictation…"));
         self.prewarm_worker();
         Ok(())
     }
@@ -672,10 +865,14 @@ mod tests {
     }
 
     fn isolated_shared(path: PathBuf) -> Arc<Shared> {
-        let mut shared = Shared::new();
-        shared.history_path = path;
-        *lock(&shared.history) = Vec::new();
-        *lock(&shared.config) = UserConfig::default();
+        let mut shared = Shared::from_parts(
+            UserConfig::default(),
+            path.clone(),
+            Vec::new(),
+            None,
+            "Idle",
+        );
+        shared.config_path = path.with_extension("config");
         Arc::new(shared)
     }
 
@@ -685,6 +882,113 @@ mod tests {
             raw: format!("raw {id}"),
             cleaned: format!("clean {id}"),
         }
+    }
+
+    #[test]
+    fn clearing_history_removes_the_copy_last_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = isolated_shared(dir.path().join("history.jsonl"));
+        let mut machine = lock(&shared.machine);
+        let id = machine.start().unwrap();
+        machine.transition(id, SessionPhase::Finalizing).unwrap();
+        machine.transition(id, SessionPhase::Transcribing).unwrap();
+        let result = machine
+            .finish(id, "test phrase".into(), &[], &Default::default())
+            .unwrap();
+        drop(machine);
+        shared.remember(&result, None, false);
+        assert!(lock(&shared.machine).last().is_some());
+        shared.clear_history(None).unwrap();
+        assert!(lock(&shared.machine).last().is_none());
+        assert!(
+            shared
+                .copy_last()
+                .unwrap_err()
+                .to_string()
+                .contains("no transcript")
+        );
+    }
+
+    #[test]
+    fn transform_finishing_after_clear_becomes_the_new_copy_last_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = isolated_shared(dir.path().join("history.jsonl"));
+        shared.remember(&transcript(0), None, false);
+        let mut machine = lock(&shared.machine);
+        let id = machine.start().unwrap();
+        machine.transition(id, SessionPhase::Finalizing).unwrap();
+        machine.transition(id, SessionPhase::Transcribing).unwrap();
+        let mut result = machine
+            .finish(id, "original".into(), &[], &Default::default())
+            .unwrap();
+        machine.transition(id, SessionPhase::Transforming).unwrap();
+        drop(machine);
+        shared.clear_history(None).unwrap();
+        assert!(shared.last_text().is_err());
+        result.cleaned = "Transformed.".to_owned();
+        lock(&shared.machine)
+            .finish_transform(id, result.cleaned.clone())
+            .unwrap();
+        shared.remember(&result, None, false);
+        assert_eq!(shared.last_text().unwrap(), result.cleaned);
+    }
+
+    #[test]
+    fn native_copy_reserves_the_clipboard_through_backend_output_without_blocking_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = isolated_shared(dir.path().join("history.jsonl"));
+        let ctx = egui::Context::default();
+        let mut reservation = None;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::Copy],
+                ..Default::default()
+            },
+            |ui| {
+                if reservation.is_none() {
+                    reservation = shared.reserve_clipboard(ui);
+                }
+            },
+        );
+        output.textures_delta.clear();
+        assert!(reservation.is_some());
+        assert!(shared.clipboard.try_lock().is_err());
+        assert!(shared.delivery_gate.try_lock().is_ok());
+        shared.cancel();
+        drop(reservation);
+        assert!(shared.clipboard.try_lock().is_ok());
+    }
+
+    #[test]
+    fn manual_copy_cannot_replace_the_clipboard_during_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = isolated_shared(dir.path().join("history.jsonl"));
+        let _delivery = shared.begin_delivery();
+        assert!(
+            shared
+                .copy_manually("private")
+                .unwrap_err()
+                .to_string()
+                .contains("delivering")
+        );
+    }
+
+    #[test]
+    fn invalid_config_survives_initial_setup_and_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(&path, b"{invalid").unwrap();
+        let shared = Shared::from_files(path.clone(), dir.path().join("history.jsonl"), None);
+        assert!(
+            lock(&shared.error)
+                .as_deref()
+                .unwrap()
+                .contains("Automatic paste is off")
+        );
+        assert!(!lock(&shared.config).automatic_delivery);
+        shared.mark_dictated();
+        assert!(shared.update_config(|c| c.tap_to_toggle = true).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"{invalid");
     }
 
     #[test]
@@ -728,7 +1032,7 @@ mod tests {
         assert_eq!(crate::history::load_from(&path).len(), 1);
 
         lock(&shared.config).keep_history = false;
-        shared.clear_history();
+        shared.clear_history(None).unwrap();
         shared.remember(&transcript(4), None, true);
         assert!(!path.exists());
         assert_eq!(lock(&shared.history).len(), 1);
@@ -772,7 +1076,7 @@ mod tests {
         lock(&shared.config).keep_history = true;
 
         for id in 0..20 {
-            shared.clear_history();
+            shared.clear_history(None).unwrap();
             let barrier = Arc::new(Barrier::new(3));
             let writer = {
                 let shared = shared.clone();
@@ -787,7 +1091,7 @@ mod tests {
                 let barrier = barrier.clone();
                 thread::spawn(move || {
                     barrier.wait();
-                    shared.clear_history();
+                    shared.clear_history(None).unwrap();
                 })
             };
             barrier.wait();
@@ -833,7 +1137,8 @@ mod tests {
         .unwrap();
         fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
         let shared = Arc::new(Shared::new());
-        *lock(&shared.worker) = Some(WorkerClient::spawn(&worker, &model).unwrap());
+        *lock(&shared.worker) =
+            Some((model.clone(), WorkerClient::spawn(&worker, &model).unwrap()));
         let mut config = UserConfig::default();
         config.vocabulary.push("Kubernetes".into());
         let id = {
@@ -927,8 +1232,10 @@ mod tests {
         };
         let config = UserConfig {
             automatic_delivery: false,
+            save_audio_snippets: true,
             ..UserConfig::default()
         };
+        lock(&shared.config).save_audio_snippets = true;
         let pump = thread::spawn(move || {
             let piece = SpokenPiece {
                 text: "hello world".into(),
@@ -941,6 +1248,10 @@ mod tests {
             .finish_recording(id, Ok(recording), Some(pump))
             .unwrap();
         assert_eq!(lock(&shared.history)[0].text, "Hello world.");
+        assert_eq!(lock(&shared.machine).phase(), SessionPhase::Idle);
+        let (_, snippet) = lock(&shared.last_snippet).clone().unwrap();
+        shared.cancel(); // The desktop calls cancel on exit.
+        assert!(snippet.is_file());
     }
 }
 
@@ -963,16 +1274,15 @@ pub(crate) fn is_soft_failure(error: &anyhow::Error) -> bool {
         .any(|cause| cause.is::<RecordingTooShort>() || cause.is::<NoSpeechDetected>())
 }
 
-pub(crate) fn load_config() -> Result<UserConfig> {
-    let path = mumbl_platform::config_path();
-    if !path.is_file() {
-        return Ok(UserConfig::default());
+fn load_config(path: &Path) -> Result<UserConfig> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(UserConfig::default()),
+        Err(error) => Err(error.into()),
     }
-    Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
 
-pub(crate) fn save_config(config: &UserConfig) -> Result<()> {
-    let path = mumbl_platform::config_path();
+fn save_config(path: &Path, config: &UserConfig) -> Result<()> {
     fs::create_dir_all(path.parent().context("config path has no parent")?)?;
     let temporary = path.with_extension("json.tmp");
     fs::write(&temporary, serde_json::to_vec_pretty(config)?)?;
