@@ -69,7 +69,12 @@ fn smoothstep(t: f32) -> f32 {
 }
 
 impl MumblApp {
-    pub(crate) fn start_mouse_recording(&mut self) {
+    pub(crate) fn handle_mic_press(&mut self, ui: &egui::Ui) {
+        // A short click can press and release in one frame. Only start a hold
+        // if the button is still down after all of this frame's events.
+        if !ui.input(|input| input.pointer.primary_pressed() && input.pointer.primary_down()) {
+            return;
+        }
         match self.shared.start_recording() {
             Ok(()) => {
                 // The X11 listener catches release even outside the overlay.
@@ -298,13 +303,7 @@ impl MumblApp {
                     self.scratchpad_focus = true;
                     ui.ctx().request_repaint();
                 }
-                1 if active
-                    && ui.input(|input| {
-                        input.pointer.button_pressed(egui::PointerButton::Primary)
-                    }) =>
-                {
-                    self.start_mouse_recording()
-                }
+                1 if active => self.handle_mic_press(ui),
                 2 if enabled && response.clicked() => {
                     if self.transform_menu_open {
                         self.close_transform_menu(ui.ctx(), false);

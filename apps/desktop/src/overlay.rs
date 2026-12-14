@@ -495,13 +495,12 @@ impl MumblApp {
             self.open_settings(ui.ctx());
         }
         if response.hovered()
-            && ui.input(|input| input.pointer.button_pressed(egui::PointerButton::Primary))
             && !matches!(
                 self.overlay_mode,
                 OverlayMode::Processing | OverlayMode::Notice
             )
         {
-            self.start_mouse_recording();
+            self.handle_mic_press(ui);
         }
         let painter = ui.painter();
         match self.overlay_mode {
@@ -1049,6 +1048,115 @@ pub(crate) fn feathered_ribbon(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::App;
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+    #[test]
+    fn dash_click_and_hold_with_ui_release() {
+        const LISTENER_READY: &str = "MUMBL_TEST_DASH_LISTENER_READY";
+        if let Ok(ready) = std::env::var(LISTENER_READY) {
+            exercise_dash(ready.parse().unwrap());
+            return;
+        }
+
+        // Isolate session detection and the fake recorder from other tests.
+        let dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let capture = dir.path().join("parec");
+        fs::write(&capture, "#!/bin/sh\nexec /bin/sleep 5\n").unwrap();
+        fs::set_permissions(&capture, fs::Permissions::from_mode(0o700)).unwrap();
+        // On Wayland a working keyboard listener still leaves mouse release
+        // to the UI. X11 falls back to the UI when its listener is unavailable.
+        for (session, ready) in [("wayland", false), ("wayland", true), ("x11", false)] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "overlay::tests::dash_click_and_hold_with_ui_release",
+                ])
+                .env_clear()
+                .env("HOME", dir.path())
+                .env("PATH", dir.path())
+                .env("XDG_RUNTIME_DIR", dir.path())
+                .env("XDG_SESSION_TYPE", session)
+                .env(LISTENER_READY, ready.to_string())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{session} (listener ready = {ready})\n{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+    }
+
+    fn exercise_dash(listener_ready: bool) {
+        let shared = Arc::new(Shared::new());
+        shared
+            .push_to_talk_ready
+            .store(listener_ready, Ordering::SeqCst);
+        let mut app = MumblApp::new(shared.clone(), None, None);
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut draw = |app: &mut MumblApp, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    OVERLAY_WINDOW_SIZE.into(),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| app.ui(ui, &mut frame))
+                .drop_without_applying_deltas();
+        };
+        let pos = egui::pos2(98.0, 67.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(&mut app, vec![egui::Event::PointerMoved(pos)]);
+        let before_click = lock(&shared.machine).id();
+        draw(&mut app, vec![button(true), button(false)]);
+        assert_eq!(
+            lock(&shared.machine).id(),
+            before_click,
+            "quick click started a session"
+        );
+        for _ in 0..2 {
+            draw(&mut app, vec![]);
+        }
+        assert_eq!(lock(&shared.machine).phase(), SessionPhase::Idle);
+        assert!(!app.mouse_recording);
+        assert!(!shared.mouse_release_pending.load(Ordering::SeqCst));
+        assert!(lock(&shared.recorder).is_none());
+
+        draw(&mut app, vec![button(true)]);
+        assert!(app.mouse_recording);
+        assert!(!shared.mouse_release_pending.load(Ordering::SeqCst));
+        draw(&mut app, vec![]);
+        assert_eq!(lock(&shared.machine).phase(), SessionPhase::Recording);
+        assert!(lock(&shared.recorder).is_some());
+        assert!(
+            lock(&shared.error).is_none(),
+            "held button retriggered recording"
+        );
+        draw(&mut app, vec![button(false)]);
+        assert!(!app.mouse_recording);
+        assert!(lock(&shared.recorder).is_none());
+        // The silent fake recording is discarded asynchronously after stop.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while lock(&shared.machine).phase() == SessionPhase::Finalizing {
+            assert!(Instant::now() < deadline, "recorder did not stop");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(lock(&shared.machine).phase(), SessionPhase::Idle);
+    }
 
     #[test]
     fn processing_dots_rise_in_turn_then_rest() {
