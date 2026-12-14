@@ -442,7 +442,7 @@ fn transform_highlighted(
         DeliveryOutcome::ManualRequired if moved => Ok("Selection changed; copied."),
         DeliveryOutcome::ManualRequired => Ok("Copied; paste it in."),
         // The rewrite is not kept anywhere, but the highlight is untouched.
-        DeliveryOutcome::ClipboardChanged => Ok("Clipboard changed; not pasted. Try again."),
+        DeliveryOutcome::ClipboardChanged => bail!("Clipboard changed; try again."),
         DeliveryOutcome::Cancelled => bail!("Dictation started."),
     }
 }

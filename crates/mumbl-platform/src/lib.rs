@@ -173,8 +173,8 @@ fn pactl_output(args: &[&str]) -> Option<String> {
 pub enum DeliveryOutcome {
     Attempted,
     ManualRequired,
-    /// Something else took the clipboard before the paste key. It was left
-    /// alone, so the transcript is not on it.
+    /// Before the paste key the clipboard no longer held the text, or could
+    /// not be read. It was left alone, so the text may not be on it.
     ClipboardChanged,
     Cancelled,
 }
@@ -281,7 +281,7 @@ fn x11_clipboard_holds(text: &str) -> bool {
         command,
         Duration::from_millis(300),
         text.len() as u64 + 1,
-        false,
+        true,
     )
     .is_some_and(|bytes| bytes == text.as_bytes())
 }
@@ -632,7 +632,7 @@ fn deliver_with_steps(
     settle: impl FnOnce(),
     activate: impl FnOnce(&FocusTarget) -> Result<bool>,
     verify_destination: impl FnOnce(Option<&FocusTarget>) -> bool,
-    clipboard_holds: impl FnOnce(&str) -> bool,
+    clipboard_holds: impl Fn(&str) -> bool,
     paste: impl FnOnce() -> Result<bool>,
 ) -> Result<DeliveryOutcome> {
     if !is_current() {
@@ -643,29 +643,28 @@ fn deliver_with_steps(
     if !is_current() {
         return Ok(DeliveryOutcome::Cancelled);
     }
-    // A cancel during the (slow) focus steps wins over their failure.
-    let manual = || {
-        Ok(if is_current() {
-            DeliveryOutcome::ManualRequired
-        } else {
+    // A cancel during the (slow) focus steps wins over their failure. A copy
+    // made meanwhile is the user's newest: never paste it or claim it is ours.
+    let manual = |known_changed: bool| {
+        Ok(if !is_current() {
             DeliveryOutcome::Cancelled
+        } else if known_changed || !clipboard_holds(text) {
+            DeliveryOutcome::ClipboardChanged
+        } else {
+            DeliveryOutcome::ManualRequired
         })
     };
     if let Some(target) = target
         && !activate(target)?
     {
-        return manual();
+        return manual(false);
+    }
+    // Before the focus check, which stays last.
+    if !clipboard_holds(text) {
+        return manual(true);
     }
     if !verify_destination(target) {
-        return manual();
-    }
-    // A copy made while focus moved is the user's newest; never paste or overwrite it.
-    if !clipboard_holds(text) {
-        return Ok(if is_current() {
-            DeliveryOutcome::ClipboardChanged
-        } else {
-            DeliveryOutcome::Cancelled
-        });
+        return manual(false);
     }
     if !is_current() {
         return Ok(DeliveryOutcome::Cancelled);
@@ -980,6 +979,21 @@ mod tests {
         .unwrap();
         assert_eq!(outcome, DeliveryOutcome::ManualRequired);
         assert!(!pasted.get());
+
+        // A copy made during a failed activation must not be called ours.
+        let outcome = deliver_with_steps(
+            "text",
+            Some(&target),
+            || true,
+            |_| Ok(()),
+            || {},
+            |_| Ok(false),
+            |_| true,
+            |_| false,
+            || panic!("never paste after a failed activation"),
+        )
+        .unwrap();
+        assert_eq!(outcome, DeliveryOutcome::ClipboardChanged);
 
         let outcome = deliver_with_steps(
             "text",

@@ -595,9 +595,11 @@ impl Shared {
                 mumbl_platform::DeliveryOutcome::ClipboardChanged => {
                     lock(&self.machine).transition(id, SessionPhase::Idle)?;
                     self.set_status(
-                        "You copied something before the paste, so Mumbl kept it and did not paste. Copy the transcript from History.",
+                        "Paste skipped: the clipboard changed or could not be checked. Copy the transcript from History.",
                     );
-                    self.notify("Clipboard changed, so nothing was pasted. Copy your transcript from History.");
+                    self.notify(
+                        "Paste skipped: the clipboard changed. Copy your transcript from History.",
+                    );
                     self.mark_dictated();
                 }
                 mumbl_platform::DeliveryOutcome::Cancelled => {}

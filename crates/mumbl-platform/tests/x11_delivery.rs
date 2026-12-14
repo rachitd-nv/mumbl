@@ -118,7 +118,7 @@ fi
     assert_eq!(automatic(Some(&target)), DeliveryOutcome::Attempted);
     assert_eq!(
         trace(),
-        "getactivewindow\ncopy text\nwindowactivate --sync 42\ngetactivewindow\nread -o -selection clipboard\nkey --clearmodifiers ctrl+v\n"
+        "getactivewindow\ncopy text\nwindowactivate --sync 42\nread -o -selection clipboard\ngetactivewindow\nkey --clearmodifiers ctrl+v\n"
     );
 
     // A copy made while the window activates is kept, and nothing is pasted.
@@ -126,7 +126,7 @@ fi
     assert_eq!(automatic(Some(&target)), DeliveryOutcome::ClipboardChanged);
     assert_eq!(
         trace(),
-        "copy text\nwindowactivate --sync 42\ngetactivewindow\nread -o -selection clipboard\n"
+        "copy text\nwindowactivate --sync 42\nread -o -selection clipboard\n"
     );
     assert_eq!(fs::read_to_string("clipboard").unwrap(), "NEW COPY");
     fs::remove_file("steal").unwrap();
