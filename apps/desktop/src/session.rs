@@ -540,7 +540,7 @@ impl Shared {
                 Ok(text) => {
                     let text =
                         crate::transforms::preserve_delivery_boundaries(&transcript.cleaned, &text);
-                    lock(&self.machine).finish_transform(id, text.clone())?;
+                    lock(&self.machine).finish_transform(id)?;
                     transcript.cleaned = text;
                 }
                 Err(error) => {
@@ -705,12 +705,12 @@ impl Shared {
         {
             bail!("History changed. Review the new entries before clearing.")
         }
-        crate::history::delete_at(&self.history_path)?;
+        // Forget the in-memory copy even if deletion fails; Settings offers a retry.
+        let deleted = crate::history::delete_at(&self.history_path);
         history.clear();
-        lock(&self.machine).forget_transcript();
         *lock(&self.last_delivery) = None;
         self.history_revision.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+        deleted
     }
 
     /// An unreadable profile starts in recovery mode. Never send keystrokes
@@ -753,7 +753,7 @@ impl Shared {
 
     // Match the History and Scratchpad actions. An in-flight transform is
     // eligible only once remember publishes it, even if History was cleared.
-    fn last_text(&self) -> Result<String> {
+    pub(crate) fn last_text(&self) -> Result<String> {
         let history = lock(&self.history);
         // Preserve the CLI contract: a fresh process has no last dictation,
         // even if it restored older entries for the History page.
@@ -952,9 +952,8 @@ mod tests {
             .unwrap();
         drop(machine);
         shared.remember(&result, None, false);
-        assert!(lock(&shared.machine).last().is_some());
+        assert_eq!(shared.last_text().unwrap(), "Test phrase.");
         shared.clear_history(None).unwrap();
-        assert!(lock(&shared.machine).last().is_none());
         assert!(
             shared
                 .copy_last()
@@ -981,9 +980,7 @@ mod tests {
         shared.clear_history(None).unwrap();
         assert!(shared.last_text().is_err());
         result.cleaned = "Transformed.".to_owned();
-        lock(&shared.machine)
-            .finish_transform(id, result.cleaned.clone())
-            .unwrap();
+        lock(&shared.machine).finish_transform(id).unwrap();
         shared.remember(&result, None, false);
         assert_eq!(shared.last_text().unwrap(), result.cleaned);
     }
@@ -1372,6 +1369,108 @@ mod tests {
         let (_, snippet) = lock(&shared.last_snippet).clone().unwrap();
         shared.cancel(); // The desktop calls cancel on exit.
         assert!(snippet.is_file());
+    }
+
+    #[test]
+    fn copy_last_recovers_only_the_delivered_result_until_cleared() {
+        const CHILD_HOME: &str = "MUMBL_COPY_LAST_TEST_HOME";
+        if std::env::var_os(CHILD_HOME).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let clip = dir.path().join("xclip");
+            fs::write(
+                &clip,
+                format!(
+                    "#!/bin/sh\nIFS= read -r line\nprintf '%s' \"$line\" > '{}'\n",
+                    dir.path().join("clipboard").display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&clip, fs::Permissions::from_mode(0o700)).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "session::tests::copy_last_recovers_only_the_delivered_result_until_cleared",
+                ])
+                .env(CHILD_HOME, dir.path())
+                .env("PATH", dir.path())
+                .env_remove("XDG_SESSION_TYPE")
+                .env("XDG_DATA_HOME", dir.path())
+                .env("XDG_CONFIG_HOME", dir.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        fn dictate(shared: &Arc<Shared>, home: &Path, text: &str, app: Option<&str>) -> Result<()> {
+            let id = lock(&shared.machine).start().unwrap();
+            lock(&shared.machine)
+                .transition(id, SessionPhase::Finalizing)
+                .unwrap();
+            *lock(&shared.focus_target) = app.map(|app| mumbl_platform::FocusTarget {
+                window_id: "not-x11".into(),
+                app_name: Some(app.into()),
+            });
+            let buffer = Arc::new(mumbl_audio::CaptureBuffer::new_in(home).unwrap());
+            fs::write(buffer.path(), vec![0_u8; 6400]).unwrap();
+            let recording = mumbl_audio::Recording {
+                buffer,
+                duration: Duration::from_secs(1),
+                bytes: 6400,
+            };
+            let (text, config) = (text.to_owned(), lock(&shared.config).clone());
+            let pump = thread::spawn(move || {
+                let piece = SpokenPiece {
+                    text,
+                    start_ms: 0,
+                    end_ms: 1000,
+                };
+                (Ok(vec![piece]), config)
+            });
+            let result = shared.finish_recording(id, Ok(recording), Some(pump));
+            if result.is_err() {
+                let _ = lock(&shared.machine).discard(id);
+            }
+            result
+        }
+
+        let home = PathBuf::from(std::env::var(CHILD_HOME).unwrap());
+        let clipboard = home.join("clipboard");
+        let path = home.join("history.jsonl");
+        let shared = isolated_shared(path.clone());
+        lock(&shared.config).app_profiles = vec![mumbl_core::AppProfile {
+            app: "Chat".into(),
+            style: mumbl_core::AppStyle::Chat,
+        }];
+        let copied = || fs::read_to_string(&clipboard).unwrap();
+
+        // Persistence off: copy-last recovers the Chat-styled text from memory.
+        dictate(&shared, &home, "sounds good", Some("Chat")).unwrap();
+        assert_eq!(copied(), "Sounds good");
+        assert!(!path.exists());
+        fs::write(&clipboard, "unrelated").unwrap();
+        shared.copy_last().unwrap();
+        assert_eq!(copied(), "Sounds good");
+
+        // A rejected filler-only take does not replace the last result.
+        assert!(is_soft_failure(
+            &dictate(&shared, &home, "um uh", None).unwrap_err()
+        ));
+        fs::write(&clipboard, "unrelated").unwrap();
+        shared.copy_last().unwrap();
+        assert_eq!(copied(), "Sounds good");
+
+        // A failed deletion still forgets the in-memory copy.
+        fs::create_dir(&path).unwrap();
+        assert!(shared.clear_history(None).is_err());
+        fs::write(&clipboard, "unrelated").unwrap();
+        assert!(shared.copy_last().is_err());
+        assert_eq!(copied(), "unrelated");
     }
 }
 

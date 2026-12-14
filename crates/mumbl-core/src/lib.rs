@@ -221,7 +221,6 @@ pub struct SessionMachine {
     id: u64,
     phase: SessionPhase,
     started_at: Option<Instant>,
-    last: Option<Transcript>,
 }
 
 impl Default for SessionMachine {
@@ -230,7 +229,6 @@ impl Default for SessionMachine {
             id: 0,
             phase: SessionPhase::Idle,
             started_at: None,
-            last: None,
         }
     }
 }
@@ -242,15 +240,6 @@ impl SessionMachine {
     pub fn phase(&self) -> SessionPhase {
         self.phase
     }
-    pub fn last(&self) -> Option<&Transcript> {
-        self.last.as_ref()
-    }
-
-    /// Drop the copy-last source without cancelling an active recording.
-    pub fn forget_transcript(&mut self) {
-        self.last = None;
-    }
-
     pub fn start(&mut self) -> Result<u64, SessionError> {
         if !matches!(
             self.phase,
@@ -315,7 +304,6 @@ impl SessionMachine {
             cleaned: clean_text_after(&raw, replacements, options, previous),
             raw,
         };
-        self.last = Some(transcript.clone());
         self.transition(id, SessionPhase::Ready)?;
         Ok(transcript)
     }
@@ -328,12 +316,8 @@ impl SessionMachine {
     }
 
     /// Commit model output only while this session is still transforming.
-    pub fn finish_transform(&mut self, id: u64, text: String) -> Result<(), SessionError> {
-        self.transition(id, SessionPhase::Ready)?;
-        if let Some(last) = &mut self.last {
-            last.cleaned = text;
-        }
-        Ok(())
+    pub fn finish_transform(&mut self, id: u64) -> Result<(), SessionError> {
+        self.transition(id, SessionPhase::Ready)
     }
 
     pub fn fail(&mut self, id: u64) -> Result<(), SessionError> {
@@ -450,7 +434,7 @@ mod tests {
         let id = machine.start().unwrap();
         machine.transition(id, SessionPhase::Finalizing).unwrap();
         machine.transition(id, SessionPhase::Transcribing).unwrap();
-        machine
+        let transcript = machine
             .finish(
                 id,
                 "rough request".into(),
@@ -458,20 +442,13 @@ mod tests {
                 &TextCleanupOptions::default(),
             )
             .unwrap();
+        assert_eq!(transcript.raw, "rough request");
         machine.transition(id, SessionPhase::Transforming).unwrap();
         assert_eq!(machine.start(), Err(SessionError::Busy));
-        machine
-            .finish_transform(id, "Improved prompt".into())
-            .unwrap();
-        assert_eq!(machine.last().unwrap().raw, "rough request");
-        assert_eq!(machine.last().unwrap().cleaned, "Improved prompt");
+        machine.finish_transform(id).unwrap();
         machine.transition(id, SessionPhase::Transforming).unwrap();
         machine.cancel();
-        assert_eq!(
-            machine.finish_transform(id, "Late output".into()),
-            Err(SessionError::Stale)
-        );
-        assert_eq!(machine.last().unwrap().cleaned, "Improved prompt");
+        assert_eq!(machine.finish_transform(id), Err(SessionError::Stale));
         let config: UserConfig = serde_json::from_str(
             r#"{"microphone":null,"model":"tiny.en","automatic_delivery":false}"#,
         )
