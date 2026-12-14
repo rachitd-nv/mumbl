@@ -240,9 +240,8 @@ fn transcribe(engine: &mut Engine, request: &WorkerRequest) -> Result<String> {
     params.set_single_segment(false);
     params.set_suppress_nst(true);
     params.set_temperature(0.0);
-    if let Some(language) = request.language.as_deref() {
-        params.set_language(Some(language));
-    }
+    // whisper.cpp defaults to "en"; None must reach it as null to auto-detect.
+    params.set_language(request.language.as_deref());
     let prompt_tokens = prompt_tokens(&engine.ctx, request)?;
     if !prompt_tokens.is_empty() {
         params.set_tokens(&prompt_tokens);
@@ -327,5 +326,61 @@ mod prompt_tests {
         let mut first_chunk = vec![1000, 1001];
         append_recent_context(&mut first_chunk, &[], 223);
         assert_eq!(first_chunk, vec![1000, 1001]);
+    }
+}
+
+#[cfg(test)]
+mod language_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// espeak speech, resampled from its 22.05 kHz WAV to the worker's 16 kHz s16le.
+    fn speech(voice: &str, text: &str) -> PathBuf {
+        let wav = Command::new("espeak")
+            .args(["-v", voice, "--stdout", text])
+            .output()
+            .expect("install espeak")
+            .stdout;
+        let samples: Vec<&[u8]> = wav[44..].chunks_exact(2).collect();
+        let raw: Vec<u8> = (0..samples.len() * 16_000 / 22_050)
+            .flat_map(|i| samples[i * 22_050 / 16_000].to_vec())
+            .collect();
+        let path = std::env::temp_dir().join(format!("mumbl-language-{voice}.raw"));
+        std::fs::write(&path, raw).unwrap();
+        path
+    }
+
+    #[test]
+    #[ignore = "requires an installed large-v3-turbo-q5_0 model and espeak"]
+    fn no_language_auto_detects_non_english_speech() {
+        let ctx = WhisperContext::new_with_params(
+            mumbl_asr::model_path("large-v3-turbo-q5_0")
+                .to_string_lossy()
+                .as_ref(),
+            WhisperContextParameters::default(),
+        )
+        .expect("install the large-v3-turbo-q5_0 model");
+        let state = ctx.create_state().unwrap();
+        let mut engine = Engine {
+            ctx,
+            state,
+            vad: None,
+            threads: 8,
+        };
+        for (voice, text) in [
+            (
+                "es",
+                "Hola, hoy quiero escribir un mensaje a mi hermana sobre la cena del sábado.",
+            ),
+            (
+                "de",
+                "Guten Morgen, ich möchte heute eine Nachricht an meinen Bruder schreiben.",
+            ),
+        ] {
+            let request = WorkerRequest::whole_file(1, speech(voice, text), None);
+            let text = transcribe(&mut engine, &request).unwrap();
+            let detected = whisper_rs::get_lang_str(engine.state.full_lang_id_from_state());
+            assert_eq!(detected, Some(voice), "{text}");
+        }
     }
 }
