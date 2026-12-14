@@ -144,8 +144,7 @@ impl MumblApp {
         ui.horizontal(|ui| {
             let copied = self
                 .settings_cache
-                .diagnostics_copied
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
+                .recently_copied(feedback::Copied::Diagnostics);
             refresh = quiet_button(ui, "Refresh").clicked();
             copy = quiet_button(ui, if copied { "Copied" } else { "Copy diagnostics" }).clicked();
         });

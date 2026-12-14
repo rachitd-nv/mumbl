@@ -6,6 +6,7 @@ use std::{
 };
 
 const TTL: Duration = Duration::from_secs(4);
+const COPY_FEEDBACK: Duration = Duration::from_millis(1500);
 
 #[derive(Default)]
 pub(super) struct Desktop {
@@ -131,6 +132,7 @@ impl<T: Send + 'static> Probe<T> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Copied {
     History { at: i64, epoch: u64 },
     Diagnostics,
@@ -148,11 +150,16 @@ pub(crate) struct SettingsCache {
     pub(super) history_epoch: u64,
     pub(super) retry_clear: bool,
     pub(super) pending_copy: Option<Receiver<Copied>>,
-    pub(super) diagnostics_copied: Option<Instant>,
+    pub(super) last_copy: Option<(Copied, Instant)>,
     pub(super) target: Option<&'static str>,
 }
 
 impl SettingsCache {
+    pub(super) fn recently_copied(&self, target: Copied) -> bool {
+        self.last_copy
+            .is_some_and(|(last, when)| last == target && when.elapsed() < COPY_FEEDBACK)
+    }
+
     pub(crate) fn new(shared: &crate::session::Shared) -> Self {
         Self {
             retry_clear: shared.has_unretained_history(),
@@ -223,12 +230,30 @@ impl SettingsCache {
 }
 
 impl MumblApp {
+    pub(super) fn copy_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        label: &str,
+        text: &str,
+        target: Copied,
+    ) {
+        let icon = if self.settings_cache.recently_copied(target) {
+            Icon::Copied
+        } else {
+            Icon::Copy
+        };
+        if icon_button(ui, icon, label).clicked() {
+            self.copy_in_settings(text.to_owned(), target);
+        }
+    }
+
     pub(super) fn copy_in_settings(&mut self, text: String, target: Copied) {
         if self.settings_cache.pending_copy.is_some() {
             return;
         }
         let shared = self.shared.clone();
         let (tx, rx) = mpsc::channel();
+        self.settings_cache.last_copy = None;
         self.settings_cache.pending_copy = Some(rx);
         thread::spawn(move || {
             match shared.copy_manually(&text) {
@@ -248,18 +273,14 @@ impl MumblApp {
         };
         match rx.try_recv() {
             Err(TryRecvError::Empty) => return,
-            Ok(Copied::History { at, epoch }) if epoch == self.settings_cache.history_epoch => {
-                self.history_copied = Some((at, Instant::now()));
-            }
-            Ok(Copied::Diagnostics) => {
-                self.settings_cache.diagnostics_copied = Some(Instant::now())
-            }
-            Ok(Copied::Command) => self.shared.notify("Command copied."),
             Ok(Copied::Path) => self.shared.notify("File path copied."),
-            _ => {}
+            Ok(target) => {
+                self.settings_cache.last_copy = Some((target, Instant::now()));
+                ctx.request_repaint_after(COPY_FEEDBACK);
+            }
+            Err(TryRecvError::Disconnected) => {}
         }
         self.settings_cache.pending_copy = None;
-        ctx.request_repaint_after(Duration::from_millis(1500));
     }
 }
 

@@ -19,6 +19,9 @@ pub(crate) enum Icon {
     Back,
     Quit,
     Search,
+    Copy,
+    Copied,
+    Close,
 }
 
 pub(super) fn draw(painter: &Painter, center: Pos2, icon: Icon, color: Color32) {
@@ -164,6 +167,32 @@ pub(super) fn draw(painter: &Painter, center: Pos2, icon: Icon, color: Color32) 
         Icon::Search => {
             painter.circle_stroke(p(-1.5, -1.5), 4.8, stroke);
             path(&[(2, 2), (6, 6)]);
+        }
+        Icon::Copy => {
+            path(&[
+                (-5, 3),
+                (-6, 3),
+                (-7, 2),
+                (-7, -5),
+                (-6, -6),
+                (-5, -7),
+                (2, -7),
+                (3, -6),
+                (3, -5),
+            ]);
+            painter.rect_stroke(
+                Rect::from_min_max(p(-3., -3.), p(6.5, 6.5)),
+                2,
+                stroke,
+                StrokeKind::Middle,
+            );
+        }
+        Icon::Copied => {
+            path(&[(-6, 0), (-2, 4), (6, -5)]);
+        }
+        Icon::Close => {
+            path(&[(-4, -4), (4, 4)]);
+            path(&[(-4, 4), (4, -4)]);
         }
     }
 }

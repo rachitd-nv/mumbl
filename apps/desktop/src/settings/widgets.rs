@@ -378,6 +378,43 @@ pub(crate) fn switch(ui: &mut egui::Ui, label: &str, on: &mut bool) -> egui::Res
     response
 }
 
+pub(super) const ICON_BUTTON_SIZE: f32 = 32.;
+
+pub(super) fn icon_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::Vec2::splat(ICON_BUTTON_SIZE), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let pressed = response.is_pointer_button_down_on();
+    let active = response.hovered() || response.has_focus() || pressed;
+    if active {
+        let fill = if pressed {
+            theme::ACCENT.gamma_multiply(0.35)
+        } else {
+            theme::FIELD_HOVER
+        };
+        ui.painter().rect_filled(rect.shrink(2.), 6, fill);
+    }
+    let confirmed = matches!(icon, Icon::Copied);
+    let color = if confirmed {
+        theme::ACCENT_TEXT
+    } else if active {
+        theme::TEXT
+    } else {
+        theme::MUTED
+    };
+    icons::draw(ui.painter(), rect.center(), icon, color);
+    focus_ring(ui, &response, 6);
+    let tooltip = if confirmed { "Copied" } else { label };
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(egui::RichText::new(tooltip).size(12.).color(theme::TEXT))
+}
+
 pub(super) fn value_button(
     ui: &mut egui::Ui,
     label: &str,

@@ -99,22 +99,34 @@ impl MumblApp {
         egui::Frame::new()
             .fill(theme::FIELD)
             .corner_radius(6)
-            .inner_margin(egui::Margin::symmetric(10, 3))
+            .inner_margin(egui::Margin {
+                left: 10,
+                ..egui::Margin::same(3)
+            })
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let (icon, _) =
                         ui.allocate_exact_size(egui::vec2(16., 16.), egui::Sense::hover());
                     icons::draw(ui.painter(), icon.center(), Icon::Search, theme::MUTED);
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.history_query)
-                                .id(egui::Id::new("settings-history-search"))
-                                .frame(egui::Frame::NONE)
-                                .hint_text("Search transcripts")
-                                .desired_width(f32::INFINITY),
-                        )
-                        .changed()
-                    {
+                    let show_clear = !self.history_query.is_empty();
+                    let mut width = ui.available_width();
+                    if show_clear {
+                        width -= ICON_BUTTON_SIZE + ui.spacing().item_spacing.x;
+                    }
+                    let search = ui.add(
+                        egui::TextEdit::singleline(&mut self.history_query)
+                            .id(egui::Id::new("settings-history-search"))
+                            .frame(egui::Frame::NONE)
+                            .hint_text("Search transcripts")
+                            .desired_width(width),
+                    );
+                    let clear =
+                        show_clear && icon_button(ui, Icon::Close, "Clear search").clicked();
+                    if clear {
+                        self.history_query.clear();
+                        search.request_focus();
+                    }
+                    if search.changed() || clear {
                         self.history_limit = crate::overlay::HISTORY_PAGE;
                     }
                 });
@@ -183,7 +195,6 @@ impl MumblApp {
         }
         self.settings_cache.retry_clear = false;
         self.settings_cache.history_epoch += 1;
-        self.history_copied = None;
         self.history_query.clear();
         self.history_limit = crate::overlay::HISTORY_PAGE;
     }
@@ -199,48 +210,41 @@ impl MumblApp {
                 meta.push_str("  ·  Session only");
             }
             ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width() - 84., 20.),
+                egui::vec2(
+                    ui.available_width() - ICON_BUTTON_SIZE - ui.spacing().item_spacing.x,
+                    ICON_BUTTON_SIZE,
+                ),
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.add(egui::Label::new(muted(meta).size(12.)).wrap());
                 },
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let copied = self.history_copied.is_some_and(|(at, since)| {
-                    at == entry.at && since.elapsed() < Duration::from_millis(1500)
-                });
-                let response = ui.add(
-                    egui::Button::new(
-                        egui::RichText::new(if copied { "Copied" } else { "Copy" })
-                            .color(theme::ACCENT_TEXT)
-                            .size(13.),
-                    )
-                    .frame(false),
-                );
-                focus_ring(ui, &response, 5);
-                if response.clicked() {
-                    self.copy_in_settings(
-                        entry.text.clone(),
-                        feedback::Copied::History {
-                            at: entry.at,
-                            epoch: self.settings_cache.history_epoch,
-                        },
-                    );
-                }
+                let target = feedback::Copied::History {
+                    at: entry.at,
+                    epoch: self.settings_cache.history_epoch,
+                };
+                self.copy_button(ui, "Copy transcript", &entry.text, target);
             });
         });
         ui.add(egui::Label::new(&entry.text).wrap().selectable(true));
         if !entry.raw.is_empty() && entry.raw != entry.text {
-            egui::CollapsingHeader::new(muted("Raw transcript").size(12.)).show_unindented(
-                ui,
-                |ui| {
+            egui::CollapsingHeader::new(muted("Raw transcript").size(12.))
+                .icon(|ui, openness, response| {
+                    let icon = if openness > 0.5 {
+                        Icon::Down
+                    } else {
+                        Icon::Chevron
+                    };
+                    icons::draw(ui.painter(), response.rect.center(), icon, theme::MUTED);
+                })
+                .show_unindented(ui, |ui| {
                     ui.add(
                         egui::Label::new(muted(&entry.raw).size(13.))
                             .wrap()
                             .selectable(true),
                     );
-                },
-            );
+                });
         }
         ui.add_space(12.);
     }

@@ -40,9 +40,8 @@ impl MumblApp {
     pub(crate) fn close_settings(&mut self) {
         self.flush_vocabulary();
         self.history_clear_armed = None;
-        self.history_copied = None;
         self.settings_cache.pending_copy = None;
-        self.settings_cache.diagnostics_copied = None;
+        self.settings_cache.last_copy = None;
         self.history_query.clear();
         self.history_limit = crate::overlay::HISTORY_PAGE;
         self.settings_cache.history_epoch += 1;
@@ -219,7 +218,10 @@ impl MumblApp {
                     ui.add_space(20.);
                 });
                 ui.advance_cursor_after_rect(content.min_rect());
+                // Only follow keyboard focus. Reading the target's response on a
+                // click would also cancel focus handed off by a different control.
                 if !navigating
+                    && !ui.input(|i| i.pointer.any_click())
                     && let Some(id) = ui.memory(|m| m.focused())
                     && let Some(response) = ctx.read_response(id)
                     && response.gained_focus()

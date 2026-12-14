@@ -98,7 +98,6 @@ impl MumblApp {
             profile_style: mumbl_core::AppStyle::Chat,
             history_query: String::new(),
             history_limit: overlay::HISTORY_PAGE,
-            history_copied: None,
             history_clear_armed: None,
             settings_open: false,
             hover_left_at: None,

@@ -82,6 +82,10 @@ fn populate(app: &MumblApp, count: usize) {
             "Notes",
             "Remember to check the audio levels before the next session.",
         ),
+        (
+            "Notes",
+            "The recording from yesterday is in the shared folder.",
+        ),
     ];
     for i in (0..count).rev() {
         let (name, text) = examples[i % examples.len()];
@@ -289,6 +293,19 @@ fn render_settings() {
                 populate(&app, 5);
             }
             capture(&mut app, page.title(), size, SessionPhase::Idle);
+            if page == SettingsPage::History && size == DEFAULT {
+                app.history_query = "recording".into();
+                let target = feedback::Copied::History {
+                    at: lock(&app.shared.history).last().unwrap().at,
+                    epoch: app.settings_cache.history_epoch,
+                };
+                app.settings_cache.last_copy = Some((target, Instant::now()));
+                capture(&mut app, "Copied", size, SessionPhase::Idle);
+            }
+            if page == SettingsPage::Audio && size == MIN {
+                app.settings_cache.fixture_models().vad = Some(false);
+                capture(&mut app, "Install Silero", size, SessionPhase::Idle);
+            }
         }
     }
     for size in [DEFAULT, MIN] {
@@ -582,6 +599,101 @@ fn escape_used_by_the_global_listener_does_not_also_leave_models() {
     *lock(&app.shared.escape_cancelled_at) = Some(Instant::now() - Duration::from_secs(1));
     key(&mut app, &ctx, egui::Key::Escape);
     assert_eq!(app.settings_page, SettingsPage::Dictation);
+}
+
+#[test]
+fn copy_icon_keeps_its_focus_and_only_confirms_the_completed_row() {
+    let mut app = fixture(SettingsPage::History, "Studio");
+    populate(&app, 2);
+    let (ctx, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
+    assert!(!labels(&out).any(|(s, _)| s == "Copy"));
+    let meta = labels(&out)
+        .find(|(s, _)| s.ends_with("·  Notes"))
+        .unwrap()
+        .1;
+    let button = (0..25)
+        .find_map(|_| {
+            key(&mut app, &ctx, egui::Key::Tab);
+            let focused = ctx.read_response(ctx.memory(|m| m.focused())?)?;
+            (focused.rect.right() > meta.right()
+                && focused.rect.y_range().contains(meta.center().y))
+            .then_some(focused)
+        })
+        .expect("the first transcript's copy icon should be reachable by Tab");
+    assert_eq!(button.rect.size(), egui::Vec2::splat(ICON_BUTTON_SIZE));
+    let at = lock(&app.shared.history).last().unwrap().at;
+    let target = feedback::Copied::History {
+        at,
+        epoch: app.settings_cache.history_epoch,
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.settings_cache.pending_copy = Some(rx);
+    input(&mut app, &ctx, vec![]);
+    assert!(!app.settings_cache.recently_copied(target));
+    tx.send(target).unwrap();
+    let copied = input(&mut app, &ctx, vec![]);
+    assert!(!labels(&copied).any(|(s, _)| matches!(s, "Copy" | "Copied")));
+    assert_eq!(ctx.memory(|m| m.focused()), Some(button.id));
+    assert_eq!(ctx.read_response(button.id).unwrap().rect, button.rect);
+    assert!(app.settings_cache.recently_copied(target));
+    assert!(
+        !app.settings_cache
+            .recently_copied(feedback::Copied::History {
+                at: lock(&app.shared.history).first().unwrap().at,
+                epoch: app.settings_cache.history_epoch,
+            })
+    );
+    assert!(
+        !app.settings_cache
+            .recently_copied(feedback::Copied::History {
+                at,
+                epoch: app.settings_cache.history_epoch + 1,
+            })
+    );
+    app.settings_cache.last_copy.as_mut().unwrap().1 -= Duration::from_secs(2);
+    assert!(!app.settings_cache.recently_copied(target));
+
+    // A retry that loses the clipboard reservation must not show a checkmark.
+    let shared = app.shared.clone();
+    let _delivery = shared.begin_delivery();
+    key(&mut app, &ctx, egui::Key::Enter);
+    if let Some(rx) = &app.settings_cache.pending_copy {
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+    input(&mut app, &ctx, vec![]);
+    assert!(
+        lock(&shared.error)
+            .as_deref()
+            .unwrap()
+            .contains("delivering")
+    );
+    assert!(app.settings_cache.last_copy.is_none());
+}
+
+#[test]
+fn clear_search_restores_the_list_and_returns_focus_to_the_field() {
+    let mut app = fixture(SettingsPage::History, "Studio");
+    populate(&app, 2);
+    app.history_query = "No match".into();
+    app.history_limit = 60;
+    let (ctx, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
+    label(&out, "No transcripts match your search.");
+    let search = egui::Id::new("settings-history-search");
+    ctx.memory_mut(|m| m.request_focus(search));
+    key(&mut app, &ctx, egui::Key::Tab);
+    let clear = ctx
+        .read_response(ctx.memory(|m| m.focused()).unwrap())
+        .unwrap();
+    assert_eq!(clear.rect.size(), egui::Vec2::splat(ICON_BUTTON_SIZE));
+    let out = click(&mut app, &ctx, clear.rect.center());
+    label(&out, "Can we move the design review to Thursday at 10?");
+    assert!(app.history_query.is_empty());
+    assert_eq!(app.history_limit, crate::overlay::HISTORY_PAGE);
+    assert_eq!(ctx.memory(|m| m.focused()), Some(search));
+    assert_eq!(lock(&app.shared.history).len(), 2);
 }
 
 #[test]

@@ -51,9 +51,7 @@ impl MumblApp {
                 ui.horizontal_wrapped(|ui| {
                     let command = "mumblctl install-model silero-vad";
                     command_cap(ui, command);
-                    if ui.small_button("Copy").clicked() {
-                        self.copy_in_settings(command.into(), feedback::Copied::Command);
-                    }
+                    self.copy_button(ui, "Copy command", command, feedback::Copied::Command);
                 });
                 ui.add_space(10.);
             }

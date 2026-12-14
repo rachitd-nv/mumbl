@@ -31,7 +31,7 @@ The Settings sidebar and **Diagnostics → Copy diagnostics** show the build. `v
 
    To dictate hands-free, turn on **Tap to toggle** in **Dictation → Recording**. Then tap the chord to start, and press it again to finish. Escape cancels. Holding the chord still works as before.
 5. The dash expands into a live volume waveform while recording and a small pulsing indicator while transcribing. Mumbl then copies the cleaned text and attempts automatic paste when the current desktop supports it.
-6. If insertion is unavailable, open Settings and use **Copy** next to the latest transcript in **History**.
+6. If insertion is unavailable, open **Settings → History** and click the copy icon beside the latest transcript. A checkmark confirms the copy.
 
 Mumbl never presses Enter. To stop a recording or cancel processing, use **Cancel** at the top of any Settings page. Changes to recording preferences apply to your next recording.
 
@@ -238,4 +238,4 @@ It waits three seconds before attempting the paste.
 
 `mumblctl show` launches Mumbl if it is not running and brings the existing window back when it is running. The status, recording, cancellation, and transcript commands require the app to be running.
 
-If no text appears, use **Copy** in **History**, return to the destination, and paste manually. For poor recognition, first check that the ribbon clearly reacts to speech, choose the microphone physically closest to you, and use the recommended Best (compact) model or, with a GPU, Best (accuracy). Fast and Balanced use less CPU but make more recognition errors.
+If no text appears, click the copy icon in **History**, return to the destination, and paste manually. For poor recognition, first check that the ribbon clearly reacts to speech, choose the microphone physically closest to you, and use the recommended Best (compact) model or, with a GPU, Best (accuracy). Fast and Balanced use less CPU but make more recognition errors.

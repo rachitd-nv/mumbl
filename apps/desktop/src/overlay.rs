@@ -52,8 +52,6 @@ pub(crate) struct MumblApp {
     pub(crate) history_query: String,
     /// Entries shown before "Show older".
     pub(crate) history_limit: usize,
-    /// The entry whose Copy button shows "Copied", and since when.
-    pub(crate) history_copied: Option<(i64, Instant)>,
     /// Clear asks for a second click within a few seconds.
     pub(crate) history_clear_armed: Option<(Instant, u64)>,
     pub(crate) settings_open: bool,
