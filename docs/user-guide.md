@@ -132,10 +132,11 @@ model works, then briefly shows the outcome, such as “Polished” or “Highli
 some text first.” Full errors appear in Settings. `mumblctl transform` does the
 same from a terminal and prints the outcome.
 
-On X11, Mumbl returns focus to the original window before pasting. If the
-selection changes or automatic paste is unavailable, Mumbl copies the result
-to the clipboard. Selections over about 6,000 characters are refused
-so the local model sees all of the text. On X11 some apps keep their last
+On X11, Mumbl returns focus to the original window before pasting. If it
+cannot identify that window, the selection changes or automatic paste is
+unavailable, Mumbl copies the result to the clipboard. Selections over about
+6,000 characters are refused so the local model sees all of the text. On X11
+some apps keep their last
 highlight after you click away, so highlight the text right before pressing
 <kbd>Super</kbd>+<kbd>R</kbd>. Reading the selection needs `xclip` on X11 or
 `wl-paste` on Wayland, and the clipboard is overwritten with the result.
@@ -196,7 +197,7 @@ must be running.
 
 Mumbl copies each completed dictation and sends a paste shortcut where supported. This also applies if you turned off automatic paste in an earlier version. Applications rarely confirm receipt, so check the target field. If the text is missing, copy it from **History** and paste it manually.
 
-On X11, Mumbl tries to return to the original window. If that fails, it leaves the transcript on the clipboard. On Wayland, keep the intended field focused until the text appears.
+On X11, Mumbl identifies the focused window when recording starts and tries to return to it. If it cannot identify that window or restore and verify focus, it leaves the transcript on the clipboard. On Wayland, keep the intended field focused until the text appears.
 
 For recognised X11 terminals such as GNOME Terminal, Konsole and kitty, Mumbl uses `Ctrl+Shift+V`, removes trailing line breaks and leaves multiline text on the clipboard for review. Each dictation starts a new command without a leading space. For xterm, urxvt and Wayland terminals, dictate into Scratchpad first and copy the reviewed text into the terminal.
 
@@ -247,13 +248,13 @@ mumblctl transform
 mumblctl show
 ```
 
-To test insertion without recording, focus a disposable editor and run:
+To test insertion without recording, run the following command and focus a disposable editor during the three-second countdown.
 
 ```bash
 mumblctl test-insert "Mumbl insertion test"
 ```
 
-It waits three seconds before attempting the paste.
+This test attempts to paste into whichever field has focus when the countdown ends, including on X11.
 
 `mumblctl show` launches Mumbl if it is not running and brings the existing window back when it is running. The status, recording, cancellation, and transcript commands require the app to be running.
 
