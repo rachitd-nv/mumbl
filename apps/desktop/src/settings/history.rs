@@ -228,8 +228,9 @@ impl MumblApp {
                 self.copy_button(ui, "Copy transcript", &entry.text, target);
             });
         });
-        ui.add(egui::Label::new(&entry.text).wrap().selectable(true));
-        if !entry.raw.is_empty() && entry.raw != entry.text {
+        let display_text = entry.text.trim();
+        ui.add(egui::Label::new(display_text).wrap().selectable(true));
+        if !entry.raw.is_empty() && entry.raw != display_text {
             egui::CollapsingHeader::new(muted("Raw transcript").size(12.))
                 .icon(|ui, openness, response| {
                     let icon = if openness > 0.5 {

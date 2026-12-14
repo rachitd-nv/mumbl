@@ -373,6 +373,7 @@ fn transform_highlighted(
         }
         machine.id()
     };
+    let input_at_start = shared.last_deselect_input.load(Ordering::SeqCst);
     let selection = mumbl_platform::primary_selection()
         .filter(|text| !text.trim().is_empty())
         .context("Select text first.")?;
@@ -402,26 +403,34 @@ fn transform_highlighted(
     };
     let config = lock(&shared.config).transforms.clone();
     let text = preserve_delivery_boundaries(&selection, &transform(&config, &selection, idle)?);
-    // If the highlight moved while the model ran, Ctrl+V would replace the
-    // wrong text. Leave the result on the clipboard instead.
-    let moved = mumbl_platform::primary_selection().as_deref() != Some(selection.as_str());
-    let _delivery = shared.begin_delivery();
+    let delivery = shared.begin_delivery();
+    let selection_changed = || {
+        delivery.selection_changed(
+            &selection,
+            input_at_start,
+            mumbl_platform::primary_selection,
+        )
+    };
+    let mut moved = selection_changed();
     if !idle() {
         bail!("Dictation started.");
     }
     // Terminals paste at the cursor instead of replacing the highlight.
-    if moved
+    let outcome = if moved
         || !shared.automatic_paste_allowed()
         || !mumbl_platform::replaces_selection(target.as_ref())
     {
         mumbl_platform::copy_text(&text)?;
-        return Ok(if moved {
-            "Selection changed; copied."
-        } else {
-            "Copied; paste it in."
-        });
-    }
-    match mumbl_platform::deliver_text_to_checked(&text, target.as_ref(), idle)? {
+        DeliveryOutcome::ManualRequired
+    } else {
+        // Copying and restoring focus can also take seconds. Check again
+        // before the paste key, with the result already on the clipboard.
+        mumbl_platform::deliver_text_with_paste_check(&text, target.as_ref(), idle, || {
+            moved = selection_changed();
+            !moved
+        })?
+    };
+    match outcome {
         DeliveryOutcome::Attempted => {
             // The paste replaced a selection, not continued an earlier dictation.
             *lock(&shared.last_delivery) = None;
@@ -430,6 +439,7 @@ fn transform_highlighted(
                 TransformMode::PromptEngineer => "Prompt ready.",
             })
         }
+        DeliveryOutcome::ManualRequired if moved => Ok("Selection changed; copied."),
         DeliveryOutcome::ManualRequired => Ok("Copied; paste it in."),
         DeliveryOutcome::Cancelled => bail!("Dictation started."),
     }

@@ -474,6 +474,17 @@ pub fn deliver_text_to_checked(
     target: Option<&FocusTarget>,
     is_current: impl Fn() -> bool,
 ) -> Result<DeliveryOutcome> {
+    deliver_text_with_paste_check(text, target, is_current, || true)
+}
+
+/// Revalidate the destination after copying and activating the window.
+/// A failed check leaves the result on the clipboard for manual recovery.
+pub fn deliver_text_with_paste_check(
+    text: &str,
+    target: Option<&FocusTarget>,
+    is_current: impl Fn() -> bool,
+    can_paste: impl FnOnce() -> bool,
+) -> Result<DeliveryOutcome> {
     let session = env::var("XDG_SESSION_TYPE").unwrap_or_default();
     let x11 = session == "x11" && command_exists("xdotool");
     let wayland = session == "wayland" && command_exists("wtype");
@@ -497,8 +508,12 @@ pub fn deliver_text_to_checked(
             command.args(["windowactivate", "--sync", &target.window_id]);
             bounded_status(command, Duration::from_secs(2))
         },
-        // A refused or stolen activation still exits 0; check right before the key.
         |target| {
+            if !can_paste() {
+                return false;
+            }
+            // A refused or stolen activation still exits 0. Check focus last.
+            let Some(target) = target else { return true };
             let mut command = Command::new("xdotool");
             command.arg("getactivewindow");
             quick_output(command, Duration::from_millis(300))
@@ -556,7 +571,7 @@ fn deliver_with_steps(
     copy: impl FnOnce(&str) -> Result<()>,
     settle: impl FnOnce(),
     activate: impl FnOnce(&FocusTarget) -> Result<bool>,
-    is_focused: impl FnOnce(&FocusTarget) -> bool,
+    verify_destination: impl FnOnce(Option<&FocusTarget>) -> bool,
     paste: impl FnOnce() -> Result<bool>,
 ) -> Result<DeliveryOutcome> {
     if !is_current() {
@@ -580,9 +595,7 @@ fn deliver_with_steps(
     {
         return manual();
     }
-    if let Some(target) = target
-        && !is_focused(target)
-    {
+    if !verify_destination(target) {
         return manual();
     }
     if !is_current() {
@@ -909,6 +922,35 @@ mod tests {
     }
 
     #[test]
+    fn selection_change_during_copy_or_activation_prevents_paste() {
+        let target = FocusTarget {
+            window_id: "42".into(),
+            app_name: None,
+        };
+        for destination in [None, Some(&target)] {
+            let changed = Cell::new(false);
+            let outcome = deliver_with_steps(
+                "rewrite",
+                destination,
+                || true,
+                |_| {
+                    changed.set(destination.is_none());
+                    Ok(())
+                },
+                || {},
+                |_| {
+                    changed.set(true);
+                    Ok(true)
+                },
+                |_| !changed.get(),
+                || panic!("never paste over another highlight"),
+            )
+            .unwrap();
+            assert_eq!(outcome, DeliveryOutcome::ManualRequired);
+        }
+    }
+
+    #[test]
     fn activation_that_leaves_another_window_focused_never_pastes() {
         let target = FocusTarget {
             window_id: "42".into(),
@@ -922,7 +964,7 @@ mod tests {
             |_| Ok(()),
             || {},
             |_| Ok(true),
-            |target| target.window_id == "7",
+            |target| target.is_some_and(|target| target.window_id == "7"),
             || {
                 pasted.set(true);
                 Ok(true)

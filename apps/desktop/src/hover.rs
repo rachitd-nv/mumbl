@@ -427,7 +427,7 @@ impl MumblApp {
                                 }
                                 let latest = lock(&self.shared.history)
                                     .last()
-                                    .map(|entry| entry.text.clone());
+                                    .map(|entry| entry.text.trim().to_owned());
                                 if ui
                                     .add_enabled(
                                         latest.is_some(),

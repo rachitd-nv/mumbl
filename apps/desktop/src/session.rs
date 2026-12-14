@@ -28,6 +28,27 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Background transcription of the chunks committed during one recording.
 pub(crate) type ChunkPump = thread::JoinHandle<(Result<Vec<SpokenPiece>>, UserConfig)>;
 
+/// A manual copy can hold the clipboard for seconds. Only check a highlight
+/// for replacement after that wait, while both delivery locks are held.
+pub(crate) struct DeliveryGuard<'a> {
+    _clipboard: MutexGuard<'a, ()>,
+    _gate: MutexGuard<'a, ()>,
+    last_deselect_input: &'a AtomicU32,
+}
+
+impl DeliveryGuard<'_> {
+    pub(crate) fn selection_changed(
+        &self,
+        original: &str,
+        input_at_start: u32,
+        read_selection: impl FnOnce() -> Option<String>,
+    ) -> bool {
+        // X11 may still return the same PRIMARY text after a click or typing.
+        read_selection().as_deref() != Some(original)
+            || self.last_deselect_input.load(Ordering::SeqCst) != input_at_start
+    }
+}
+
 pub(crate) struct Delivered {
     window: Option<String>,
     at: Instant,
@@ -647,7 +668,9 @@ impl Shared {
         let keep_on_disk = keep_at_start && lock(&self.config).keep_history;
         let entry = crate::history::HistoryEntry {
             at: crate::history::now_ms(),
-            text: transcript.cleaned.trim().to_owned(),
+            // Copy-last and History must reproduce the delivered text, even
+            // when the entire dictation was a spoken line break.
+            text: transcript.cleaned.clone(),
             raw: transcript.raw.trim().to_owned(),
             app,
             memory_only: !keep_on_disk,
@@ -696,8 +719,12 @@ impl Shared {
         !self.config_load_failed
     }
 
-    pub(crate) fn begin_delivery(&self) -> (MutexGuard<'_, ()>, MutexGuard<'_, ()>) {
-        (lock(&self.clipboard), lock(&self.delivery_gate))
+    pub(crate) fn begin_delivery(&self) -> DeliveryGuard<'_> {
+        DeliveryGuard {
+            _clipboard: lock(&self.clipboard),
+            _gate: lock(&self.delivery_gate),
+            last_deselect_input: &self.last_deselect_input,
+        }
     }
 
     // Hold the reservation until the backend flushes native clipboard output.
@@ -893,6 +920,26 @@ mod tests {
     }
 
     #[test]
+    fn copy_last_preserves_delivery_boundaries_including_a_standalone_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = isolated_shared(dir.path().join("history.jsonl"));
+        shared.update_config(|c| c.keep_history = true).unwrap();
+        for cleaned in ["\n", " next sentence.", "\n- second item", "Heading\n\n"] {
+            let mut result = transcript(1);
+            result.cleaned = cleaned.into();
+            shared.remember(&result, None, true);
+            assert_eq!(shared.last_text().unwrap(), cleaned);
+        }
+        let restarted = Shared::from_files(
+            shared.config_path.clone(),
+            shared.history_path.clone(),
+            None,
+        );
+        assert_eq!(*lock(&restarted.history), *lock(&shared.history));
+        assert!(restarted.last_text().is_err());
+    }
+
+    #[test]
     fn clearing_history_removes_the_copy_last_source() {
         let dir = tempfile::tempdir().unwrap();
         let shared = isolated_shared(dir.path().join("history.jsonl"));
@@ -965,6 +1012,29 @@ mod tests {
         shared.cancel();
         drop(reservation);
         assert!(shared.clipboard.try_lock().is_ok());
+    }
+
+    #[test]
+    fn selection_is_rechecked_under_the_delivery_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = isolated_shared(dir.path().join("history.jsonl"));
+        for (current, input, expected_change) in [
+            (Some("original"), 42, false),
+            (Some("replacement"), 42, true),
+            (None, 42, true),
+            (Some("original"), 43, true), // X11 kept stale PRIMARY text.
+        ] {
+            shared.last_deselect_input.store(42, Ordering::SeqCst);
+            let delivery = shared.begin_delivery();
+            let changed = delivery.selection_changed("original", 42, || {
+                assert!(shared.clipboard.try_lock().is_err());
+                assert!(shared.delivery_gate.try_lock().is_err());
+                shared.last_deselect_input.store(input, Ordering::SeqCst);
+                current.map(str::to_owned)
+            });
+            assert_eq!(changed, expected_change);
+            assert!(shared.clipboard.try_lock().is_err());
+        }
     }
 
     #[test]
