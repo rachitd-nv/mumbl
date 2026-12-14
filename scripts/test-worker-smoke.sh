@@ -7,7 +7,7 @@ case "${1:-parakeet}" in
     parakeet) engine=parakeet; file=parakeet-unified-en-0.6b-Q8_0.gguf ;;
     *) printf 'Usage: %s [whisper|parakeet]\n' "$0" >&2; exit 1 ;;
 esac
-worker="$project_dir/target/release/mumbl-$engine-worker"
+worker="${CARGO_TARGET_DIR:-$project_dir/target}/release/mumbl-$engine-worker"
 model="${XDG_DATA_HOME:-$HOME/.local/share}/mumbl/models/$file"
 test -x "$worker" || { printf 'Build the release worker first.\n' >&2; exit 1; }
 test -f "$model" || { printf 'Install %s first.\n' "$file" >&2; exit 1; }

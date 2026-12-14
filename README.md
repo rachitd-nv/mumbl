@@ -45,7 +45,7 @@ To verify the desktop insertion adapter without recording, focus a disposable te
 
 On GNOME, `mumblctl bind-gnome` creates a Windows-logo key + `T` dictation toggle shortcut and a Windows-logo key + `R` shortcut for `mumblctl transform`, which rewrites the highlighted text with the selected Polish or Prompt Engineer mode. It only changes GNOME settings when explicitly invoked. On KDE, add a global shortcut that runs the absolute path to `mumblctl toggle`.
 
-Run the installer again after `git pull` to update. It restarts a running Mumbl so the new build takes effect immediately.
+Run the installer again after `git pull` to update. If you already have a saved profile, the installer skips model downloads and keeps your selection. You can download or repair models under **Settings → Dictation → Speech model**. The installer restarts a running Mumbl so the new build takes effect immediately.
 
 Both the user-local installer and the Debian package install the same Mumbl launcher icon in scalable SVG and 256-pixel PNG formats. The desktop app also embeds the PNG for its windows.
 
@@ -75,6 +75,7 @@ Open **History** to search or copy recent transcripts. By default, they disappea
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+./scripts/test-install-user.sh
 ./scripts/test-package.sh
 ```
 

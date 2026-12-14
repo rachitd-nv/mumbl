@@ -4,18 +4,22 @@ set -euo pipefail
 project_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$project_dir/Cargo.toml" | head -1)"
 package_root="$project_dir/target/package/mumbl_${version}_amd64"
+deb_target="${CARGO_TARGET_DIR:-$project_dir/target}/deb-build"
+release_dir="$deb_target/release"
 
-# Distributed Parakeet binaries must also run on older x86-64 CPUs.
+# CMake caches the portable CPU flags. Keep both worker builds separate
+# from the native builds used by the local installer.
+CARGO_TARGET_DIR="$deb_target" \
 TRANSCRIBE_CMAKE_ARGS="${TRANSCRIBE_CMAKE_ARGS:+$TRANSCRIBE_CMAKE_ARGS }-DGGML_NATIVE=OFF -DTRANSCRIBE_X86_CONSERVATIVE=ON" \
     "$project_dir/scripts/build-release.sh"
 rm -rf -- "$package_root"
 install -d -m 0755 "$package_root/DEBIAN" "$package_root/usr/bin" "$package_root/usr/share/applications" "$package_root/usr/share/icons/hicolor/scalable/apps" "$package_root/usr/share/icons/hicolor/256x256/apps" "$package_root/usr/share/doc/mumbl" "$package_root/usr/share/mumbl" "$package_root/etc/xdg/autostart"
-install -m 0755 "$project_dir/target/release/mumbl" "$package_root/usr/bin/mumbl"
-install -m 0755 "$project_dir/target/release/mumblctl" "$package_root/usr/bin/mumblctl"
+install -m 0755 "$release_dir/mumbl" "$package_root/usr/bin/mumbl"
+install -m 0755 "$release_dir/mumblctl" "$package_root/usr/bin/mumblctl"
 for worker in mumbl-whisper-worker mumbl-parakeet-worker; do
-    install -m 0755 "$project_dir/target/release/$worker" "$package_root/usr/bin/$worker"
-    if [ -f "$project_dir/target/release/$worker-gpu" ]; then
-        install -m 0755 "$project_dir/target/release/$worker-gpu" "$package_root/usr/bin/$worker-gpu"
+    install -m 0755 "$release_dir/$worker" "$package_root/usr/bin/$worker"
+    if [ -f "$release_dir/$worker-gpu" ]; then
+        install -m 0755 "$release_dir/$worker-gpu" "$package_root/usr/bin/$worker-gpu"
     fi
 done
 sed 's|@EXEC@|/usr/bin/mumblctl|g' "$project_dir/packaging/io.mumbl.Mumbl.desktop.in" > "$package_root/usr/share/applications/io.mumbl.Mumbl.desktop"

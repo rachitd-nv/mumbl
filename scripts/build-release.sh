@@ -3,10 +3,11 @@ set -euo pipefail
 
 project_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 manifest="$project_dir/Cargo.toml"
-release_dir="$project_dir/target/release"
-accelerated_target="$project_dir/target/accelerated"
+target_dir="${CARGO_TARGET_DIR:-$project_dir/target}"
+release_dir="$target_dir/release"
+accelerated_target="$target_dir/accelerated"
 
-cargo build --locked --release --workspace --manifest-path "$manifest"
+cargo build --locked --release --workspace --manifest-path "$manifest" --target-dir "$target_dir"
 
 # An upgrade must not leave a GPU worker from an earlier build installed.
 rm -f -- "$release_dir/mumbl-whisper-worker-gpu" "$release_dir/mumbl-parakeet-worker-gpu"
@@ -15,7 +16,7 @@ build_accelerated_workers() {
     local backend="$1" worker
     # A missing native dependency for one engine must not disable the other.
     for worker in mumbl-whisper-worker mumbl-parakeet-worker; do
-        if CARGO_TARGET_DIR="$accelerated_target" cargo build --locked --release \
+        if cargo build --locked --release --target-dir "$accelerated_target" \
             --package "$worker" --features "$backend" --manifest-path "$manifest"; then
             cp -- "$accelerated_target/release/$worker" "$release_dir/$worker-gpu"
         else

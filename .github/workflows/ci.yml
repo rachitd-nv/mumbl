@@ -14,7 +14,8 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
-      - run: bash -n scripts/*.sh
+      - run: for script in scripts/*.sh; do bash -n "$script"; done
+      - run: ./scripts/test-install-user.sh
       - run: ./scripts/test-package.sh
 
   settings-visuals:
