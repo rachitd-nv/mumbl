@@ -394,12 +394,10 @@ fn copy_with_command(command: &str, text: &str) -> Result<()> {
     }
 }
 
+/// Pastes into whatever window is focused, with no target to check. Only for
+/// `mumblctl test-insert`, where the user focuses the field by hand.
 pub fn deliver_text(text: &str) -> Result<DeliveryOutcome> {
-    deliver_text_to(text, None)
-}
-
-pub fn deliver_text_to(text: &str, target: Option<&FocusTarget>) -> Result<DeliveryOutcome> {
-    deliver_text_to_checked(text, target, || true)
+    deliver(text, None, false, || true, || true)
 }
 
 /// Whether the target is a terminal that pastes the clipboard with
@@ -469,6 +467,8 @@ fn x11_paste_keys(terminal: bool, text: &str) -> Option<&'static str> {
 }
 
 /// The caller checks its session before clipboard and keyboard side effects.
+/// On X11 a missing target means the window lookup failed, so the text is only
+/// copied: pasting blind could land in whatever window is active by then.
 pub fn deliver_text_to_checked(
     text: &str,
     target: Option<&FocusTarget>,
@@ -482,6 +482,16 @@ pub fn deliver_text_to_checked(
 pub fn deliver_text_with_paste_check(
     text: &str,
     target: Option<&FocusTarget>,
+    is_current: impl Fn() -> bool,
+    can_paste: impl FnOnce() -> bool,
+) -> Result<DeliveryOutcome> {
+    deliver(text, target, true, is_current, can_paste)
+}
+
+fn deliver(
+    text: &str,
+    target: Option<&FocusTarget>,
+    targeted: bool,
     is_current: impl Fn() -> bool,
     can_paste: impl FnOnce() -> bool,
 ) -> Result<DeliveryOutcome> {
@@ -500,6 +510,7 @@ pub fn deliver_text_with_paste_check(
         text,
         // A copy-only result leaves focus where the user put it.
         if x11 && keys.is_some() { target } else { None },
+        targeted && x11 && keys.is_some(),
         is_current,
         copy_text,
         || thread::sleep(Duration::from_millis(80)),
@@ -567,6 +578,7 @@ fn wait_for_status(mut child: std::process::Child, deadline: Instant) -> Result<
 fn deliver_with_steps(
     text: &str,
     target: Option<&FocusTarget>,
+    target_required: bool,
     is_current: impl Fn() -> bool,
     copy: impl FnOnce(&str) -> Result<()>,
     settle: impl FnOnce(),
@@ -590,6 +602,9 @@ fn deliver_with_steps(
             DeliveryOutcome::Cancelled
         })
     };
+    if target_required && target.is_none() {
+        return manual();
+    }
     if let Some(target) = target
         && !activate(target)?
     {
@@ -848,6 +863,7 @@ mod tests {
             let outcome = deliver_with_steps(
                 "private text",
                 Some(&target),
+                true,
                 || {
                     let previous = checks.get();
                     checks.set(previous + 1);
@@ -893,6 +909,7 @@ mod tests {
         let outcome = deliver_with_steps(
             "text",
             Some(&target),
+            true,
             || true,
             |_| Ok(()),
             || {},
@@ -910,6 +927,7 @@ mod tests {
         let outcome = deliver_with_steps(
             "text",
             None,
+            false,
             || true,
             |_| Ok(()),
             || {},
@@ -919,6 +937,48 @@ mod tests {
         )
         .unwrap();
         assert_eq!(outcome, DeliveryOutcome::ManualRequired);
+    }
+
+    #[test]
+    fn x11_paste_without_a_known_target_only_copies() {
+        // focused_window() returns None when the xdotool lookup fails or is empty.
+        let deliver = |target: Option<&FocusTarget>, target_required| {
+            let copies = Cell::new(0);
+            let pasted = Cell::new(false);
+            let outcome = deliver_with_steps(
+                "text",
+                target,
+                target_required,
+                || true,
+                |_| {
+                    copies.set(copies.get() + 1);
+                    Ok(())
+                },
+                || {},
+                |_| Ok(true),
+                |_| true,
+                || {
+                    pasted.set(true);
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            (outcome, copies.get(), pasted.get())
+        };
+        assert_eq!(
+            deliver(None, true),
+            (DeliveryOutcome::ManualRequired, 1, false)
+        );
+        let target = FocusTarget {
+            window_id: "42".into(),
+            app_name: None,
+        };
+        assert_eq!(
+            deliver(Some(&target), true),
+            (DeliveryOutcome::Attempted, 1, true)
+        );
+        // mumblctl test-insert pastes into whatever the user focused.
+        assert_eq!(deliver(None, false), (DeliveryOutcome::Attempted, 1, true));
     }
 
     #[test]
@@ -932,6 +992,7 @@ mod tests {
             let outcome = deliver_with_steps(
                 "rewrite",
                 destination,
+                false,
                 || true,
                 |_| {
                     changed.set(destination.is_none());
@@ -960,6 +1021,7 @@ mod tests {
         let outcome = deliver_with_steps(
             "text",
             Some(&target),
+            true,
             || true,
             |_| Ok(()),
             || {},
