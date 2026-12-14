@@ -550,29 +550,24 @@ impl Shared {
         app: Option<String>,
         keep_at_start: bool,
     ) {
+        let mut history = lock(&self.history);
+        let keep_on_disk = keep_at_start && lock(&self.config).keep_history;
         let entry = crate::history::HistoryEntry {
             at: crate::history::now_ms(),
             text: transcript.cleaned.trim().to_owned(),
             raw: transcript.raw.trim().to_owned(),
             app,
+            memory_only: !keep_on_disk,
         };
-        let mut history = lock(&self.history);
         history.push(entry.clone());
         let trimmed = history.len() > crate::history::MAX_ENTRIES;
         if trimmed {
             let excess = history.len() - crate::history::MAX_ENTRIES;
             history.drain(..excess);
         }
-        if keep_at_start && lock(&self.config).keep_history {
-            // Trim from the file, not memory: memory also holds entries
-            // dictated while history was off, which must never reach disk.
+        if keep_on_disk {
             let saved = if trimmed {
-                crate::history::read_from(&self.history_path).and_then(|mut kept| {
-                    kept.push(entry);
-                    let excess = kept.len().saturating_sub(crate::history::MAX_ENTRIES);
-                    kept.drain(..excess);
-                    crate::history::rewrite_to(&self.history_path, &kept)
-                })
+                crate::history::rewrite_to(&self.history_path, &history)
             } else {
                 crate::history::append_to(&self.history_path, &entry)
             };
@@ -738,33 +733,33 @@ mod tests {
     }
 
     #[test]
-    fn history_trim_never_saves_entries_remembered_while_off() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("history.jsonl");
-        let shared = isolated_shared(path.clone());
+    fn trimming_history_keeps_opted_out_transcripts_in_memory_only() {
+        use crate::history::{HistoryEntry, MAX_ENTRIES};
 
-        shared.remember(&transcript(1), None, false);
-        shared.remember(&transcript(2), None, false);
-        lock(&shared.config).keep_history = true;
-        // 2 + 499 entries pushes memory one past the cap, forcing a trim.
-        for id in 3..=crate::history::MAX_ENTRIES as u64 + 1 {
-            shared.remember(&transcript(id), None, true);
+        for (keep_at_start, keep_at_completion) in [(false, false), (false, true), (true, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("history.jsonl");
+            let shared = isolated_shared(path.clone());
+            lock(&shared.config).keep_history = keep_at_completion;
+            shared.remember(&transcript(1), None, keep_at_start);
+            shared.remember(&transcript(2), None, keep_at_start);
+
+            lock(&shared.config).keep_history = true;
+            for id in 3..=MAX_ENTRIES as u64 + 1 {
+                shared.remember(&transcript(id), None, true);
+            }
+
+            let history = lock(&shared.history);
+            assert_eq!(history.len(), MAX_ENTRIES);
+            assert_eq!(history[0].text, "clean 2");
+            let saved: Vec<HistoryEntry> = fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(saved.len(), MAX_ENTRIES - 1);
+            assert_eq!(saved, history[1..]);
         }
-        let saved = crate::history::load_from(&path);
-        assert_eq!(saved.len(), crate::history::MAX_ENTRIES - 1);
-        assert_eq!(saved[0].text, "clean 3");
-        assert!(
-            saved
-                .iter()
-                .all(|entry| entry.text != "clean 1" && entry.text != "clean 2")
-        );
-
-        // Past the cap the file itself, not only what loads, holds 500 lines.
-        shared.remember(&transcript(502), None, true);
-        shared.remember(&transcript(503), None, true);
-        let raw = fs::read_to_string(&path).unwrap();
-        assert_eq!(raw.lines().count(), crate::history::MAX_ENTRIES);
-        assert!(raw.lines().next().unwrap().contains("clean 4"));
     }
 
     #[test]

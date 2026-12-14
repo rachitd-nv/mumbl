@@ -24,6 +24,9 @@ pub(crate) struct HistoryEntry {
     /// Application the text was dictated into, when known.
     #[serde(default)]
     pub(crate) app: Option<String>,
+    /// True when Keep transcripts was off at start or completion. Saved entries default to false.
+    #[serde(skip)]
+    pub(crate) memory_only: bool,
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -71,11 +74,11 @@ pub(crate) fn append_to(path: &Path, entry: &HistoryEntry) -> Result<()> {
     Ok(())
 }
 
-/// Replace the file with `entries`, used after trimming old ones.
+/// Rewrite the saved entries after trimming the in-memory history.
 pub(crate) fn rewrite_to(path: &Path, entries: &[HistoryEntry]) -> Result<()> {
     let temporary = path.with_extension("jsonl.tmp");
     let mut file = open(false, &temporary)?;
-    for entry in entries {
+    for entry in entries.iter().filter(|entry| !entry.memory_only) {
         writeln!(file, "{}", serde_json::to_string(entry)?)?;
     }
     drop(file);
@@ -155,7 +158,9 @@ mod tests {
         let entry: HistoryEntry = serde_json::from_str(r#"{"at":1,"text":"hi"}"#).unwrap();
         assert_eq!(entry.raw, "");
         assert!(entry.app.is_none());
+        assert!(!entry.memory_only);
         let encoded = serde_json::to_string(&entry).unwrap();
+        assert!(!encoded.contains("memory_only"));
         assert_eq!(
             serde_json::from_str::<HistoryEntry>(&encoded).unwrap(),
             entry
@@ -174,6 +179,7 @@ mod tests {
             text: format!("entry {at}"),
             raw: String::new(),
             app: None,
+            memory_only: false,
         };
         append_to(&path, &entry(1)).unwrap();
         append_to(&path, &entry(2)).unwrap();
