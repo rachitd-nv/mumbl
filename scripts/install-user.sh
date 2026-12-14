@@ -71,12 +71,17 @@ rustup toolchain install 1.95.0 --no-update --profile minimal --component clippy
 install -d -m 0755 "$bin_dir" "$applications_dir" "$scalable_icons_dir" "$raster_icons_dir" "$autostart_dir" "$setup_dir"
 install -m 0755 "$project_dir/target/release/mumbl" "$bin_dir/mumbl"
 install -m 0755 "$project_dir/target/release/mumblctl" "$bin_dir/mumblctl"
-install -m 0755 "$project_dir/target/release/mumbl-whisper-worker" "$bin_dir/mumbl-whisper-worker"
-if [ -f "$project_dir/target/release/mumbl-whisper-worker-gpu" ]; then
-    install -m 0755 "$project_dir/target/release/mumbl-whisper-worker-gpu" "$bin_dir/mumbl-whisper-worker-gpu"
-else
-    rm -f -- "$bin_dir/mumbl-whisper-worker-gpu"
-fi
+notices="${XDG_DATA_HOME:-$HOME/.local/share}/mumbl/transcribe-cpp"
+install -d -m 0755 "$notices"
+install -m 0644 "$project_dir/packaging/transcribe-cpp/"{LICENSE,THIRD-PARTY-LICENSES.md} "$notices/"
+for worker in mumbl-whisper-worker mumbl-parakeet-worker; do
+    install -m 0755 "$project_dir/target/release/$worker" "$bin_dir/$worker"
+    if [ -f "$project_dir/target/release/$worker-gpu" ]; then
+        install -m 0755 "$project_dir/target/release/$worker-gpu" "$bin_dir/$worker-gpu"
+    else
+        rm -f -- "$bin_dir/$worker-gpu"
+    fi
+done
 
 sed "s|@EXEC@|$bin_dir/mumblctl|g" "$project_dir/packaging/io.mumbl.Mumbl.desktop.in" > "$applications_dir/io.mumbl.Mumbl.desktop"
 chmod 0644 "$applications_dir/io.mumbl.Mumbl.desktop"

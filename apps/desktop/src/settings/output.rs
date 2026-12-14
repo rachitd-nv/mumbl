@@ -110,7 +110,24 @@ impl MumblApp {
             if response.lost_focus() {
                 self.flush_vocabulary();
             }
-            let mut context = lock(&self.shared.config).screen_context;
+            let (mut context, parakeet) = {
+                let config = lock(&self.shared.config);
+                (
+                    config.screen_context,
+                    config.model == mumbl_asr::PARAKEET_MODEL,
+                )
+            };
+            if parakeet {
+                ui.add_enabled_ui(false, |ui| {
+                    switch_row(
+                        ui,
+                        "Use screen context",
+                        "Available with Whisper. Parakeet uses your vocabulary only.",
+                        &mut false,
+                    );
+                });
+                return;
+            }
             if switch_row(
                 ui,
                 "Use screen context",

@@ -193,6 +193,13 @@ impl SettingsCache {
         if !shared.model_installing.load(Ordering::SeqCst)
             && let Some(name) = self.target.take()
         {
+            // Switching between English-only and multilingual models can
+            // move the selected model from More models to the comparison.
+            let config = lock(&shared.config);
+            if self.more_models && config.model == name && model::selection_is_featured(&config) {
+                self.more_models = false;
+            }
+            drop(config);
             self.models.snapshot.sizes.remove(name);
             self.refresh_models();
         }

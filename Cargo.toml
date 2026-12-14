@@ -8,6 +8,7 @@ members = [
   "crates/mumbl-asr",
   "tools/mumblctl",
   "workers/whisper",
+  "workers/parakeet",
 ]
 
 [workspace.package]

@@ -1,6 +1,6 @@
 # Mumbl
 
-Mumbl is an offline-first voice dictation application for GNOME and KDE. A tiny dash rests at the bottom of the screen, expands into a live microphone waveform while you hold it with the mouse or hold **Windows-logo key + Ctrl**, shows a compact processing animation after release, and collapses after delivery. Linux calls the Windows-logo key `Super`. Wayland needs an optional keyboard-access setup for this chord. Speech recognition runs locally with Whisper after the initial model download.
+Mumbl is an offline-first voice dictation application for GNOME and KDE. A tiny dash rests at the bottom of the screen, expands into a live microphone waveform while you hold it with the mouse or hold **Windows-logo key + Ctrl**, shows a compact processing animation after release, and collapses after delivery. Linux calls the Windows-logo key `Super`. Wayland needs an optional keyboard-access setup for this chord. Speech recognition runs locally with Whisper or Parakeet after the initial model download.
 
 ## Current support
 
@@ -53,7 +53,7 @@ Finished phrases are recognised during natural pauses while you are still speaki
 
 The app stores settings under `$XDG_CONFIG_HOME/mumbl`, models under `$XDG_DATA_HOME/mumbl/models`, and its control socket and temporary audio under `$XDG_RUNTIME_DIR/mumbl`. When `XDG_RUNTIME_DIR` is unset, Mumbl uses `mumbl-<uid>/mumbl` under the temporary directory (normally `/tmp`). Both fallback directories must be real directories owned by your user. Mumbl sets their permissions to `0700` and creates each recording with mode `0600`.
 
-Mumbl removes the temporary file's directory entry before recording starts. The local Whisper worker reads the audio through `/proc/<pid>/fd`. If Mumbl exits unexpectedly, Linux stops `parec` and releases the audio when the last file handle closes.
+Mumbl removes the temporary file's directory entry before recording starts. The local speech worker reads the audio through `/proc/<pid>/fd`. If Mumbl exits unexpectedly, Linux stops `parec` and releases the audio when the last file handle closes.
 
 Open **History** to search or copy recent transcripts. By default, they disappear when you quit. **Keep transcripts after quitting** saves up to 500 entries in `$XDG_DATA_HOME/mumbl/history.jsonl` (readable only by you). A recording qualifies only if history is enabled when it starts and when it finishes. Turning this off clears History, including saved copies. Audio snippets have a separate setting under **Audio**.
 
@@ -61,7 +61,7 @@ Open **History** to search or copy recent transcripts. By default, they disappea
 
 - One active recording; it stops automatically at 120 seconds and what you said is still transcribed.
 - Selectable microphone with live recording-level feedback.
-- Compare three multilingual Whisper models in Settings. Turbo Q5 is the default. Turbo favors speed and Large v3 favors accuracy. **More models** offers Tiny, Base, Small and Medium for English.
+- Compare three models under **Dictation → Speech model**. Whisper Turbo Q5 is the default. [Parakeet Unified English](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf) (731 MB) runs locally with [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp). Choose **Download** in Settings or run `mumblctl install-model parakeet` and choose **Use**. Five more options are available under **More models**.
 - Ordered literal phrase replacements while retaining the raw transcript.
 - Cancellation invalidates the session so late worker results cannot paste.
 - The raw transcript is retained in memory separately from cleaned text.
@@ -78,6 +78,10 @@ cargo test --workspace
 ./scripts/test-package.sh
 ```
 
-With the default model installed and `espeak` available, `./scripts/test-worker-smoke.sh` also checks the real release worker and model through its IPC protocol. Desktop paste and shortcut certification still requires the sessions listed in [the compatibility record](docs/compatibility.md).
+With `espeak` and the corresponding models installed, run `./scripts/test-worker-smoke.sh` for Whisper and `./scripts/test-worker-smoke.sh parakeet` for Parakeet.
+
+Release builds always include both CPU workers. Each engine can also build a separate GPU worker. Parakeet CUDA builds target the build machine’s GPU and require the matching CUDA Toolkit, cuBLAS and NVML development headers. The default backend tries the GPU worker when `nvidia-smi -L` succeeds and falls back to CPU if startup fails. Parakeet tests its GPU with one second of silence before reporting readiness. In automatic mode it also retries a failed GPU transcription on the CPU. Set `MUMBL_ASR_BACKEND=vulkan` to request an installed Vulkan worker on a non-NVIDIA system.
+
+Desktop paste and shortcut certification still requires the sessions listed in [the compatibility record](docs/compatibility.md).
 
 See [the build plan](docs/build-plan.md), [architecture audit](docs/linux-dictation-audit.md), and [compatibility record](docs/compatibility.md).

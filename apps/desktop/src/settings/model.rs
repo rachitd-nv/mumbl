@@ -1,6 +1,34 @@
 use super::*;
 use egui::{Align, Layout, Rect, RichText, Sense, Stroke, Ui, UiBuilder, vec2};
-use mumbl_asr::{MODEL_PROFILES, ModelProfile};
+use mumbl_asr::{MODEL_PROFILES, ModelProfile, PARAKEET_MODEL, english_only};
+
+// Keep three columns at every window size. For a specific non-English
+// language, show multilingual Turbo in Parakeet's place.
+fn for_english(config: &UserConfig) -> bool {
+    english_only(&config.model) || config.language.as_deref().is_none_or(|code| code == "en")
+}
+
+fn featured(profile: &ModelProfile, english: bool) -> bool {
+    match profile.name {
+        PARAKEET_MODEL => english,
+        "large-v3-turbo" => !english,
+        _ => profile.multilingual,
+    }
+}
+
+pub(super) fn selection_is_featured(config: &UserConfig) -> bool {
+    MODEL_PROFILES
+        .iter()
+        .any(|p| p.name == config.model && featured(p, for_english(config)))
+}
+
+fn languages(profile: &ModelProfile) -> &'static str {
+    if profile.multilingual {
+        "Multilingual"
+    } else {
+        "English only"
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Action {
@@ -24,7 +52,10 @@ impl MumblApp {
         let pad = if screen.width() < 720. { 14 } else { 22 };
         let width = (screen.width() - 32.).min(806.) - 2. * (pad as f32 + 1.);
         let busy = phase_busy(phase);
-        let model = lock(&self.shared.config).model.clone();
+        let (model, english) = {
+            let config = lock(&self.shared.config);
+            (config.model.clone(), for_english(&config))
+        };
         let more = self.settings_cache.more_models;
         let dialog = egui::Modal::new(egui::Id::new("speech-models"))
             .backdrop_color(egui::Color32::from_black_alpha(155))
@@ -59,10 +90,10 @@ impl MumblApp {
                             ui.add_space(12.);
                         }
                         if more {
-                            self.english_models(ui, &model, busy);
+                            self.more_models(ui, &model, busy, english);
                         } else {
-                            self.compare_models(ui, &model, busy);
-                            self.more_models_link(ui, &model);
+                            self.compare_models(ui, &model, busy, english);
+                            self.more_models_link(ui, &model, english);
                         }
                         shell::follow_keyboard_focus(ui);
                     });
@@ -102,7 +133,7 @@ impl MumblApp {
                 if icon_button(ui, Icon::Back, "Back to comparison").clicked() {
                     self.settings_cache.more_models = false;
                 }
-                ui.label(heading("English-only models"));
+                ui.label(heading("More models"));
             } else {
                 ui.label(heading("Speech model for"));
                 egui::Frame::new()
@@ -110,7 +141,7 @@ impl MumblApp {
                     .corner_radius(6)
                     .inner_margin(egui::Margin::symmetric(4, 0))
                     .show(ui, |ui| {
-                        self.language_picker(ui, model.ends_with(".en"), "Any language")
+                        self.language_picker(ui, english_only(model), "Any language")
                     });
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -131,8 +162,8 @@ impl MumblApp {
         .inner
     }
 
-    fn compare_models(&mut self, ui: &mut Ui, model: &str, busy: bool) {
-        let profiles = MODEL_PROFILES.iter().filter(|p| p.multilingual);
+    fn compare_models(&mut self, ui: &mut Ui, model: &str, busy: bool, english: bool) {
+        let profiles = MODEL_PROFILES.iter().filter(|p| featured(p, english));
         let area = ui.available_rect_before_wrap();
         let stub = (area.width() * 0.20).clamp(108., 156.);
         let column = (area.width() - stub) / profiles.clone().count() as f32;
@@ -166,7 +197,7 @@ impl MumblApp {
         }
 
         let height = 40.;
-        let rows = ["Best for", "Model size", "Hardware"];
+        let rows = ["Best for", "Languages", "Model size", "Hardware"];
         for (index, label) in rows.iter().enumerate() {
             let y = top + index as f32 * height;
             ui.painter()
@@ -189,6 +220,7 @@ impl MumblApp {
         for (i, profile) in profiles.enumerate() {
             let (priority, hardware) = match profile.name {
                 mumbl_asr::DEFAULT_MODEL => ("Everyday use", "CPU or GPU"),
+                PARAKEET_MODEL => ("Speed", "CPU or GPU"),
                 "large-v3-turbo" => ("Speed", "GPU preferred"),
                 _ => ("Accuracy", "GPU preferred"),
             };
@@ -202,7 +234,12 @@ impl MumblApp {
                 ui.painter()
                     .set(background, egui::Shape::rect_filled(rect, 8, theme::FIELD));
             }
-            let values = [priority, profile.approximate_size, hardware];
+            let values = [
+                priority,
+                languages(profile),
+                profile.approximate_size,
+                hardware,
+            ];
             for (r, value) in values.iter().enumerate() {
                 let rect = Rect::from_min_size(
                     egui::pos2(x(i) + inset, top + r as f32 * height),
@@ -237,8 +274,8 @@ impl MumblApp {
         ));
     }
 
-    fn more_models_link(&mut self, ui: &mut Ui, model: &str) {
-        let mut extra = MODEL_PROFILES.iter().filter(|p| !p.multilingual);
+    fn more_models_link(&mut self, ui: &mut Ui, model: &str, english: bool) {
+        let mut extra = MODEL_PROFILES.iter().filter(|p| !featured(p, english));
         let label = format!("{} more models", extra.clone().count());
         let hint = match extra.find(|p| p.name == model) {
             Some(p) if self.shared.model_load_failed.load(Ordering::SeqCst) => {
@@ -250,7 +287,7 @@ impl MumblApp {
             {
                 RichText::new(format!("{} in use", p.label)).color(theme::ACCENT_TEXT)
             }
-            _ => muted("English only"),
+            _ => muted(""),
         };
         ui.add_space(6.);
         let (rect, link) = ui.allocate_exact_size(vec2(ui.available_width(), 38.), Sense::click());
@@ -279,8 +316,8 @@ impl MumblApp {
         }
     }
 
-    fn english_models(&mut self, ui: &mut Ui, model: &str, busy: bool) {
-        let extra = MODEL_PROFILES.iter().filter(|p| !p.multilingual);
+    fn more_models(&mut self, ui: &mut Ui, model: &str, busy: bool, english: bool) {
+        let extra = MODEL_PROFILES.iter().filter(|p| !featured(p, english));
         for profile in extra {
             let state = self
                 .settings_cache
@@ -292,10 +329,14 @@ impl MumblApp {
                 y,
                 Stroke::new(1., theme::CARD_STROKE),
             );
+            let languages = languages(profile);
             let detail = if matches!(state, Availability::Installed | Availability::Selected) {
-                format!("{} · {}", profile.approximate_size, profile.description)
+                format!(
+                    "{languages} · {} · {}",
+                    profile.approximate_size, profile.description
+                )
             } else {
-                profile.description.to_string()
+                format!("{languages} · {}", profile.description)
             };
             control_row(ui, profile.label, &detail, 144., |ui| {
                 self.model_actions(ui, profile, state, busy);
@@ -424,7 +465,7 @@ impl MumblApp {
     }
 
     pub(super) fn language_row(&self, ui: &mut egui::Ui) {
-        let english = lock(&self.shared.config).model.ends_with(".en");
+        let english = english_only(&lock(&self.shared.config).model);
         let description = if english {
             "This model recognises English only."
         } else {

@@ -130,7 +130,7 @@ impl Shared {
     }
 
     fn from_files(config_path: PathBuf, history_path: PathBuf, snippet: Option<PathBuf>) -> Self {
-        let (config, failure) = match load_config(&config_path) {
+        let (mut config, failure) = match load_config(&config_path) {
             Ok(config) => (config, None),
             Err(error) => (
                 UserConfig {
@@ -143,6 +143,9 @@ impl Shared {
                 )),
             ),
         };
+        if config.model == "parakeet" {
+            config.model = mumbl_asr::PARAKEET_MODEL.into();
+        }
         let history = if config.keep_history {
             crate::history::load_from(&history_path)
         } else {
@@ -271,9 +274,6 @@ impl Shared {
         }
     }
 
-    /// Transcribes chunks as the segmenter commits them, in order, while the
-    /// recording is still running. Returns once the channel closes, i.e. after
-    /// the tail chunk that follows stop or cancel.
     /// Window title and highlighted text, bounded so they cannot crowd out
     /// vocabulary in the prompt.
     fn screen_context(&self) -> Option<String> {
@@ -291,6 +291,7 @@ impl Shared {
         (!parts.is_empty()).then(|| parts.join(". "))
     }
 
+    /// Transcribe each chunk in order, through the tail after stop or cancel.
     pub(crate) fn pump_chunks(
         self: &Arc<Self>,
         id: u64,
@@ -302,14 +303,15 @@ impl Shared {
         if !model.is_file() {
             bail!("model '{}' is not installed", config.model)
         }
-        let language = if config.model.ends_with(".en") {
+        let language = if mumbl_asr::english_only(&config.model) {
             Some("en".to_owned())
         } else {
             config.language.clone()
         };
-        // Read once, off the recording path, before the first chunk is sent.
-        let screen_context = config
-            .screen_context
+        // Parakeet accepts a vocabulary but has no text prompt. Avoid reading a
+        // window title or selection when the active model cannot use it.
+        let use_prompt = config.model != mumbl_asr::PARAKEET_MODEL;
+        let screen_context = (use_prompt && config.screen_context)
             .then(|| self.screen_context())
             .flatten();
         let mut pieces: Vec<SpokenPiece> = Vec::new();
@@ -317,7 +319,6 @@ impl Shared {
             if lock(&self.machine).id() != id {
                 bail!("session was cancelled")
             }
-            let committed = mumbl_core::join_pieces(&pieces);
             let request = WorkerRequest {
                 id,
                 audio_path: audio_path.to_owned(),
@@ -325,7 +326,9 @@ impl Shared {
                 chunk: Some(chunk.index),
                 byte_offset: Some(chunk.byte_offset),
                 byte_length: Some(chunk.byte_length),
-                initial_prompt: (!committed.is_empty()).then_some(committed),
+                initial_prompt: use_prompt
+                    .then(|| mumbl_core::join_pieces(&pieces))
+                    .filter(|text| !text.is_empty()),
                 clean_style_bias: false,
                 vocabulary: config.vocabulary.clone(),
                 screen_context: screen_context.clone(),
@@ -351,8 +354,12 @@ impl Shared {
         if !is_current() {
             bail!("session was cancelled");
         }
-        let start_worker = || {
-            let result = WorkerClient::spawn_preferred(model);
+        let start_worker = |retry| {
+            let result = if retry {
+                WorkerClient::spawn_for_retry(model)
+            } else {
+                WorkerClient::spawn_preferred(model)
+            };
             self.model_load_failed
                 .store(result.is_err(), Ordering::SeqCst);
             result
@@ -362,7 +369,7 @@ impl Shared {
         }
         let (_, worker) = match worker_guard.as_mut() {
             Some(worker) => worker,
-            None => worker_guard.insert((model.to_owned(), start_worker()?)),
+            None => worker_guard.insert((model.to_owned(), start_worker(false)?)),
         };
         match worker.transcribe_checked(request, is_current) {
             Ok(text) => Ok(text),
@@ -371,7 +378,7 @@ impl Shared {
                 if !is_current() {
                     return Err(first);
                 }
-                let mut replacement = start_worker()?;
+                let mut replacement = start_worker(true)?;
                 let retry = replacement
                     .transcribe_checked(request, is_current)
                     .with_context(|| format!("inference retry after: {first:#}"))?;
@@ -1255,7 +1262,7 @@ mod tests {
     }
 }
 
-/// Whisper returned an empty transcript; treated like a too-short recording.
+/// The speech model returned an empty transcript; treated like a too-short recording.
 #[derive(Debug)]
 pub(crate) struct NoSpeechDetected;
 

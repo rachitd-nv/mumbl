@@ -2,12 +2,12 @@
 
 ## Completed in 0.5.3
 
-- Automatic GPU-worker selection in accelerator builds, with Flash Attention and a CPU fallback. The package contains both workers; this development session currently reports CUDA runtime error 999, so startup correctly selects CPU inference.
+- CPU workers for Whisper and Parakeet, with independently built GPU workers and automatic fallback to CPU if the preferred GPU worker cannot start.
 - Worker startup handshake so a failed accelerator transparently falls back before dictation begins.
 - Mouse push-to-talk on the idle dash and a separate opaque Settings window opened from right-click, `mumblctl show`, or the application launcher.
 
-- Whisper `large-v3-turbo-q5_0` default (Whisper Turbo Q5, recommended in Settings) with beam-search decoding and an eight-thread inference worker.
-- Three multilingual Whisper models in the comparison view and four English-only profiles under **More models**, with verified background downloads, worker reload and removal of unused models.
+- Whisper `large-v3-turbo-q5_0` default (Whisper Turbo Q5, recommended in Settings) with greedy decoding.
+- Three featured options by language and five under **More models**. Parakeet Unified English uses a pinned Q8_0 GGUF model, local vocabulary, Silero speech detection and the same recording chunks as Whisper.
 - Human-readable microphone descriptions and explicit display of the system-default device.
 
 - Native Rust desktop application for X11 and Wayland-capable environments.
@@ -18,8 +18,8 @@
 - Focus-target capture at recording start and target restoration before automatic paste.
 - Sentence capitalization, terminal punctuation, and pause-derived paragraph breaks.
 - Offline microphone capture at 16 kHz mono through PulseAudio/PipeWire compatibility.
-- Persistent, isolated whisper.cpp inference worker with one retry after worker failure.
-- Integrity-checked and atomically installed Whisper models.
+- Persistent, isolated whisper.cpp and transcribe.cpp workers using a shared protocol, with one retry after a worker failure.
+- Integrity-checked and atomically installed speech models.
 - Session state machine, one-recording rule, 120-second bound, cancellation invalidation, and late-result suppression.
 - Microphone selection and live input-level feedback.
 - Raw/clean transcript separation and ordered literal phrase replacements.

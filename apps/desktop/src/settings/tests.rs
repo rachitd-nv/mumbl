@@ -305,6 +305,7 @@ fn render_settings() {
     let mut models = fixture(SettingsPage::AllModels, "Studio microphone");
     for (name, bytes) in [
         ("tiny.en", 77_704_715),
+        (mumbl_asr::PARAKEET_MODEL, 731_357_568),
         ("large-v3", 3_095_033_483),
         ("large-v3-turbo", 1_624_555_275),
     ] {
@@ -314,7 +315,7 @@ fn render_settings() {
             .sizes
             .insert(name.into(), Some(bytes));
     }
-    lock(&models.shared.config).model = "large-v3-turbo".to_owned();
+    lock(&models.shared.config).model = mumbl_asr::PARAKEET_MODEL.into();
     lock(&models.shared.config).language = Some("en".to_owned());
     capture(
         &mut models,
@@ -322,6 +323,10 @@ fn render_settings() {
         [1080, 720],
         SessionPhase::Idle,
     );
+    lock(&models.shared.config).language = Some("fr".into());
+    lock(&models.shared.config).model = "large-v3-turbo".into();
+    capture(&mut models, "Multilingual", DEFAULT, SessionPhase::Idle);
+    lock(&models.shared.config).language = None;
     models.settings_cache.more_models = true;
     capture(&mut models, "More models", DEFAULT, SessionPhase::Idle);
     lock(&models.shared.config).model = "tiny.en".to_owned();
@@ -459,32 +464,84 @@ fn key(app: &mut MumblApp, ctx: &egui::Context, key: egui::Key) -> egui::FullOut
 }
 
 #[test]
-fn model_comparison_separates_the_four_english_choices() {
+fn model_comparison_features_parakeet_and_keeps_every_whisper_choice() {
     let mut app = fixture(SettingsPage::AllModels, "Studio");
     let (ctx, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
-    let more = label(&out, "4 more models");
+    let more = label(&out, "5 more models");
     let profiles = mumbl_asr::MODEL_PROFILES;
-    assert_eq!(profiles.iter().filter(|p| p.multilingual).count(), 3);
+    let featured = ["Whisper Turbo Q5", "Parakeet Unified", "Whisper Large v3"];
     for p in profiles {
-        assert_eq!(labels(&out).any(|(s, _)| s == p.label), p.multilingual);
+        assert_eq!(
+            labels(&out).any(|(s, _)| s == p.label),
+            featured.contains(&p.label),
+            "{}",
+            p.label
+        );
     }
-    label(&out, "Download 1.6 GB");
+    label(&out, "Download 731 MB");
+    label(&out, "English only");
     label(&out, "Download 3.1 GB");
     assert!(!labels(&out).any(|(s, _)| matches!(s, "Remove model" | "Verify / repair")));
     click(&mut app, &ctx, more.center());
     let expanded = input(&mut app, &ctx, vec![]);
-    label(&expanded, "English-only models");
-    for p in profiles.iter().filter(|p| !p.multilingual) {
+    label(&expanded, "More models");
+    for p in profiles.iter().filter(|p| !featured.contains(&p.label)) {
         label(&expanded, p.label);
     }
     assert!(!labels(&expanded).any(|(s, _)| s == "Whisper Large v3"));
     let closed = key(&mut app, &ctx, egui::Key::Escape);
-    let more = label(&closed, "4 more models").center();
+    let more = label(&closed, "5 more models").center();
     let focus = ctx.memory(|m| m.focused()).unwrap();
     assert!(ctx.read_response(focus).unwrap().rect.contains(more));
     assert_eq!(app.settings_page, SettingsPage::AllModels);
     assert!(!labels(&closed).any(|(s, _)| s == "Whisper Tiny"));
     assert_eq!(lock(&app.shared.config).model, mumbl_asr::DEFAULT_MODEL);
+}
+
+#[test]
+fn model_chooser_respects_language_and_surfaces_parakeet_repairs() {
+    let mut app = fixture(SettingsPage::AllModels, "Studio");
+    lock(&app.shared.config).language = Some("fr".into());
+    let (_, out) = frame(&mut app, MIN, SessionPhase::Idle);
+    label(&out, "French");
+    label(&out, "Whisper Turbo");
+    assert!(!labels(&out).any(|(s, _)| s == "Parakeet Unified"));
+    app.settings_cache.more_models = true;
+    let (_, out) = frame(&mut app, MIN, SessionPhase::Idle);
+    label(&out, "Parakeet Unified");
+    label(&out, "Download 731 MB");
+
+    app.settings_cache.more_models = false;
+    let name = mumbl_asr::PARAKEET_MODEL;
+    lock(&app.shared.config).model = name.into();
+    app.settings_cache
+        .fixture_models()
+        .sizes
+        .insert(name.into(), Some(731_357_568));
+    let (_, out) = frame(&mut app, MIN, SessionPhase::Idle);
+    label(&out, "English");
+    label(&out, "Parakeet Unified");
+    assert!(label(&out, "In use").center().x > label(&out, "Whisper Turbo Q5").right());
+    assert!(label(&out, "5 more models").bottom() < MIN[1] as f32);
+    assert_eq!(lock(&app.shared.config).language.as_deref(), Some("fr"));
+    app.shared.model_load_failed.store(true, Ordering::SeqCst);
+    let (_, out) = frame(&mut app, MIN, SessionPhase::Idle);
+    label(&out, "Verify / repair");
+    assert!(!labels(&out).any(|(s, _)| s == "In use"));
+}
+
+#[test]
+fn model_chooser_keeps_the_active_model_in_view_when_language_changes() {
+    let mut config = UserConfig {
+        language: Some("fr".into()),
+        model: mumbl_asr::PARAKEET_MODEL.into(),
+        ..Default::default()
+    };
+    assert!(model::selection_is_featured(&config));
+    config.model = "large-v3-turbo".into();
+    assert!(model::selection_is_featured(&config));
+    config.language = None;
+    assert!(!model::selection_is_featured(&config));
 }
 
 #[test]
@@ -543,7 +600,7 @@ fn model_chooser_surfaces_english_selection_and_repair_at_minimum_size() {
         .insert("tiny.en".into(), Some(75_000_000));
     let (_, out) = frame(&mut app, MIN, SessionPhase::Idle);
     label(&out, "Whisper Tiny in use");
-    assert!(label(&out, "4 more models").bottom() < MIN[1] as f32);
+    assert!(label(&out, "5 more models").bottom() < MIN[1] as f32);
     app.shared.model_load_failed.store(true, Ordering::SeqCst);
     let (_, out) = frame(&mut app, MIN, SessionPhase::Idle);
     label(&out, "Repair Whisper Tiny");
@@ -555,14 +612,14 @@ fn model_chooser_surfaces_english_selection_and_repair_at_minimum_size() {
 }
 
 #[test]
-fn model_error_is_reachable_after_scrolling_the_english_list() {
+fn model_error_is_reachable_after_scrolling_more_models() {
     let mut app = fixture(SettingsPage::AllModels, "Studio");
     app.settings_cache.more_models = true;
     let error = "Model download failed. ".repeat(50);
     app.shared.set_error(&error);
     let (ctx, out) = frame(&mut app, MIN, SessionPhase::Idle);
     let start = label(&out, &error).top();
-    let title = label(&out, "English-only models");
+    let title = label(&out, "More models");
     let reveal = labels(&out)
         .find(|(s, r)| *s == "View error" && title.y_range().contains(r.center().y))
         .unwrap()
@@ -991,10 +1048,12 @@ fn english_only_profiles_preserve_the_multilingual_preference() {
     let mut app = fixture(SettingsPage::Dictation, "Studio");
     let original = lock(&app.shared.config).model.clone();
     lock(&app.shared.config).language = Some("fr".into());
-    lock(&app.shared.config).model = "tiny.en".into();
-    let (_, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
-    label(&out, "English");
-    label(&out, "This model recognises English only.");
+    for model in ["tiny.en", mumbl_asr::PARAKEET_MODEL] {
+        lock(&app.shared.config).model = model.into();
+        let (_, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
+        label(&out, "English");
+        label(&out, "This model recognises English only.");
+    }
     lock(&app.shared.config).model = original;
     let (_, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
     label(&out, "French");

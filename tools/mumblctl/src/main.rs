@@ -46,7 +46,7 @@ fn main() -> Result<()> {
         Some("transform") => send(ControlCommand::TransformSelection)?,
         _ => {
             println!(
-                "mumblctl <doctor [--json]|install-model [NAME|silero-vad]|bind-gnome|test-insert TEXT|toggle|start|stop|cancel|show|status|copy-last|transform>"
+                "mumblctl <doctor [--json]|install-model [NAME|parakeet|silero-vad]|bind-gnome|test-insert TEXT|toggle|start|stop|cancel|show|status|copy-last|transform>"
             );
         }
     }

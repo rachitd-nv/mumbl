@@ -13,20 +13,24 @@ version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$project_dir/Cargo.toml" | he
 test "$(dpkg-deb --field "$package_path" Package)" = mumbl
 test "$(dpkg-deb --field "$package_path" Version)" = "$version"
 test "$(dpkg-deb --field "$package_path" Architecture)" = amd64
-for binary in mumbl mumblctl mumbl-whisper-worker; do
+for binary in mumbl mumblctl mumbl-whisper-worker mumbl-parakeet-worker; do
     test -x "$unpacked/usr/bin/$binary"
 done
 test -f "$unpacked/usr/share/icons/hicolor/scalable/apps/io.mumbl.Mumbl.svg"
 test -f "$unpacked/usr/share/icons/hicolor/256x256/apps/io.mumbl.Mumbl.png"
 test -f "$unpacked/usr/share/mumbl/71-mumbl-keyboard.rules"
+test -f "$unpacked/usr/share/doc/mumbl/transcribe-cpp/LICENSE"
+test -f "$unpacked/usr/share/doc/mumbl/transcribe-cpp/THIRD-PARTY-LICENSES.md"
 test -x "$unpacked/usr/share/mumbl/enable-wayland-hold.sh"
 grep -Fxq 'Exec=/usr/bin/mumblctl show' "$unpacked/usr/share/applications/io.mumbl.Mumbl.desktop"
 grep -Fxq 'Exec=/usr/bin/mumbl' "$unpacked/etc/xdg/autostart/io.mumbl.Mumbl.desktop"
 
-if [ -f "$project_dir/target/release/mumbl-whisper-worker-gpu" ]; then
-    test -x "$unpacked/usr/bin/mumbl-whisper-worker-gpu"
-else
-    test ! -e "$unpacked/usr/bin/mumbl-whisper-worker-gpu"
-fi
+for worker in mumbl-whisper-worker mumbl-parakeet-worker; do
+    if [ -f "$project_dir/target/release/$worker-gpu" ]; then
+        test -x "$unpacked/usr/bin/$worker-gpu"
+    else
+        test ! -e "$unpacked/usr/bin/$worker-gpu"
+    fi
+done
 
 printf 'Package structure verified: %s\n' "$package_path"

@@ -16,17 +16,24 @@ mumblctl install-model large-v3-turbo-q5_0
 
 This also downloads the small Silero voice activity model (under 1 MB). It trims silence before recognition, speeds up short dictations, and stops silent recordings from producing phantom words. If that download fails, the speech model still works. Run `mumblctl install-model silero-vad` and restart Mumbl to add silence detection.
 
-In **Settings → Dictation**, select the current **Speech model** to compare three multilingual options.
+In **Settings → Dictation**, select **Speech model**. With **Any language** or **English** selected, Mumbl compares Whisper Turbo Q5, Parakeet Unified and Whisper Large v3. For other languages, Whisper Turbo takes Parakeet’s place.
 
 | Model | Download | Best for | CLI name |
 | --- | --- | --- | --- |
 | Whisper Turbo Q5 | 574 MB | Everyday dictation on a CPU or GPU. This is the default. | `large-v3-turbo-q5_0` |
+| Parakeet Unified | 731 MB | Fast English dictation with punctuation | `parakeet` |
 | Whisper Turbo | 1.6 GB | Shorter waits on a GPU | `large-v3-turbo` |
 | Whisper Large v3 | 3.1 GB | Accuracy when a longer wait is acceptable | `large-v3` |
 
-Open **4 more models** for English-only Whisper Tiny (`tiny.en`, 75 MB), Base (`base.en`, 142 MB), Small (`small.en`, 466 MB) and Medium (`medium.en`, 1.5 GB). When you switch back to a multilingual model, Mumbl restores your language preference.
+Open **5 more models** for the other option and the English-only Whisper models Tiny (`tiny.en`, 75 MB), Base (`base.en`, 142 MB), Small (`small.en`, 466 MB) and Medium (`medium.en`, 1.5 GB). English-only models preserve your language preference for the next time you use a multilingual model.
 
-**Download** installs and selects a model. **Use** switches to an installed model. Open **…** beside an installed model to verify or repair it. Repairing another model also selects it. To remove a model, first switch to another one. You can also install a model with `mumblctl install-model NAME`. Mumbl verifies the download against the model host’s checksum and works offline after installation.
+**Download** installs and selects a model. **Use** switches to an installed model. Open **…** beside an installed model to verify or repair it. Repairing another model also selects it. To remove a model, first switch to another one. The command `mumblctl install-model NAME` installs a verified copy without changing your selection.
+
+### Parakeet Unified English
+
+To install Parakeet from a terminal, run `mumblctl install-model parakeet`, then choose **Use** in Settings. Mumbl checks the [731 MB Q8_0 conversion](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf) of [NVIDIA Parakeet Unified English](https://huggingface.co/nvidia/parakeet-unified-en-0.6b) against its pinned SHA-256 checksum. Recognition runs locally with [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp).
+
+Parakeet uses your vocabulary and the same **Transcribe while recording** setting as Whisper. Mumbl recognises completed phrases at pauses and delivers the text when you stop. Turn this setting off to process the entire recording at once. Parakeet skips screen context. Your saved preference applies again with Whisper.
 
 ### Which build am I running?
 
@@ -217,7 +224,7 @@ Phrase replacements run last, in the order listed. Their output is not interpret
 
 ## Phrase replacements
 
-Enter the phrase Whisper commonly produces on the left and the desired literal text on the right, then press **Add**. Replacements run in order. Mumbl keeps the unmodified raw transcript for recovery.
+Enter the phrase your speech model commonly produces on the left and the desired literal text on the right, then press **Add**. Replacements run in order. Mumbl keeps the unmodified raw transcript for recovery.
 
 ## Diagnostics and recovery
 
