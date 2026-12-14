@@ -442,17 +442,7 @@ impl eframe::App for MumblApp {
             self.shared.clone(),
             &ctx,
             settings_viewport,
-            egui::ViewportBuilder::default()
-                .with_title("Mumbl Settings")
-                .with_icon(crate::icon::app_icon())
-                .with_app_id("io.mumbl.Mumbl")
-                .with_inner_size([780.0, 640.0])
-                .with_min_inner_size([620.0, 480.0])
-                .with_decorations(true)
-                .with_resizable(true)
-                .with_transparent(false)
-                .with_close_button(false)
-                .with_taskbar(true),
+            crate::settings::settings_viewport(),
             |ui, _class| {
                 if ui.input(|input| input.viewport().close_requested()) {
                     ctx.send_viewport_cmd_to(settings_viewport, egui::ViewportCommand::CancelClose);
@@ -463,6 +453,7 @@ impl eframe::App for MumblApp {
         );
         if close_settings {
             self.close_settings();
+            ctx.request_repaint();
         }
     }
 

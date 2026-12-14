@@ -28,6 +28,21 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) fn settings_viewport() -> egui::ViewportBuilder {
+    egui::ViewportBuilder::default()
+        .with_title("Mumbl Settings")
+        .with_icon(crate::icon::app_icon())
+        .with_app_id("io.mumbl.Mumbl")
+        .with_fullscreen(true)
+        // The window manager uses this size when leaving fullscreen.
+        .with_inner_size([780.0, 640.0])
+        .with_min_inner_size([620.0, 480.0])
+        .with_decorations(true)
+        .with_resizable(true)
+        .with_transparent(false)
+        .with_taskbar(true)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum SettingsPage {
     Dictation,

@@ -21,6 +21,7 @@ pub(crate) enum Icon {
     Search,
     Copy,
     Copied,
+    ExitFullscreen,
     Close,
 }
 
@@ -188,6 +189,13 @@ pub(super) fn draw(painter: &Painter, center: Pos2, icon: Icon, color: Color32) 
         }
         Icon::Copied => {
             path(&[(-6, 0), (-2, 4), (6, -5)]);
+        }
+        Icon::ExitFullscreen => {
+            for x in [-1, 1] {
+                for y in [-1, 1] {
+                    path(&[(7 * x, 3 * y), (3 * x, 3 * y), (3 * x, 7 * y)]);
+                }
+            }
         }
         Icon::Close => {
             path(&[(-4, -4), (4, 4)]);

@@ -5,7 +5,7 @@ use egui::{
 };
 
 const NAV: f32 = 196.;
-const CONTENT: f32 = 780. - NAV;
+const MAX_CONTENT_WIDTH: f32 = 800.;
 const HEADER: f32 = 56.;
 
 fn child(ui: &mut Ui, rect: Rect) -> Ui {
@@ -74,17 +74,21 @@ impl MumblApp {
         // egui treats repeated Enter and Space as new button clicks. A held key
         // must never confirm its own Clear all action or toggle retention twice.
         // Text input and arrow-key navigation continue to receive their own events.
-        ui.input_mut(|input| {
+        let (fullscreen, mut toggle_fullscreen) = ui.input_mut(|input| {
             input.events.retain(|event| {
                 !matches!(
                     event,
                     egui::Event::Key {
-                        key: Key::Enter | Key::Space,
+                        key: Key::Enter | Key::Space | Key::F11,
                         repeat: true,
                         ..
                     }
                 )
             });
+            (
+                input.viewport().fullscreen == Some(true),
+                input.consume_key(egui::Modifiers::NONE, Key::F11),
+            )
         });
         self.poll_copy(ctx);
         let style = ui.style_mut();
@@ -123,10 +127,18 @@ impl MumblApp {
             Stroke::new(1., theme::CARD_STROKE),
             egui::StrokeKind::Inside,
         );
-        let content_width = pane.width().min(CONTENT);
-        let side = (pane.width() - content_width) / 2.;
-        let mut head = pane.shrink2(vec2(side + 16., 0.));
+        let side = ((pane.width() - MAX_CONTENT_WIDTH) / 2.).max(16.);
+        let mut head = pane.shrink2(vec2(side, 0.));
         head.max.y = head.top() + HEADER;
+        // Fullscreen hides the native title bar. Keep its controls at the
+        // window edge and reserve room for them beside the status on small screens.
+        let controls = fullscreen.then(|| {
+            let mut area = head;
+            area.max.x = pane.right() - 12.;
+            area.min.x = area.right() - 2. * ICON_BUTTON_SIZE - 4.;
+            head.max.x = head.right().min(area.left() - 12.);
+            area
+        });
         let mut header = ui.new_child(
             UiBuilder::new()
                 .max_rect(head)
@@ -164,7 +176,7 @@ impl MumblApp {
             .id_salt(("settings-body", page))
             .auto_shrink([false, false])
             .show(&mut body_ui, |ui| {
-                let width = (ui.available_width() - 30.).min(CONTENT - 32.);
+                let width = (ui.available_width() - 30.).min(MAX_CONTENT_WIDTH);
                 let offset = (ui.available_width() - width) / 2.;
                 let mut area = ui.available_rect_before_wrap();
                 area.min.x += offset;
@@ -226,13 +238,29 @@ impl MumblApp {
                     follow_keyboard_focus(&content);
                 }
             });
+        let mut close_settings = false;
+        if let Some(area) = controls {
+            let mut buttons = ui.new_child(
+                UiBuilder::new()
+                    .id_salt("fullscreen-controls")
+                    .max_rect(area)
+                    .layout(Layout::right_to_left(Align::Center)),
+            );
+            buttons.spacing_mut().item_spacing.x = 4.;
+            close_settings = icon_button(&mut buttons, Icon::Close, "Close Settings").clicked();
+            toggle_fullscreen |=
+                icon_button(&mut buttons, Icon::ExitFullscreen, "Exit fullscreen (F11)").clicked();
+        }
+        if toggle_fullscreen {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
+        }
         if comparing {
             self.settings_model(ui, phase);
         }
         if self.settings_page != page {
             ctx.request_repaint();
         }
-        false
+        close_settings
     }
 
     fn sidebar(&mut self, ui: &mut Ui) {
