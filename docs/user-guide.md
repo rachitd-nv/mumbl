@@ -16,12 +16,12 @@ mumblctl install-model large-v3-turbo-q5_0
 
 This also downloads the small Silero voice activity model (under 1 MB). It trims silence before recognition, speeds up short dictations, and stops silent recordings from producing phantom words. If that download fails, the speech model still works. Run `mumblctl install-model silero-vad` and restart Mumbl to add silence detection.
 
-In **Settings → Dictation**, select **Speech model**. With **Any language** or **English** selected, Mumbl compares Whisper Turbo Q5, Parakeet Unified and Whisper Large v3. For other languages, Whisper Turbo takes Parakeet’s place.
+In **Settings → Dictation**, select **Speech model**. With **English** or **Any language** selected, Mumbl recommends Parakeet Unified for English dictation. For other languages, Mumbl recommends Whisper Turbo Q5 and includes Whisper Turbo in the comparison. The **In use** label marks your current model.
 
 | Model | Download | Best for | CLI name |
 | --- | --- | --- | --- |
-| Whisper Turbo Q5 | 574 MB | Everyday dictation on a CPU or GPU. This is the default. | `large-v3-turbo-q5_0` |
 | Parakeet Unified | 731 MB | Fast English dictation with punctuation | `parakeet` |
+| Whisper Turbo Q5 | 574 MB | Everyday multilingual dictation. This is the installation default. | `large-v3-turbo-q5_0` |
 | Whisper Turbo | 1.6 GB | Shorter waits on a GPU | `large-v3-turbo` |
 | Whisper Large v3 | 3.1 GB | Accuracy when a longer wait is acceptable | `large-v3` |
 
@@ -255,4 +255,4 @@ It waits three seconds before attempting the paste.
 
 `mumblctl show` launches Mumbl if it is not running and brings the existing window back when it is running. The status, recording, cancellation, and transcript commands require the app to be running.
 
-If no text appears, click the copy icon in **History**, return to the destination, and paste manually. For poor recognition, first check that the ribbon clearly reacts to speech, choose the microphone physically closest to you, and use the recommended Whisper Turbo Q5 model or, with a GPU, Whisper Large v3. Whisper Tiny and Base use less CPU but make more recognition errors.
+If no text appears, click the copy icon in **History**, return to the destination, and paste manually. For poor recognition, check that the waveform reacts to speech and choose the microphone closest to you. Try Parakeet Unified for English or Whisper Turbo Q5 for multilingual dictation. With a GPU, you can also try Whisper Large v3. Whisper Tiny and Base use less CPU but make more recognition errors.

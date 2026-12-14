@@ -3,7 +3,7 @@ use egui::{Align, Layout, Rect, RichText, Sense, Stroke, Ui, UiBuilder, vec2};
 use mumbl_asr::{MODEL_PROFILES, ModelProfile, PARAKEET_MODEL, english_only};
 
 // Keep three columns at every window size. For a specific non-English
-// language, show multilingual Turbo in Parakeet's place.
+// language, lead with Whisper Turbo Q5 and include multilingual Turbo.
 fn for_english(config: &UserConfig) -> bool {
     english_only(&config.model) || config.language.as_deref().is_none_or(|code| code == "en")
 }
@@ -164,6 +164,10 @@ impl MumblApp {
 
     fn compare_models(&mut self, ui: &mut Ui, model: &str, busy: bool, english: bool) {
         let profiles = MODEL_PROFILES.iter().filter(|p| featured(p, english));
+        let recommended = profiles
+            .clone()
+            .find(|p| p.recommended)
+            .map_or(mumbl_asr::DEFAULT_MODEL, |p| p.name);
         let area = ui.available_rect_before_wrap();
         let stub = (area.width() * 0.20).clamp(108., 156.);
         let column = (area.width() - stub) / profiles.clone().count() as f32;
@@ -177,7 +181,7 @@ impl MumblApp {
                 egui::pos2(x(i + 1) - inset, area.bottom()),
             );
             let mut cell = ui.new_child(UiBuilder::new().max_rect(header));
-            if profile.recommended {
+            if profile.name == recommended {
                 cell.label(
                     RichText::new("Recommended")
                         .color(theme::ACCENT_TEXT)

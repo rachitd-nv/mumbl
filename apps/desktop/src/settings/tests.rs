@@ -54,7 +54,10 @@ fn fixture(page: SettingsPage, device: &str) -> MumblApp {
     let models = feedback::Models {
         sizes: mumbl_asr::MODEL_PROFILES
             .iter()
-            .map(|p| (p.name.into(), p.recommended.then_some(574000000)))
+            .map(|p| {
+                let installed = p.name == mumbl_asr::DEFAULT_MODEL;
+                (p.name.into(), installed.then_some(574_000_000))
+            })
             .collect(),
         vad: Some(true),
         directory: "/home/demo/.local/share/mumbl/models".into(),
@@ -469,13 +472,23 @@ fn key(app: &mut MumblApp, ctx: &egui::Context, key: egui::Key) -> egui::FullOut
     input(app, ctx, vec![])
 }
 
+fn assert_recommended(out: &egui::FullOutput, model: &str) {
+    let badge = label(out, "Recommended");
+    assert_eq!(labels(out).filter(|(s, _)| *s == "Recommended").count(), 1);
+    assert!(labels(out).any(|(s, rect)| {
+        s == model && (rect.left() - badge.left()).abs() < 1. && rect.top() > badge.bottom()
+    }));
+}
+
 #[test]
 fn model_comparison_features_parakeet_and_keeps_every_whisper_choice() {
     let mut app = fixture(SettingsPage::AllModels, "Studio");
     let (ctx, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
     let more = label(&out, "5 more models");
     let profiles = mumbl_asr::MODEL_PROFILES;
-    let featured = ["Whisper Turbo Q5", "Parakeet Unified", "Whisper Large v3"];
+    let featured = ["Parakeet Unified", "Whisper Turbo Q5", "Whisper Large v3"];
+    assert_recommended(&out, "Parakeet Unified");
+    assert!(label(&out, "Download 731 MB").right() < label(&out, "In use").left());
     for p in profiles {
         assert_eq!(
             labels(&out).any(|(s, _)| s == p.label),
@@ -484,7 +497,6 @@ fn model_comparison_features_parakeet_and_keeps_every_whisper_choice() {
             p.label
         );
     }
-    label(&out, "Download 731 MB");
     label(&out, "English only");
     label(&out, "Download 3.1 GB");
     assert!(!labels(&out).any(|(s, _)| matches!(s, "Remove model" | "Verify / repair")));
@@ -510,6 +522,7 @@ fn model_chooser_respects_language_and_surfaces_parakeet_repairs() {
     lock(&app.shared.config).language = Some("fr".into());
     let (_, out) = frame(&mut app, MIN, SessionPhase::Idle);
     label(&out, "French");
+    assert_recommended(&out, "Whisper Turbo Q5");
     label(&out, "Whisper Turbo");
     assert!(!labels(&out).any(|(s, _)| s == "Parakeet Unified"));
     app.settings_cache.more_models = true;
@@ -526,8 +539,8 @@ fn model_chooser_respects_language_and_surfaces_parakeet_repairs() {
         .insert(name.into(), Some(731_357_568));
     let (_, out) = frame(&mut app, MIN, SessionPhase::Idle);
     label(&out, "English");
-    label(&out, "Parakeet Unified");
-    assert!(label(&out, "In use").center().x > label(&out, "Whisper Turbo Q5").right());
+    assert_recommended(&out, "Parakeet Unified");
+    assert!(label(&out, "In use").right() < label(&out, "Whisper Turbo Q5").left());
     assert!(label(&out, "5 more models").bottom() < MIN[1] as f32);
     assert_eq!(lock(&app.shared.config).language.as_deref(), Some("fr"));
     app.shared.model_load_failed.store(true, Ordering::SeqCst);

@@ -6,7 +6,7 @@
 - Worker startup handshake so a failed accelerator transparently falls back before dictation begins.
 - Mouse push-to-talk on the idle dash and a separate opaque Settings window opened from right-click, `mumblctl show`, or the application launcher.
 
-- Whisper `large-v3-turbo-q5_0` default (Whisper Turbo Q5, recommended in Settings) with greedy decoding.
+- Settings recommends Parakeet Unified for English and Whisper Turbo Q5 for other languages. Whisper Turbo Q5 remains the multilingual installation default.
 - Three featured options by language and five under **More models**. Parakeet Unified English uses a pinned Q8_0 GGUF model, local vocabulary, Silero speech detection and the same recording chunks as Whisper.
 - Human-readable microphone descriptions and explicit display of the system-default device.
 

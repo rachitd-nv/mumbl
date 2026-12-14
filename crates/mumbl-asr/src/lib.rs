@@ -32,26 +32,26 @@ pub struct ModelProfile {
     pub approximate_size: &'static str,
     /// Recognises languages other than English.
     pub multilingual: bool,
-    /// The profile Mumbl suggests for most machines.
+    /// The first choice when the language filter includes this model.
     pub recommended: bool,
 }
 
 /// The speech models offered in Settings.
 pub const MODEL_PROFILES: &[ModelProfile] = &[
     ModelProfile {
-        name: "large-v3-turbo-q5_0",
-        label: "Whisper Turbo Q5",
-        description: "A smaller Turbo model for everyday dictation.",
-        approximate_size: "574 MB",
-        multilingual: true,
-        recommended: true,
-    },
-    ModelProfile {
         name: PARAKEET_MODEL,
         label: "Parakeet Unified",
         description: "Fast English dictation with punctuation.",
         approximate_size: "731 MB",
         multilingual: false,
+        recommended: true,
+    },
+    ModelProfile {
+        name: DEFAULT_MODEL,
+        label: "Whisper Turbo Q5",
+        description: "A smaller Turbo model for everyday dictation.",
+        approximate_size: "574 MB",
+        multilingual: true,
         recommended: false,
     },
     ModelProfile {
@@ -788,6 +788,7 @@ mod tests {
     fn exactly_one_profile_is_recommended_and_listed_first() {
         assert_eq!(MODEL_PROFILES.iter().filter(|p| p.recommended).count(), 1);
         assert!(MODEL_PROFILES[0].recommended);
+        assert_eq!(MODEL_PROFILES[0].name, PARAKEET_MODEL);
     }
 
     #[test]
