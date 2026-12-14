@@ -86,7 +86,21 @@ pub(crate) fn rewrite_to(path: &Path, entries: &[HistoryEntry]) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn saved_copies_exist(path: &Path) -> bool {
+    path.try_exists().unwrap_or(true)
+        || path
+            .with_extension("jsonl.tmp")
+            .try_exists()
+            .unwrap_or(true)
+}
+
 pub(crate) fn delete_at(path: &Path) -> Result<()> {
+    let history = delete_file(path);
+    let temporary = delete_file(&path.with_extension("jsonl.tmp"));
+    history.and(temporary)
+}
+
+fn delete_file(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
         _ => Ok(()),

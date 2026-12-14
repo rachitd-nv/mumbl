@@ -2,8 +2,8 @@
 use crate::overlay::MumblApp;
 use crate::session::{SelectionNote, Shared, lock};
 use crate::settings::{
-    SettingsPage, apply_settings_style, card, card_title, hairline, key_cap, muted, segmented,
-    setting_row, subtle_button, text_field, theme, toggle,
+    SettingsPage, apply_settings_style, card, control_row, group, hairline, key_cap, muted, rule,
+    section, segmented, subtle_button, switch_row, text_field, theme, toggle,
 };
 use anyhow::{Context, Result, bail};
 use eframe::egui;
@@ -373,6 +373,7 @@ fn transform_highlighted(
         }
         machine.id()
     };
+    let input_at_start = shared.last_deselect_input.load(Ordering::SeqCst);
     let selection = mumbl_platform::primary_selection()
         .filter(|text| !text.trim().is_empty())
         .context("Select text first.")?;
@@ -400,28 +401,36 @@ fn transform_highlighted(
         let machine = lock(&shared.machine);
         machine.id() == session && !dictating(machine.phase())
     };
-    let (config, paste) = {
-        let config = lock(&shared.config);
-        (config.transforms.clone(), config.automatic_delivery)
-    };
+    let config = lock(&shared.config).transforms.clone();
     let text = preserve_delivery_boundaries(&selection, &transform(&config, &selection, idle)?);
-    // If the highlight moved while the model ran, Ctrl+V would replace the
-    // wrong text. Leave the result on the clipboard instead.
-    let moved = mumbl_platform::primary_selection().as_deref() != Some(selection.as_str());
-    let _delivery = lock(&shared.delivery_gate);
+    let delivery = shared.begin_delivery();
+    let selection_changed = || {
+        delivery.selection_changed(
+            &selection,
+            input_at_start,
+            mumbl_platform::primary_selection,
+        )
+    };
+    let mut moved = selection_changed();
     if !idle() {
         bail!("Dictation started.");
     }
     // Terminals paste at the cursor instead of replacing the highlight.
-    if moved || !paste || !mumbl_platform::replaces_selection(target.as_ref()) {
+    let outcome = if moved
+        || !shared.automatic_paste_allowed()
+        || !mumbl_platform::replaces_selection(target.as_ref())
+    {
         mumbl_platform::copy_text(&text)?;
-        return Ok(if moved {
-            "Selection changed; copied."
-        } else {
-            "Copied; paste it in."
-        });
-    }
-    match mumbl_platform::deliver_text_to_checked(&text, target.as_ref(), idle)? {
+        DeliveryOutcome::ManualRequired
+    } else {
+        // Copying and restoring focus can also take seconds. Check again
+        // before the paste key, with the result already on the clipboard.
+        mumbl_platform::deliver_text_with_paste_check(&text, target.as_ref(), idle, || {
+            moved = selection_changed();
+            !moved
+        })?
+    };
+    match outcome {
         DeliveryOutcome::Attempted => {
             // The paste replaced a selection, not continued an earlier dictation.
             *lock(&shared.last_delivery) = None;
@@ -430,6 +439,7 @@ fn transform_highlighted(
                 TransformMode::PromptEngineer => "Prompt ready.",
             })
         }
+        DeliveryOutcome::ManualRequired if moved => Ok("Selection changed; copied."),
         DeliveryOutcome::ManualRequired => Ok("Copied; paste it in."),
         DeliveryOutcome::Cancelled => bail!("Dictation started."),
     }
@@ -506,64 +516,67 @@ fn mode_option(
 
 impl MumblApp {
     pub(crate) fn settings_transforms(&mut self, ui: &mut egui::Ui) {
-        let mut config = lock(&self.shared.config).clone();
-        let before = serde_json::to_string(&config.transforms).unwrap_or_default();
-        card(ui, |ui| {
-            setting_row(
+        let before = lock(&self.shared.config).transforms.clone();
+        let mut config = before.clone();
+        section(ui, "Local Ollama");
+        group(ui, |ui| {
+            switch_row(
                 ui,
                 "Enable transforms",
-                "Turn off to dictate without Prompt Engineer or Polish. Your mode and auto-apply preference are remembered.",
-                |ui| toggle(ui, &mut config.transforms.enabled),
+                "Use Polish or Prompt Engineer with a local model.",
+                &mut config.enabled,
             );
-        });
-        ui.add_space(14.0);
-        card(ui, |ui| {
-            card_title(ui, "Local Ollama");
-            ui.add(egui::Label::new(muted("Uses Ollama on this computer (127.0.0.1:11434). Choose a model you have already installed. Models are never downloaded automatically.")).wrap());
-            ui.add_space(8.0);
-            // Claim the width up front, since a TextEdit shrinks to whatever is
-            // left, but leave the row's 160 pt label column and gap when narrow.
-            let field_width = (ui.available_width() - 184.0).min(220.0);
-            setting_row(ui, "Model name", "", |ui| {
-                ui.set_min_width(field_width);
-                text_field(
-                    ui,
-                    &mut config.transforms.model,
-                    "e.g. llama3.2",
-                    field_width,
-                )
-            });
-            setting_row(ui, "Mode", "", |ui| {
+            rule(ui);
+            let width = (ui.available_width() - 176.).clamp(154., 212.);
+            control_row(
+                ui,
+                "Model name",
+                "Use an installed model on 127.0.0.1:11434.",
+                width,
+                |ui| {
+                    text_field(
+                        ui,
+                        &mut config.model,
+                        "e.g. llama3.2",
+                        ui.available_width().min(212.),
+                    );
+                },
+            );
+            rule(ui);
+            control_row(ui, "Mode", "", 202., |ui| {
                 segmented(
                     ui,
-                    &mut config.transforms.mode,
+                    &mut config.mode,
                     [TransformMode::Polish, TransformMode::PromptEngineer]
                         .map(|mode| (mode, mode.label())),
-                )
+                );
             });
-            ui.add_enabled_ui(config.transforms.enabled, |ui| setting_row(
-                ui,
-                "Auto-apply to dictation",
-                "Transforms the transcript before delivery. On failure, the original remains in history and is not pasted automatically.",
-                |ui| toggle(ui, &mut config.transforms.auto_apply),
-            ));
+            rule(ui);
+            ui.add_enabled_ui(config.enabled, |ui| {
+                switch_row(
+                    ui,
+                    "Auto-apply to dictation",
+                    "If a transform fails, the original stays in History and automatic paste is skipped.",
+                    &mut config.auto_apply,
+                );
+            });
         });
-        ui.add_space(14.0);
+        ui.add_space(24.);
+        section(ui, "Transform highlighted text");
         card(ui, |ui| {
-            card_title(ui, "Transform highlighted text");
-            ui.label("Highlight text in any app, then press Windows key+R, or choose Transform highlighted text in the overlay's sparkle menu. The selected mode (Polish or Prompt Engineer) rewrites it: the dash pulses while your model works, then the result replaces the highlighted text.");
-            ui.label("Add the Windows key+R and Windows key+T (start/stop dictation) shortcuts on GNOME by running: mumblctl bind-gnome");
+            ui.label(
+                "Select text in an app and press Super + R, or use the sparkle menu on the dash.",
+            );
+            ui.label(muted("On GNOME, run mumblctl bind-gnome to add the shortcut.").size(12.));
         });
-        ui.add_space(14.0);
+        ui.add_space(24.);
+        section(ui, "Custom instructions");
         card(ui, |ui| {
-            card_title(ui, "Configure transforms");
-            ui.label(muted(
-                "Leave instructions blank to use the built-in defaults.",
-            ));
-            ui.add_space(8.0);
+            ui.label(muted("Leave a field blank to use the built-in instructions.").size(12.));
             ui.label("Polish instructions");
             ui.add(
-                egui::TextEdit::multiline(&mut config.transforms.polish_prompt)
+                egui::TextEdit::multiline(&mut config.polish_prompt)
+                    .id(egui::Id::new("settings-polish_prompt"))
                     .hint_text(POLISH)
                     .desired_width(f32::INFINITY)
                     .desired_rows(4)
@@ -572,16 +585,16 @@ impl MumblApp {
             ui.add_space(10.0);
             ui.label("Prompt Engineer instructions");
             ui.add(
-                egui::TextEdit::multiline(&mut config.transforms.engineer_prompt)
+                egui::TextEdit::multiline(&mut config.engineer_prompt)
+                    .id(egui::Id::new("settings-engineer_prompt"))
                     .hint_text(ENGINEER)
                     .desired_width(f32::INFINITY)
                     .desired_rows(4)
                     .margin(egui::Margin::symmetric(10, 8)),
             );
         });
-        if before != serde_json::to_string(&config.transforms).unwrap_or_default() {
-            *lock(&self.shared.config) = config.clone();
-            self.save_config_or_report(&config);
+        if before != config {
+            self.edit_config(|c| c.transforms = config);
         }
     }
 
@@ -629,7 +642,7 @@ impl MumblApp {
             ));
         }
         let (close, restore_scratchpad) =
-            ctx.show_viewport_immediate(viewport, builder, |ui, _| {
+            crate::overlay::show_window(self.shared.clone(), ctx, viewport, builder, |ui, _| {
                 let focused = ui.input(|input| input.focused);
                 if focused {
                     self.transform_menu_focused = true;
@@ -646,7 +659,7 @@ impl MumblApp {
                 }
                 apply_settings_style(ui.style_mut());
                 let mut config = lock(&self.shared.config).clone();
-                let before = serde_json::to_string(&config.transforms).unwrap_or_default();
+                let before = config.transforms.clone();
                 let mut close = false;
                 egui::CentralPanel::default()
                     .frame(
@@ -727,17 +740,16 @@ impl MumblApp {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if subtle_button(ui, "More settings…").clicked() {
-                                        self.settings_page = SettingsPage::Transforms;
                                         self.open_settings(ctx);
+                                        self.navigate(SettingsPage::Transforms);
                                         close = true;
                                     }
                                 },
                             );
                         });
                     });
-                if before != serde_json::to_string(&config.transforms).unwrap_or_default() {
-                    *lock(&self.shared.config) = config.clone();
-                    self.save_config_or_report(&config);
+                if before != config.transforms {
+                    self.edit_config(|c| c.transforms = config.transforms);
                 }
                 (close, true)
             });

@@ -5,6 +5,8 @@ pub use text::{TextCleanupOptions, clean_text, clean_text_after, clean_text_with
 use thiserror::Error;
 
 pub const MAX_RECORDING_SECONDS: u64 = 120;
+pub const PARAKEET_MODEL: &str = "parakeet-unified-en-0.6b";
+pub const DEFAULT_MODEL: &str = PARAKEET_MODEL;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -100,7 +102,6 @@ pub struct UserConfig {
     pub transforms: TransformConfig,
     pub microphone: Option<String>,
     pub model: String,
-    pub automatic_delivery: bool,
     /// Transcribe committed phrases while the recording is still in progress.
     #[serde(default = "default_true")]
     pub streaming: bool,
@@ -144,8 +145,7 @@ impl Default for UserConfig {
         Self {
             transforms: TransformConfig::default(),
             microphone: None,
-            model: "large-v3-turbo-q5_0".into(),
-            automatic_delivery: true,
+            model: DEFAULT_MODEL.into(),
             streaming: true,
             save_audio_snippets: false,
             replacements: Vec::new(),
@@ -180,7 +180,7 @@ impl TransformMode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct TransformConfig {
     pub enabled: bool,
@@ -244,6 +244,11 @@ impl SessionMachine {
     }
     pub fn last(&self) -> Option<&Transcript> {
         self.last.as_ref()
+    }
+
+    /// Drop the copy-last source without cancelling an active recording.
+    pub fn forget_transcript(&mut self) {
+        self.last = None;
     }
 
     pub fn start(&mut self) -> Result<u64, SessionError> {

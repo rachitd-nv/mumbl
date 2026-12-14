@@ -15,7 +15,10 @@ applications_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 icons_root="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
 scalable_icons_dir="$icons_root/scalable/apps"
 raster_icons_dir="$icons_root/256x256/apps"
-autostart_dir="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
+# Match dirs::config_dir() in the desktop app, including invalid relative paths.
+config_home="$HOME/.config"
+if [[ "${XDG_CONFIG_HOME:-}" == /* ]]; then config_home="$XDG_CONFIG_HOME"; fi
+autostart_dir="$config_home/autostart"
 setup_dir="${XDG_DATA_HOME:-$HOME/.local/share}/mumbl/setup"
 
 # Build tools, audio capture, notifications, monitor lookup, and the X11 and
@@ -68,15 +71,29 @@ fi
 rustup toolchain install 1.95.0 --no-update --profile minimal --component clippy --component rustfmt
 
 "$project_dir/scripts/build-release.sh"
-install -d -m 0755 "$bin_dir" "$applications_dir" "$scalable_icons_dir" "$raster_icons_dir" "$autostart_dir" "$setup_dir"
-install -m 0755 "$project_dir/target/release/mumbl" "$bin_dir/mumbl"
-install -m 0755 "$project_dir/target/release/mumblctl" "$bin_dir/mumblctl"
-install -m 0755 "$project_dir/target/release/mumbl-whisper-worker" "$bin_dir/mumbl-whisper-worker"
-if [ -f "$project_dir/target/release/mumbl-whisper-worker-gpu" ]; then
-    install -m 0755 "$project_dir/target/release/mumbl-whisper-worker-gpu" "$bin_dir/mumbl-whisper-worker-gpu"
-else
-    rm -f -- "$bin_dir/mumbl-whisper-worker-gpu"
+release_dir="${CARGO_TARGET_DIR:-$project_dir/target}/release"
+
+# Only bootstrap new profiles. An upgrade must not require a download of
+# the current default when the user already chose a different model.
+profile="$config_home/mumbl/config.json"
+if [[ ! -e "$profile" && ! -L "$profile" ]]; then
+    "$release_dir/mumblctl" install-model
 fi
+
+install -d -m 0755 "$bin_dir" "$applications_dir" "$scalable_icons_dir" "$raster_icons_dir" "$autostart_dir" "$setup_dir"
+install -m 0755 "$release_dir/mumbl" "$bin_dir/mumbl"
+install -m 0755 "$release_dir/mumblctl" "$bin_dir/mumblctl"
+notices="${XDG_DATA_HOME:-$HOME/.local/share}/mumbl/transcribe-cpp"
+install -d -m 0755 "$notices"
+install -m 0644 "$project_dir/packaging/transcribe-cpp/"{LICENSE,THIRD-PARTY-LICENSES.md} "$notices/"
+for worker in mumbl-whisper-worker mumbl-parakeet-worker; do
+    install -m 0755 "$release_dir/$worker" "$bin_dir/$worker"
+    if [ -f "$release_dir/$worker-gpu" ]; then
+        install -m 0755 "$release_dir/$worker-gpu" "$bin_dir/$worker-gpu"
+    else
+        rm -f -- "$bin_dir/$worker-gpu"
+    fi
+done
 
 sed "s|@EXEC@|$bin_dir/mumblctl|g" "$project_dir/packaging/io.mumbl.Mumbl.desktop.in" > "$applications_dir/io.mumbl.Mumbl.desktop"
 chmod 0644 "$applications_dir/io.mumbl.Mumbl.desktop"
@@ -88,9 +105,6 @@ install -m 0755 "$project_dir/scripts/enable-wayland-hold.sh" "$setup_dir/enable
 install -m 0644 "$project_dir/packaging/71-mumbl-keyboard.rules" "$setup_dir/71-mumbl-keyboard.rules"
 command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$icons_root" || true
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$applications_dir" || true
-
-# Fetches the Silero model too; both are skipped when already installed and intact.
-"$bin_dir/mumblctl" install-model large-v3-turbo-q5_0
 
 # setsid alone leaves Mumbl in the caller's cgroup, so it was killed whenever
 # the terminal or agent session that ran this script was stopped. Its own

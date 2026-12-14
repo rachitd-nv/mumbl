@@ -2,12 +2,12 @@
 
 ## Completed in 0.5.3
 
-- Automatic GPU-worker selection in accelerator builds, with Flash Attention and a CPU fallback. The package contains both workers; this development session currently reports CUDA runtime error 999, so startup correctly selects CPU inference.
+- CPU workers for Whisper and Parakeet, with independently built GPU workers and automatic fallback to CPU if the preferred GPU worker cannot start.
 - Worker startup handshake so a failed accelerator transparently falls back before dictation begins.
 - Mouse push-to-talk on the idle dash and a separate opaque Settings window opened from right-click, `mumblctl show`, or the application launcher.
 
-- Whisper `large-v3-turbo-q5_0` default (Best (compact), recommended in Settings) with beam-search decoding and an eight-thread inference worker.
-- Six model profiles with verified background download, worker reload, and removal of unused models.
+- New profiles, the user installer and `mumblctl install-model` default to Parakeet Unified English. Settings recommends Whisper Turbo Q5 for other languages.
+- Three featured options by language and five under **More models**. Parakeet Unified English uses a pinned Q8_0 GGUF model, local vocabulary, Silero speech detection and the same recording chunks as Whisper.
 - Human-readable microphone descriptions and explicit display of the system-default device.
 
 - Native Rust desktop application for X11 and Wayland-capable environments.
@@ -18,12 +18,12 @@
 - Focus-target capture at recording start and target restoration before automatic paste.
 - Sentence capitalization, terminal punctuation, and pause-derived paragraph breaks.
 - Offline microphone capture at 16 kHz mono through PulseAudio/PipeWire compatibility.
-- Persistent, isolated whisper.cpp inference worker with one retry after worker failure.
-- Integrity-checked and atomically installed Whisper models.
+- Persistent, isolated whisper.cpp and transcribe.cpp workers using a shared protocol, with one retry after a worker failure.
+- Integrity-checked and atomically installed speech models.
 - Session state machine, one-recording rule, 120-second bound, cancellation invalidation, and late-result suppression.
 - Microphone selection and live input-level feedback.
 - Raw/clean transcript separation and ordered literal phrase replacements.
-- Manual copy by default; capability-aware automatic clipboard paste when enabled.
+- Automatic paste with clipboard and History recovery when insertion is unavailable.
 - Last-result recovery in process memory and no persistent transcript history.
 - Protected per-user runtime directory, control socket, and temporary audio files.
 - `mumblctl` diagnostics, recording controls, detached app launch through `mumblctl show`, GNOME shortcut installer, and delayed insertion test.

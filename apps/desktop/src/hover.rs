@@ -382,7 +382,9 @@ impl MumblApp {
             return;
         }
         let viewport = egui::ViewportId::from_hash_of("mumbl-scratchpad");
-        let close = ctx.show_viewport_immediate(
+        let close = crate::overlay::show_window(
+            self.shared.clone(),
+            ctx,
             viewport,
             egui::ViewportBuilder::default()
                 .with_title("Mumbl Scratchpad")
@@ -417,7 +419,7 @@ impl MumblApp {
                                     .clicked()
                                 {
                                     if let Err(error) =
-                                        mumbl_platform::copy_text(&self.scratchpad_text)
+                                        self.shared.copy_manually(&self.scratchpad_text)
                                     {
                                         self.shared.set_error(format!("{error:#}"));
                                     }
@@ -425,7 +427,7 @@ impl MumblApp {
                                 }
                                 let latest = lock(&self.shared.history)
                                     .last()
-                                    .map(|entry| entry.text.clone());
+                                    .map(|entry| entry.text.trim().to_owned());
                                 if ui
                                     .add_enabled(
                                         latest.is_some(),

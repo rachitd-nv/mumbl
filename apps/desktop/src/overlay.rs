@@ -13,6 +13,24 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The backend writes native Copy/Cut output after the UI closure returns.
+/// Keep the clipboard reserved through that write, including any extra layout pass.
+pub(crate) fn show_window<T>(
+    shared: Arc<Shared>,
+    ctx: &egui::Context,
+    viewport: egui::ViewportId,
+    builder: egui::ViewportBuilder,
+    mut render: impl FnMut(&mut egui::Ui, egui::ViewportClass) -> T,
+) -> T {
+    let mut clipboard = None;
+    ctx.show_viewport_immediate(viewport, builder, |ui, class| {
+        if clipboard.is_none() {
+            clipboard = shared.reserve_clipboard(ui);
+        }
+        render(ui, class)
+    })
+}
+
 /// History entries shown per page in Settings.
 pub(crate) const HISTORY_PAGE: usize = 30;
 
@@ -34,10 +52,8 @@ pub(crate) struct MumblApp {
     pub(crate) history_query: String,
     /// Entries shown before "Show older".
     pub(crate) history_limit: usize,
-    /// The entry whose Copy button shows "Copied", and since when.
-    pub(crate) history_copied: Option<(i64, Instant)>,
     /// Clear asks for a second click within a few seconds.
-    pub(crate) history_clear_armed: Option<Instant>,
+    pub(crate) history_clear_armed: Option<(Instant, u64)>,
     pub(crate) settings_open: bool,
     pub(crate) hover_left_at: Option<Instant>,
     pub(crate) hover_expanded: bool,
@@ -311,7 +327,7 @@ impl eframe::App for MumblApp {
             .show_settings_requested
             .swap(false, Ordering::SeqCst)
         {
-            self.settings_open = true;
+            self.open_settings(&ctx);
         }
         if self.mouse_recording
             && ctx.input(|input| input.pointer.button_released(egui::PointerButton::Primary))
@@ -422,29 +438,23 @@ impl eframe::App for MumblApp {
             return;
         }
         let settings_viewport = egui::ViewportId::from_hash_of("mumbl-settings");
-        let close_settings = ctx.show_viewport_immediate(
+        let close_settings = show_window(
+            self.shared.clone(),
+            &ctx,
             settings_viewport,
-            egui::ViewportBuilder::default()
-                .with_title("Mumbl Settings")
-                .with_icon(crate::icon::app_icon())
-                .with_app_id("io.mumbl.Mumbl")
-                .with_inner_size([780.0, 640.0])
-                .with_min_inner_size([620.0, 480.0])
-                .with_decorations(true)
-                .with_resizable(true)
-                .with_transparent(false)
-                .with_close_button(false)
-                .with_taskbar(true),
+            crate::settings::settings_viewport(),
             |ui, _class| {
                 if ui.input(|input| input.viewport().close_requested()) {
                     ctx.send_viewport_cmd_to(settings_viewport, egui::ViewportCommand::CancelClose);
                     return true;
                 }
-                self.settings_ui(ui, &ctx, phase)
+                self.settings_ui(ui, &ctx, phase);
+                false
             },
         );
         if close_settings {
-            self.settings_open = false;
+            self.close_settings();
+            ctx.request_repaint();
         }
     }
 
@@ -902,7 +912,14 @@ impl MumblApp {
     }
 
     pub(crate) fn open_settings(&mut self, ctx: &egui::Context) {
-        self.settings_open = true;
+        if !self.settings_open {
+            self.navigate(SettingsPage::Dictation);
+            self.settings_open = true;
+        } else {
+            let viewport = egui::ViewportId::from_hash_of("mumbl-settings");
+            ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Focus);
+        }
         ctx.request_repaint();
     }
 

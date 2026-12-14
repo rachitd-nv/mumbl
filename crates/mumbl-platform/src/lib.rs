@@ -113,11 +113,8 @@ pub fn doctor() -> CapabilityReport {
 }
 
 pub fn list_audio_sources() -> Vec<AudioSource> {
-    if let Ok(output) = Command::new("pactl")
-        .args(["-f", "json", "list", "sources"])
-        .output()
-        && output.status.success()
-        && let Ok(sources) = serde_json::from_slice::<Vec<serde_json::Value>>(&output.stdout)
+    if let Some(output) = pactl_output(&["-f", "json", "list", "sources"])
+        && let Ok(sources) = serde_json::from_str::<Vec<serde_json::Value>>(&output)
     {
         return sources
             .into_iter()
@@ -144,13 +141,8 @@ pub fn list_audio_sources() -> Vec<AudioSource> {
             })
             .collect();
     }
-    let output = Command::new("pactl")
-        .args(["list", "short", "sources"])
-        .output();
-    let Ok(output) = output else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&output.stdout)
+    pactl_output(&["list", "short", "sources"])
+        .unwrap_or_default()
         .lines()
         .filter_map(|line| {
             let mut fields = line.split('\t');
@@ -167,14 +159,14 @@ pub fn list_audio_sources() -> Vec<AudioSource> {
 }
 
 pub fn default_audio_source_name() -> Option<String> {
-    let output = Command::new("pactl")
-        .arg("get-default-source")
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    pactl_output(&["get-default-source"]).map(|name| name.trim().to_owned())
+}
+
+fn pactl_output(args: &[&str]) -> Option<String> {
+    let mut command = Command::new("pactl");
+    command.args(args);
+    // Multi-device JSON can exceed the text selection limit.
+    bounded_output(command, Duration::from_secs(1), 4 * 1024 * 1024, true)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,7 +211,17 @@ pub fn focused_window() -> Option<FocusTarget> {
 }
 
 /// Stdout of a helper that must not delay dictation. Reads at most 64 KiB.
-fn quick_output(mut command: Command, timeout: Duration) -> Option<String> {
+fn quick_output(command: Command, timeout: Duration) -> Option<String> {
+    bounded_output(command, timeout, 64 * 1024, false)
+}
+
+fn bounded_output(
+    mut command: Command,
+    timeout: Duration,
+    limit: u64,
+    require_success: bool,
+) -> Option<String> {
+    let deadline = Instant::now() + timeout;
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -230,12 +232,20 @@ fn quick_output(mut command: Command, timeout: Duration) -> Option<String> {
     let (sender, receiver) = std::sync::mpsc::channel();
     thread::spawn(move || {
         let mut bytes = Vec::new();
-        let _ = stdout.take(64 * 1024).read_to_end(&mut bytes);
+        let _ = stdout.take(limit).read_to_end(&mut bytes);
         let _ = sender.send(bytes);
     });
-    let bytes = receiver.recv_timeout(timeout).ok();
-    let _ = child.kill();
-    let _ = child.wait();
+    let bytes = receiver
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok();
+    if require_success && bytes.is_some() {
+        if !wait_for_status(child, deadline).ok()? {
+            return None;
+        }
+    } else {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
     // Untrimmed: a selection's leading indentation and trailing newline matter.
     let text = String::from_utf8_lossy(&bytes?).into_owned();
     (!text.trim().is_empty()).then_some(text)
@@ -464,6 +474,17 @@ pub fn deliver_text_to_checked(
     target: Option<&FocusTarget>,
     is_current: impl Fn() -> bool,
 ) -> Result<DeliveryOutcome> {
+    deliver_text_with_paste_check(text, target, is_current, || true)
+}
+
+/// Revalidate the destination after copying and activating the window.
+/// A failed check leaves the result on the clipboard for manual recovery.
+pub fn deliver_text_with_paste_check(
+    text: &str,
+    target: Option<&FocusTarget>,
+    is_current: impl Fn() -> bool,
+    can_paste: impl FnOnce() -> bool,
+) -> Result<DeliveryOutcome> {
     let session = env::var("XDG_SESSION_TYPE").unwrap_or_default();
     let x11 = session == "x11" && command_exists("xdotool");
     let wayland = session == "wayland" && command_exists("wtype");
@@ -487,8 +508,12 @@ pub fn deliver_text_to_checked(
             command.args(["windowactivate", "--sync", &target.window_id]);
             bounded_status(command, Duration::from_secs(2))
         },
-        // A refused or stolen activation still exits 0; check right before the key.
         |target| {
+            if !can_paste() {
+                return false;
+            }
+            // A refused or stolen activation still exits 0. Check focus last.
+            let Some(target) = target else { return true };
             let mut command = Command::new("xdotool");
             command.arg("getactivewindow");
             quick_output(command, Duration::from_millis(300))
@@ -516,12 +541,15 @@ pub fn deliver_text_to_checked(
 
 /// Whether a helper exited successfully within `timeout`; a slow one is killed.
 fn bounded_status(mut command: Command, timeout: Duration) -> Result<bool> {
-    let mut child = command
+    let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    let deadline = Instant::now() + timeout;
+    wait_for_status(child, Instant::now() + timeout)
+}
+
+fn wait_for_status(mut child: std::process::Child, deadline: Instant) -> Result<bool> {
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(status.success());
@@ -543,7 +571,7 @@ fn deliver_with_steps(
     copy: impl FnOnce(&str) -> Result<()>,
     settle: impl FnOnce(),
     activate: impl FnOnce(&FocusTarget) -> Result<bool>,
-    is_focused: impl FnOnce(&FocusTarget) -> bool,
+    verify_destination: impl FnOnce(Option<&FocusTarget>) -> bool,
     paste: impl FnOnce() -> Result<bool>,
 ) -> Result<DeliveryOutcome> {
     if !is_current() {
@@ -567,9 +595,7 @@ fn deliver_with_steps(
     {
         return manual();
     }
-    if let Some(target) = target
-        && !is_focused(target)
-    {
+    if !verify_destination(target) {
         return manual();
     }
     if !is_current() {
@@ -896,6 +922,35 @@ mod tests {
     }
 
     #[test]
+    fn selection_change_during_copy_or_activation_prevents_paste() {
+        let target = FocusTarget {
+            window_id: "42".into(),
+            app_name: None,
+        };
+        for destination in [None, Some(&target)] {
+            let changed = Cell::new(false);
+            let outcome = deliver_with_steps(
+                "rewrite",
+                destination,
+                || true,
+                |_| {
+                    changed.set(destination.is_none());
+                    Ok(())
+                },
+                || {},
+                |_| {
+                    changed.set(true);
+                    Ok(true)
+                },
+                |_| !changed.get(),
+                || panic!("never paste over another highlight"),
+            )
+            .unwrap();
+            assert_eq!(outcome, DeliveryOutcome::ManualRequired);
+        }
+    }
+
+    #[test]
     fn activation_that_leaves_another_window_focused_never_pastes() {
         let target = FocusTarget {
             window_id: "42".into(),
@@ -909,7 +964,7 @@ mod tests {
             |_| Ok(()),
             || {},
             |_| Ok(true),
-            |target| target.window_id == "7",
+            |target| target.is_some_and(|target| target.window_id == "7"),
             || {
                 pasted.set(true);
                 Ok(true)
@@ -937,6 +992,19 @@ mod tests {
         let start = Instant::now();
         assert!(quick_output(command, Duration::from_millis(30)).is_none());
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn device_probe_drops_stdout_from_a_failed_command() {
+        let mut failed = Command::new("sh");
+        failed.args(["-c", "printf 'stale-device'; exit 1"]);
+        assert!(bounded_output(failed, Duration::from_secs(2), 1024, true).is_none());
+        let mut ok = Command::new("sh");
+        ok.args(["-c", "printf 'default-device'"]);
+        assert_eq!(
+            bounded_output(ok, Duration::from_secs(2), 1024, true).as_deref(),
+            Some("default-device")
+        );
     }
 
     #[test]

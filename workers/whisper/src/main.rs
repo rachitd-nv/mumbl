@@ -1,19 +1,13 @@
-use anyhow::{Context, Result, bail};
-use mumbl_asr::{WorkerRequest, WorkerResponse};
+#[cfg(feature = "cuda")]
+use anyhow::bail;
+use anyhow::{Context, Result};
+use mumbl_asr::{WorkerRequest, worker};
 use mumbl_core::SpokenPiece;
-use std::{
-    fs,
-    io::{self, BufRead, Read, Seek, SeekFrom, Write},
-    path::PathBuf,
-    process::Command,
-};
+use std::process::Command;
 use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
     WhisperVadContext, WhisperVadContextParams, WhisperVadParams,
 };
-
-/// Bytes per millisecond of 16 kHz mono s16le audio.
-const BYTES_PER_MS: u64 = 32;
 
 struct Engine {
     ctx: WhisperContext,
@@ -62,11 +56,7 @@ fn speech_envelope(vad: &mut WhisperVadContext, audio: &[f32]) -> Result<Option<
 }
 
 fn main() -> Result<()> {
-    let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() != Some(std::ffi::OsStr::new("--model")) {
-        bail!("usage: mumbl-whisper-worker --model PATH")
-    }
-    let model = PathBuf::from(args.next().context("model path missing")?);
+    let model = worker::model_argument()?;
     verify_cuda_runtime()?;
     select_discrete_vulkan_gpu();
     let mut context_params = WhisperContextParameters::default();
@@ -109,61 +99,23 @@ fn main() -> Result<()> {
             "off (install with `mumblctl install-model silero-vad`)"
         }
     );
-    write_response(&WorkerResponse {
-        id: 0,
-        chunk: None,
-        ok: true,
-        text: if cfg!(feature = "cuda") {
-            "ready:cuda"
-        } else if cfg!(feature = "vulkan") {
-            "ready:vulkan"
-        } else {
-            "ready:cpu"
+    let backend = if cfg!(feature = "cuda") {
+        "cuda"
+    } else if cfg!(feature = "vulkan") {
+        "vulkan"
+    } else {
+        "cpu"
+    };
+    worker::serve(backend, |request| {
+        let result = transcribe(&mut engine, request);
+        // Never reuse a partially updated decoder after a failure.
+        if result.is_err()
+            && let Ok(fresh) = engine.ctx.create_state()
+        {
+            engine.state = fresh;
         }
-        .into(),
-        error: None,
-    })?;
-    for line in io::stdin().lock().lines() {
-        let line = line?;
-        let request: WorkerRequest = match serde_json::from_str(&line) {
-            Ok(value) => value,
-            Err(error) => {
-                write_response(&WorkerResponse {
-                    id: 0,
-                    chunk: None,
-                    ok: false,
-                    text: String::new(),
-                    error: Some(error.to_string()),
-                })?;
-                continue;
-            }
-        };
-        let response = match transcribe(&mut engine, &request) {
-            Ok(text) => WorkerResponse {
-                id: request.id,
-                chunk: request.chunk,
-                ok: true,
-                text,
-                error: None,
-            },
-            Err(error) => {
-                // A failed run may leave the state half-updated; start fresh so the
-                // next request does not inherit it.
-                if let Ok(fresh) = engine.ctx.create_state() {
-                    engine.state = fresh;
-                }
-                WorkerResponse {
-                    id: request.id,
-                    chunk: request.chunk,
-                    ok: false,
-                    text: String::new(),
-                    error: Some(format!("{error:#}")),
-                }
-            }
-        };
-        write_response(&response)?;
-    }
-    Ok(())
+        result
+    })
 }
 
 #[cfg(feature = "cuda")]
@@ -211,28 +163,6 @@ fn select_discrete_vulkan_gpu() {
             return;
         }
     }
-}
-
-/// Reads the requested byte range (or the whole file) of raw s16le audio.
-fn read_audio_range(request: &WorkerRequest) -> Result<Vec<u8>> {
-    let mut file = fs::File::open(&request.audio_path).context("open captured audio")?;
-    let total = file.metadata()?.len();
-    let offset = request.byte_offset.unwrap_or(0);
-    if !offset.is_multiple_of(2) {
-        bail!("audio byte offset must be even")
-    }
-    if offset > total {
-        bail!("audio byte offset is past the end of the capture")
-    }
-    let length = request
-        .byte_length
-        .unwrap_or(total - offset)
-        .min(total - offset);
-    let length = length - length % 2;
-    file.seek(SeekFrom::Start(offset))?;
-    let mut bytes = vec![0_u8; length as usize];
-    file.read_exact(&mut bytes).context("read captured audio")?;
-    Ok(bytes)
 }
 
 /// Budget actual tokens for vocabulary, screen text and recent raw speech.
@@ -289,15 +219,10 @@ fn prompt_tokens(ctx: &WhisperContext, request: &WorkerRequest) -> Result<Vec<i3
 }
 
 fn transcribe(engine: &mut Engine, request: &WorkerRequest) -> Result<String> {
-    let bytes = read_audio_range(request)?;
-    if bytes.len() < (100 * BYTES_PER_MS) as usize {
-        // Under 100 ms there is nothing Whisper can do; report silence.
+    let audio = worker::read_audio(request)?;
+    if audio.is_empty() {
         return Ok(String::new());
     }
-    let audio: Vec<f32> = bytes
-        .chunks_exact(2)
-        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
-        .collect();
     let (audio, offset_ms) = match engine.vad.as_mut() {
         Some(vad) => match speech_envelope(vad, &audio)? {
             None => return Ok(String::new()),
@@ -345,14 +270,6 @@ fn transcribe(engine: &mut Engine, request: &WorkerRequest) -> Result<String> {
     Ok(mumbl_core::join_pieces(&pieces))
 }
 
-fn write_response(response: &WorkerResponse) -> Result<()> {
-    let mut stdout = io::stdout().lock();
-    serde_json::to_writer(&mut stdout, response)?;
-    stdout.write_all(b"\n")?;
-    stdout.flush()?;
-    Ok(())
-}
-
 /// Tokenize without a token cap the text can exceed: whisper-rs 0.16 treats
 /// only `-1` as an error, so an overflow (`-N`) would set a bogus length.
 /// Byte-level BPE never yields more tokens than bytes.
@@ -370,27 +287,7 @@ fn append_recent_context(prompt: &mut Vec<i32>, context: &[i32], budget: usize) 
 #[cfg(test)]
 mod prompt_tests {
     use super::*;
-    #[test]
-    fn chunk_reads_complete_samples_within_capture_bounds() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("capture.raw");
-        fs::write(&path, [1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
-        let mut request = WorkerRequest::whole_file(1, path, None);
-        assert_eq!(
-            read_audio_range(&request).unwrap(),
-            [1, 2, 3, 4, 5, 6, 7, 8]
-        );
-        request.byte_offset = Some(2);
-        request.byte_length = Some(3);
-        assert_eq!(read_audio_range(&request).unwrap(), [3, 4]);
-        request.byte_length = Some(99);
-        assert_eq!(read_audio_range(&request).unwrap(), [3, 4, 5, 6, 7, 8]);
-        request.byte_offset = Some(3);
-        assert!(read_audio_range(&request).is_err());
-        request.byte_offset = Some(10);
-        assert!(read_audio_range(&request).is_err());
-    }
-
+    use std::path::PathBuf;
     #[test]
     #[ignore = "requires an installed tiny.en model"]
     fn long_vocabulary_and_screen_context_build_a_bounded_prompt() {

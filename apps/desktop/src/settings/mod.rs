@@ -2,16 +2,25 @@
 
 mod audio;
 mod diagnostics;
+mod dictation;
+mod feedback;
+mod history;
+mod icons;
 mod model;
-mod overview;
-mod text;
+mod output;
+mod shell;
+#[cfg(test)]
+mod tests;
 mod widgets;
 
+pub(crate) use feedback::SettingsCache;
 pub(crate) use widgets::*;
 
 use crate::overlay::MumblApp;
-use crate::session::{lock, save_config};
+use crate::session::{lock, phase_busy};
 use eframe::egui;
+use feedback::Availability;
+use icons::Icon;
 use mumbl_core::{SessionPhase, UserConfig};
 use std::{
     sync::atomic::Ordering,
@@ -19,79 +28,59 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) fn settings_viewport() -> egui::ViewportBuilder {
+    egui::ViewportBuilder::default()
+        .with_title("Mumbl Settings")
+        .with_icon(crate::icon::app_icon())
+        .with_app_id("io.mumbl.Mumbl")
+        .with_maximized(true)
+        // The window manager uses this size when the user restores the window.
+        .with_inner_size([780.0, 640.0])
+        .with_min_inner_size([620.0, 480.0])
+        .with_decorations(true)
+        .with_resizable(true)
+        .with_transparent(false)
+        .with_taskbar(true)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum SettingsPage {
-    Overview,
+    Dictation,
     Audio,
-    Model,
-    Text,
+    Output,
     Transforms,
+    History,
     Diagnostics,
+    AllModels,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Destination {
+    Microphone,
+    Timing,
+    Model,
+    MoreModels,
 }
 
 impl SettingsPage {
     pub(crate) const ALL: [Self; 6] = [
-        Self::Overview,
+        Self::Dictation,
         Self::Audio,
-        Self::Model,
-        Self::Text,
+        Self::Output,
         Self::Transforms,
+        Self::History,
         Self::Diagnostics,
     ];
-
     pub(crate) fn title(self) -> &'static str {
         match self {
-            Self::Overview => "Overview",
+            Self::Dictation => "Dictation",
             Self::Audio => "Audio",
-            Self::Model => "Model",
-            Self::Text => "Text",
+            Self::Output => "Output",
             Self::Transforms => "Transforms",
+            Self::History => "History",
             Self::Diagnostics => "Diagnostics",
+            Self::AllModels => "All models",
         }
-    }
-
-    pub(crate) fn subtitle(self) -> &'static str {
-        match self {
-            Self::Overview => "Dictation status and your past transcripts.",
-            Self::Audio => "Which microphone Mumbl listens to and how it segments speech.",
-            Self::Model => "The local Whisper model used for recognition.",
-            Self::Text => "How the transcript is delivered and cleaned up.",
-            Self::Transforms => "Polish writing or turn it into a prompt with local Ollama.",
-            Self::Diagnostics => "What this desktop session supports.",
-        }
-    }
-}
-
-/// System queries shown in Settings are refreshed on a timer rather than every
-/// frame; each one spawns a process.
-#[derive(Default)]
-pub(crate) struct SettingsCache {
-    pub(crate) sources: Vec<mumbl_platform::AudioSource>,
-    pub(crate) default_source: Option<String>,
-    pub(crate) report: Option<mumbl_platform::CapabilityReport>,
-    pub(crate) refreshed: Option<Instant>,
-}
-
-impl SettingsCache {
-    pub(crate) const TTL: Duration = Duration::from_secs(4);
-
-    pub(crate) fn refresh_if_stale(&mut self) {
-        if self.refreshed.is_none_or(|at| at.elapsed() > Self::TTL) {
-            self.refresh();
-        }
-    }
-
-    pub(crate) fn refresh(&mut self) {
-        let report = mumbl_platform::doctor();
-        self.sources = report
-            .audio_sources
-            .iter()
-            .filter(|source| !source.monitor)
-            .cloned()
-            .collect();
-        self.default_source = mumbl_platform::default_audio_source_name();
-        self.report = Some(report);
-        self.refreshed = Some(Instant::now());
     }
 }
 
@@ -203,167 +192,12 @@ pub(crate) fn apply_settings_style(style: &mut egui::Style) {
 }
 
 impl MumblApp {
-    /// Draws the whole Settings window. Returns true when it should close.
-    pub(crate) fn settings_ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &egui::Context,
-        phase: SessionPhase,
-    ) -> bool {
-        apply_settings_style(ui.style_mut());
-        ui.painter().rect_filled(ui.max_rect(), 0.0, theme::WINDOW);
-        self.settings_cache.refresh_if_stale();
-
-        egui::Panel::left("mumbl-settings-nav")
-            .exact_size(196.0)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::SIDEBAR)
-                    .inner_margin(egui::Margin::symmetric(14, 18)),
-            )
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add_space(4.0);
-                    let icon = app_icon_texture(ui.ctx());
-                    ui.add(egui::Image::new(&icon).fit_to_exact_size(egui::vec2(32.0, 32.0)));
-                    ui.add_space(2.0);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 1.0);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("Mumbl")
-                                    .size(16.0)
-                                    .family(crate::fonts::semibold()),
-                            );
-                            ui.label(muted(env!("MUMBL_BUILD")).size(11.0));
-                        });
-                        ui.label(muted("Offline dictation").size(11.5));
-                    });
-                });
-                ui.add_space(22.0);
-                for page in SettingsPage::ALL {
-                    let selected = self.settings_page == page;
-                    let text = egui::RichText::new(page.title())
-                        .size(14.5)
-                        .color(if selected { theme::TEXT } else { theme::MUTED });
-                    let button = egui::Button::new(if selected {
-                        text.family(crate::fonts::semibold())
-                    } else {
-                        text
-                    })
-                    .fill(if selected {
-                        theme::ACCENT.gamma_multiply(0.14)
-                    } else {
-                        egui::Color32::TRANSPARENT
-                    })
-                    .stroke(egui::Stroke::NONE)
-                    .corner_radius(egui::CornerRadius::same(8))
-                    .min_size(egui::vec2(ui.available_width(), 34.0));
-                    let response = ui.add(button);
-                    if selected {
-                        let bar = egui::Rect::from_min_size(
-                            response.rect.left_top() + egui::vec2(0.0, 9.0),
-                            egui::vec2(3.0, response.rect.height() - 18.0),
-                        );
-                        ui.painter()
-                            .rect_filled(bar, egui::CornerRadius::same(2), theme::ACCENT);
-                    }
-                    if response.clicked() {
-                        self.settings_page = page;
-                    }
-                }
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    ui.add_space(2.0);
-                    // Quit is deliberately quiet: it is always on screen, so it
-                    // must not shout. The title bar already closes the window.
-                    let quit = ui.add(
-                        egui::Button::new(muted("Quit Mumbl").size(13.5))
-                            .fill(egui::Color32::TRANSPARENT)
-                            .stroke(egui::Stroke::NONE)
-                            .min_size(egui::vec2(0.0, 30.0)),
-                    );
-                    if quit.clicked() {
-                        ctx.send_viewport_cmd_to(
-                            egui::ViewportId::ROOT,
-                            egui::ViewportCommand::Close,
-                        );
-                    }
-                });
-            });
-
-        egui::CentralPanel::default()
-            .frame(
-                // No panel margin: the scroll bar belongs at the window edge,
-                // so the page padding lives inside the scrolled content.
-                egui::Frame::new().fill(theme::WINDOW),
-            )
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        egui::Frame::new()
-                            .inner_margin(egui::Margin {
-                                left: 28,
-                                right: 28,
-                                top: 24,
-                                bottom: 12,
-                            })
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                let page = self.settings_page;
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(page.title())
-                                            .size(24.0)
-                                            .family(crate::fonts::semibold()),
-                                    );
-                                    if page == SettingsPage::Overview {
-                                        self.status_badge(ui, phase);
-                                    }
-                                });
-                                ui.label(muted(page.subtitle()));
-                                ui.add_space(16.0);
-                                match page {
-                                    SettingsPage::Overview => self.settings_overview(ui, phase),
-                                    SettingsPage::Audio => self.settings_audio(ui),
-                                    SettingsPage::Model => self.settings_model(ui),
-                                    SettingsPage::Text => self.settings_text(ui),
-                                    SettingsPage::Transforms => self.settings_transforms(ui),
-                                    SettingsPage::Diagnostics => self.settings_diagnostics(ui),
-                                }
-                                ui.add_space(12.0);
-                            });
-                    });
-            });
-        false
-    }
-
-    pub(crate) fn save_config_or_report(&self, config: &UserConfig) {
-        if let Err(error) = save_config(config) {
-            self.shared.set_error(format!("save settings: {error:#}"));
+    pub(crate) fn edit_config(&self, edit: impl FnOnce(&mut UserConfig)) -> bool {
+        if let Err(error) = self.shared.update_config(edit) {
+            self.shared
+                .set_error(format!("Could not save settings. {error:#}"));
+            return false;
         }
-    }
-
-    pub(crate) fn request_model(&self, profile: &mumbl_asr::ModelProfile) {
-        let shared = self.shared.clone();
-        let selected = profile.name.to_owned();
-        if !shared.model_installing.swap(true, Ordering::SeqCst) {
-            shared.set_status(format!("Checking or repairing {selected}…"));
-            thread::spawn(move || {
-                match mumbl_asr::install_model(&selected)
-                    .and_then(|_| shared.activate_model(&selected))
-                {
-                    Ok(()) => shared.set_status(format!("{selected} is installed and active.")),
-                    Err(error) => {
-                        shared.set_error(format!("{error:#}"));
-                        shared.set_status("Model check or repair failed.");
-                    }
-                }
-                shared.model_installing.store(false, Ordering::SeqCst);
-                shared.repaint();
-            });
-        }
+        true
     }
 }

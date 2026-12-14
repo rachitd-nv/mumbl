@@ -1,4 +1,7 @@
+pub mod worker;
+
 use anyhow::{Context, Result, bail};
+pub use mumbl_core::{DEFAULT_MODEL, PARAKEET_MODEL};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -10,7 +13,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const DEFAULT_MODEL: &str = "large-v3-turbo-q5_0";
+pub const WHISPER_TURBO_Q5: &str = "large-v3-turbo-q5_0";
+const PARAKEET_FILE: &str = "parakeet-unified-en-0.6b-Q8_0.gguf";
+const PARAKEET_REVISION: &str = "7e948f21b7bdbac698d3318db9d350f1096f3b6c";
+const PARAKEET_SHA256: &str = "4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795";
 
 /// Silero voice activity detection model used by the worker to trim silence
 /// and skip hallucination-prone empty audio. Installed on demand with
@@ -26,65 +32,72 @@ pub struct ModelProfile {
     pub approximate_size: &'static str,
     /// Recognises languages other than English.
     pub multilingual: bool,
-    /// The profile Mumbl suggests for most machines.
+    /// The first choice when the language filter includes this model.
     pub recommended: bool,
 }
 
-/// Profiles in the order Settings lists them: the recommendation first, then
-/// the rest from lightest to heaviest.
+/// The speech models offered in Settings.
 pub const MODEL_PROFILES: &[ModelProfile] = &[
     ModelProfile {
-        name: "large-v3-turbo-q5_0",
-        label: "Best (compact)",
-        description: "Near-best accuracy at a CPU-friendly size",
-        approximate_size: "574 MB",
-        multilingual: true,
+        name: PARAKEET_MODEL,
+        label: "Parakeet Unified",
+        description: "Fast English dictation with punctuation.",
+        approximate_size: "731 MB",
+        multilingual: false,
         recommended: true,
     },
     ModelProfile {
+        name: WHISPER_TURBO_Q5,
+        label: "Whisper Turbo Q5",
+        description: "A smaller Turbo model for everyday dictation.",
+        approximate_size: "574 MB",
+        multilingual: true,
+        recommended: false,
+    },
+    ModelProfile {
         name: "tiny.en",
-        label: "Fast",
-        description: "Lowest latency, basic accuracy",
+        label: "Whisper Tiny",
+        description: "The smallest Whisper model.",
         approximate_size: "75 MB",
         multilingual: false,
         recommended: false,
     },
     ModelProfile {
         name: "base.en",
-        label: "Balanced",
-        description: "Better accuracy with moderate CPU use",
+        label: "Whisper Base",
+        description: "A balance of speed and accuracy on a CPU.",
         approximate_size: "142 MB",
         multilingual: false,
         recommended: false,
     },
     ModelProfile {
         name: "small.en",
-        label: "Accurate",
-        description: "Good accuracy on any CPU",
+        label: "Whisper Small",
+        description: "More accurate than Base, with a longer wait.",
         approximate_size: "466 MB",
         multilingual: false,
         recommended: false,
     },
     ModelProfile {
         name: "medium.en",
-        label: "Precise",
-        description: "Fewer errors; slow without a GPU",
+        label: "Whisper Medium",
+        description: "Fewer errors than Small. Faster with a GPU.",
         approximate_size: "1.5 GB",
         multilingual: false,
         recommended: false,
     },
     ModelProfile {
         name: "large-v3-turbo",
-        label: "Best (faster)",
-        description: "Near-best accuracy with lower latency",
+        label: "Whisper Turbo",
+        description: "Shorter waits after you stop speaking.",
         approximate_size: "1.6 GB",
         multilingual: true,
         recommended: false,
     },
     ModelProfile {
         name: "large-v3",
-        label: "Best (accuracy)",
-        description: "Highest accuracy; slow without a GPU",
+        label: "Whisper Large v3",
+        description: "Fewer errors, with a longer wait for text.",
         approximate_size: "3.1 GB",
         multilingual: true,
         recommended: false,
@@ -95,13 +108,31 @@ pub const MODEL_PROFILES: &[ModelProfile] = &[
 pub fn canonical_model_name(name: &str) -> &str {
     if VAD_MODEL_ALIASES.contains(&name) {
         VAD_MODEL
+    } else if name == "parakeet" {
+        PARAKEET_MODEL
     } else {
         name
     }
 }
 
+pub fn english_only(name: &str) -> bool {
+    let name = canonical_model_name(name);
+    MODEL_PROFILES
+        .iter()
+        .find(|p| p.name == name)
+        .map_or_else(|| name.ends_with(".en"), |p| !p.multilingual)
+}
+
 pub fn model_path(name: &str) -> PathBuf {
-    mumbl_platform::model_dir().join(format!("ggml-{}.bin", canonical_model_name(name)))
+    let dir = mumbl_platform::model_dir();
+    match canonical_model_name(name) {
+        PARAKEET_MODEL => dir.join(PARAKEET_FILE),
+        name => dir.join(format!("ggml-{name}.bin")),
+    }
+}
+
+fn is_parakeet_file(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == PARAKEET_FILE)
 }
 
 pub fn vad_model_path() -> PathBuf {
@@ -134,10 +165,15 @@ pub fn model_url(name: &str) -> Result<String> {
         "small",
         "medium",
         "large-v3-turbo",
-        "large-v3-turbo-q5_0",
+        WHISPER_TURBO_Q5,
         "large-v3",
     ];
     let name = canonical_model_name(name);
+    if name == PARAKEET_MODEL {
+        return Ok(format!(
+            "https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/{PARAKEET_REVISION}/{PARAKEET_FILE}"
+        ));
+    }
     if name == VAD_MODEL {
         return Ok(format!(
             "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-{name}.bin"
@@ -151,8 +187,8 @@ pub fn model_url(name: &str) -> Result<String> {
     ))
 }
 
-/// Installing a speech model also fetches the small Silero model, without
-/// which Whisper can invent phrases from silence. Its failure is not fatal.
+/// Both recognisers use the small Silero model to reject quiet recordings.
+/// A failed VAD download is not fatal.
 pub fn install_model(name: &str) -> Result<PathBuf> {
     let name = canonical_model_name(name);
     let path = install_one_model(name)?;
@@ -177,14 +213,18 @@ fn install_one_model(name: &str) -> Result<PathBuf> {
 
 fn download_verified_model(url: &str, destination: &Path, minimum_size: u64) -> Result<PathBuf> {
     fs::create_dir_all(destination.parent().context("model path has no parent")?)?;
-    let partial = destination.with_extension("bin.partial");
-    let expected_digest = remote_sha256(url)?;
+    let partial = destination.with_added_extension("partial");
+    let expected_digest = if is_parakeet_file(destination) {
+        PARAKEET_SHA256.to_owned()
+    } else {
+        remote_sha256(url)?
+    };
     if destination.is_file()
         && destination.metadata()?.len() >= minimum_size
         && sha256_file(destination)? == expected_digest
     {
         fs::write(
-            destination.with_extension("bin.sha256"),
+            destination.with_added_extension("sha256"),
             format!("{expected_digest}\n"),
         )?;
         return Ok(destination.to_path_buf());
@@ -222,7 +262,7 @@ fn download_verified_model(url: &str, destination: &Path, minimum_size: u64) -> 
     }
     fs::rename(&partial, destination).context("atomically install downloaded model")?;
     fs::write(
-        destination.with_extension("bin.sha256"),
+        destination.with_added_extension("sha256"),
         format!("{digest}\n"),
     )?;
     Ok(destination.to_path_buf())
@@ -240,7 +280,7 @@ fn verify_model_path(path: &Path, minimum_size: u64) -> Result<()> {
     if fs::metadata(path)?.len() < minimum_size {
         bail!("model file is unexpectedly small")
     }
-    let checksum_path = path.with_extension("bin.sha256");
+    let checksum_path = path.with_added_extension("sha256");
     let expected = fs::read_to_string(&checksum_path)
         .with_context(|| {
             format!(
@@ -256,7 +296,7 @@ fn verify_model_path(path: &Path, minimum_size: u64) -> Result<()> {
             checksum_path.display()
         )
     }
-    if sha256_file(path)? != expected {
+    if (is_parakeet_file(path) && expected != PARAKEET_SHA256) || sha256_file(path)? != expected {
         bail!("installed model checksum mismatch; use Repair in Settings")
     }
     Ok(())
@@ -310,7 +350,7 @@ pub fn remove_model(name: &str) -> Result<()> {
         bail!("model '{name}' is not installed")
     }
     fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
-    let _ = fs::remove_file(path.with_extension("bin.sha256"));
+    let _ = fs::remove_file(path.with_added_extension("sha256"));
     Ok(())
 }
 
@@ -418,9 +458,12 @@ pub struct WorkerClient {
 impl WorkerClient {
     pub fn spawn(worker: &Path, model: &Path) -> Result<Self> {
         let mut command = Command::new(worker);
+        // transcribe.cpp's tensor dumps include audio features and are
+        // independent of both its log settings and Mumbl's snippet preference.
+        command.env_remove("TRANSCRIBE_DUMP_DIR");
         if worker
             .file_name()
-            .is_some_and(|name| name == "mumbl-whisper-worker-gpu")
+            .is_some_and(|name| name == worker_names(model).1)
         {
             let existing = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
             let cuda_paths = [
@@ -475,10 +518,20 @@ impl WorkerClient {
 
     pub fn spawn_preferred(model: &Path) -> Result<Self> {
         verify_model_path(model, 500_000)?;
-        Self::spawn_from_candidates(model, sibling_workers()?)
+        Self::spawn_from_candidates(model, sibling_workers_for(model)?, false)
     }
 
-    fn spawn_from_candidates(model: &Path, workers: Vec<PathBuf>) -> Result<Self> {
+    pub fn spawn_for_retry(model: &Path) -> Result<Self> {
+        verify_model_path(model, 500_000)?;
+        Self::spawn_from_candidates(model, sibling_workers_for(model)?, true)
+    }
+
+    fn spawn_from_candidates(model: &Path, mut workers: Vec<PathBuf>, retry: bool) -> Result<Self> {
+        // The GPU can pass a short warm-up but fail a longer request. Only
+        // auto mode offers both workers. Honour an explicit backend choice.
+        if retry && is_parakeet_file(model) {
+            workers.reverse();
+        }
         let mut failures = Vec::new();
         for worker in workers {
             match Self::spawn(&worker, model) {
@@ -602,11 +655,20 @@ pub fn sibling_worker() -> Result<PathBuf> {
     }
 }
 
-pub fn sibling_workers() -> Result<Vec<PathBuf>> {
+fn worker_names(model: &Path) -> (&'static str, &'static str) {
+    if is_parakeet_file(model) {
+        ("mumbl-parakeet-worker", "mumbl-parakeet-worker-gpu")
+    } else {
+        ("mumbl-whisper-worker", "mumbl-whisper-worker-gpu")
+    }
+}
+
+fn sibling_workers_for(model: &Path) -> Result<Vec<PathBuf>> {
     let exe = std::env::current_exe()?;
     let directory = exe.parent().context("executable has no parent")?;
-    let cpu = directory.join("mumbl-whisper-worker");
-    let gpu = directory.join("mumbl-whisper-worker-gpu");
+    let (cpu, gpu) = worker_names(model);
+    let cpu = directory.join(cpu);
+    let gpu = directory.join(gpu);
     match std::env::var("MUMBL_ASR_BACKEND").as_deref() {
         Ok("cpu") => Ok(vec![cpu]),
         Ok("gpu") | Ok("cuda") | Ok("vulkan") => Ok(vec![gpu]),
@@ -680,9 +742,53 @@ mod tests {
     }
 
     #[test]
+    fn parakeet_uses_its_own_worker_and_pinned_english_model() {
+        let path = model_path("parakeet");
+        assert_eq!(path, model_path(PARAKEET_MODEL));
+        assert!(path.ends_with(PARAKEET_FILE));
+        let url = model_url(PARAKEET_MODEL).unwrap();
+        assert!(url.ends_with(&format!("/{PARAKEET_REVISION}/{PARAKEET_FILE}")));
+        assert!(english_only("parakeet") && english_only(PARAKEET_MODEL));
+        assert!(english_only("tiny.en") && !english_only(WHISPER_TURBO_Q5));
+        assert_eq!(
+            worker_names(&path),
+            ("mumbl-parakeet-worker", "mumbl-parakeet-worker-gpu")
+        );
+        assert_eq!(
+            worker_names(&model_path(WHISPER_TURBO_Q5)),
+            ("mumbl-whisper-worker", "mumbl-whisper-worker-gpu")
+        );
+        assert_eq!(
+            model_path(WHISPER_TURBO_Q5).with_added_extension("sha256"),
+            model_path(WHISPER_TURBO_Q5).with_extension("bin.sha256")
+        );
+    }
+
+    #[test]
+    fn parakeet_rejects_a_different_model_even_with_a_matching_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join(PARAKEET_FILE);
+        fs::write(&model, b"wrong model").unwrap();
+        fs::write(
+            model.with_added_extension("sha256"),
+            sha256_file(&model).unwrap(),
+        )
+        .unwrap();
+        assert!(verify_model_path(&model, 1).is_err());
+        let source = dir.path().join("download");
+        fs::write(&source, b"corrupt model").unwrap();
+        let url = format!("file://{}", source.display());
+        let error = download_verified_model(&url, &model, 1).unwrap_err();
+        assert!(error.to_string().contains("checksum mismatch"));
+        assert_eq!(fs::read(&model).unwrap(), b"wrong model");
+        assert!(!model.with_added_extension("partial").exists());
+    }
+
+    #[test]
     fn exactly_one_profile_is_recommended_and_listed_first() {
         assert_eq!(MODEL_PROFILES.iter().filter(|p| p.recommended).count(), 1);
         assert!(MODEL_PROFILES[0].recommended);
+        assert_eq!(MODEL_PROFILES[0].name, PARAKEET_MODEL);
     }
 
     #[test]
@@ -808,8 +914,34 @@ mod tests {
         fs::set_permissions(&gpu, fs::Permissions::from_mode(0o700)).unwrap();
         fake_worker(&cpu, r#"{"id":1,"ok":true,"text":"ok","error":null}"#);
         let model = dir.path().join("unused-model");
-        let client = WorkerClient::spawn_from_candidates(&model, vec![gpu, cpu]).unwrap();
+        let client = WorkerClient::spawn_from_candidates(&model, vec![gpu, cpu], false).unwrap();
         assert_eq!(client.backend(), "test");
+    }
+
+    #[test]
+    fn parakeet_retries_with_cpu_when_an_accelerator_failed_after_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let gpu = dir.path().join("mumbl-parakeet-worker-gpu");
+        let cpu = dir.path().join("mumbl-parakeet-worker");
+        fake_worker(
+            &gpu,
+            r#"{"id":1,"ok":false,"text":"","error":"kernel failed"}"#,
+        );
+        fake_worker(
+            &cpu,
+            r#"{"id":1,"ok":true,"text":"recovered","error":null}"#,
+        );
+        let model = dir.path().join(PARAKEET_FILE);
+        let request = WorkerRequest::whole_file(1, dir.path().join("audio.raw"), None);
+        let candidates = vec![gpu.clone(), cpu];
+        let run = |workers, retry| {
+            WorkerClient::spawn_from_candidates(&model, workers, retry)
+                .unwrap()
+                .transcribe(&request)
+        };
+        assert!(run(candidates.clone(), false).is_err());
+        assert_eq!(run(candidates, true).unwrap(), "recovered");
+        assert!(run(vec![gpu], true).is_err());
     }
 
     #[test]

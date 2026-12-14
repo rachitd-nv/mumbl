@@ -1,0 +1,323 @@
+use super::*;
+use egui::{Response, Ui};
+
+impl MumblApp {
+    pub(super) fn settings_dictation(&mut self, ui: &mut Ui) {
+        let hold = self.shared.push_to_talk_ready.load(Ordering::SeqCst);
+        let (mut tap, mut streaming, first) = {
+            let config = lock(&self.shared.config);
+            (config.tap_to_toggle, config.streaming, !config.has_dictated)
+        };
+        section(ui, "Recording");
+        group(ui, |ui| {
+            let hint = if hold {
+                ""
+            } else {
+                "Keyboard access is unavailable."
+            };
+            row(
+                ui,
+                Some(Icon::Keyboard),
+                "Hold to dictate",
+                hint,
+                120.,
+                |ui| {
+                    if hold {
+                        ui.spacing_mut().item_spacing.x = 5.;
+                        key_cap(ui, "Ctrl");
+                        ui.label(muted("+").size(12.));
+                        key_cap(ui, "Super");
+                    } else {
+                        ui.label("Hold the dash");
+                    }
+                },
+            );
+            rule(ui);
+            row(
+                ui,
+                Some(Icon::Tap),
+                "Tap to toggle",
+                if hold {
+                    "Tap to start or finish. Escape cancels."
+                } else {
+                    "Requires the keyboard shortcut."
+                },
+                42.,
+                |ui| {
+                    ui.add_enabled_ui(hold, |ui| {
+                        if switch(ui, "Tap to toggle", &mut tap).changed() {
+                            self.edit_config(|c| c.tap_to_toggle = tap);
+                        }
+                    });
+                },
+            );
+            rule(ui);
+            self.microphone_row(ui);
+        });
+        ui.add_space(20.);
+        section(ui, "Recognition");
+        group(ui, |ui| {
+            self.model_summary(ui);
+            rule(ui);
+            self.language_row(ui);
+            rule(ui);
+            row(
+                ui,
+                Some(Icon::Clock),
+                "Transcribe while recording",
+                "Process finished phrases as you pause.",
+                42.,
+                |ui| {
+                    let response = switch(ui, "Transcribe while recording", &mut streaming);
+                    self.focus_destination(Destination::Timing, &response);
+                    if response.changed() {
+                        self.edit_config(|c| c.streaming = streaming);
+                    }
+                },
+            );
+        });
+        ui.add_space(12.);
+        let paste_unavailable = !self.shared.automatic_paste_allowed()
+            || self
+                .settings_cache
+                .desktop()
+                .report
+                .as_ref()
+                .is_some_and(|r| r.automatic_delivery.is_none());
+        if paste_unavailable {
+            ui.label(
+                muted("Automatic paste is unavailable here. Copy your text from History.")
+                    .size(13.),
+            );
+            ui.add_space(8.);
+        }
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 6.;
+            ui.spacing_mut().interact_size.y = 22.;
+            egui::CollapsingHeader::new(muted("How to dictate").size(13.))
+                .id_salt(("dictation-help", first))
+                .default_open(first)
+                .show(ui, |ui| {
+                    ui.label("Focus a text field, hold the dash while speaking, then release it. Mumbl never presses Enter.");
+                    if hold {
+                        ui.label("You can also hold Super (the Windows key) + Ctrl. Release either key to finish.");
+                    } else {
+                        ui.label("On Wayland, enable keyboard access for Super + Ctrl. For a GNOME toggle shortcut, run mumblctl bind-gnome.");
+                    }
+                    if !paste_unavailable {
+                        ui.label("Mumbl pastes automatically. If the text is missing, copy it from History.");
+                    }
+                });
+        });
+    }
+
+    pub(super) fn focus_destination(&mut self, destination: Destination, response: &Response) {
+        if self.settings_cache.focus == Some(destination) {
+            response.scroll_to_me(Some(egui::Align::Center));
+            response.request_focus();
+            self.settings_cache.focus = None;
+        }
+    }
+
+    fn microphone_row(&mut self, ui: &mut Ui) {
+        let current = lock(&self.shared.config).microphone.clone();
+        let mut next = current.clone();
+        let desktop = self.settings_cache.desktop();
+        let detail = match (
+            desktop.report.is_some(),
+            desktop.device(current.as_deref()),
+            &current,
+        ) {
+            (false, _, _) => "Checking input devices…".into(),
+            (_, Some(device), _) => device.to_owned(),
+            (_, None, Some(name)) => format!("{name} is unavailable"),
+            (_, None, None) if desktop.sources().is_empty() => {
+                "No microphones detected. Refresh in Diagnostics.".into()
+            }
+            _ => "Follows your system input.".into(),
+        };
+        let value = if current.is_none() {
+            "System default"
+        } else {
+            "Specific device"
+        };
+        let response = row(ui, Some(Icon::Mic), "Microphone", &detail, 136., |ui| {
+            let response = value_button(ui, "Microphone", value, Icon::Down);
+            let default = desktop.device(None).map_or_else(
+                || "System default".to_owned(),
+                |name| format!("System default · {name}"),
+            );
+            picker(
+                &response,
+                320.,
+                &mut next,
+                std::iter::once((None, default.as_str())).chain(
+                    desktop
+                        .sources()
+                        .iter()
+                        .map(|source| (Some(source.name.clone()), source.description.as_str())),
+                ),
+            );
+            response
+        });
+        self.focus_destination(Destination::Microphone, &response);
+        if next != current {
+            self.edit_config(|c| c.microphone = next);
+        }
+    }
+
+    fn model_summary(&mut self, ui: &mut Ui) {
+        let model = lock(&self.shared.config).model.clone();
+        let profile = mumbl_asr::MODEL_PROFILES.iter().find(|p| p.name == model);
+        let name = profile.map_or(model.as_str(), |p| p.label);
+        let state = self.settings_cache.models().availability(&model, &model);
+        let missing = state == Availability::Missing;
+        let detail = match (state, profile) {
+            (Availability::Selected, Some(_))
+                if self.shared.model_load_failed.load(Ordering::SeqCst) =>
+            {
+                "Open All models to verify or repair this model.".to_owned()
+            }
+            (Availability::Checking, _) => "Checking local models…".to_string(),
+            (Availability::Missing, Some(p)) => format!("{name} · {}", p.approximate_size),
+            (Availability::Missing, None) => format!("{name} is not installed."),
+            (_, None) => name.to_owned(),
+            _ => String::new(),
+        };
+        let width = if missing { 218. } else { 162. };
+        row(ui, Some(Icon::Wave), "Speech model", &detail, width, |ui| {
+            if let (true, Some(p)) = (missing, profile) {
+                let busy = self.settings_cache.target.is_some()
+                    || phase_busy(lock(&self.shared.machine).phase());
+                let action = if self.settings_cache.target == Some(p.name) {
+                    "Working…"
+                } else {
+                    "Download"
+                };
+                if primary_button(ui, action, !busy).clicked() {
+                    self.request_model(p.name, model::Action::Install);
+                }
+            }
+            let response = value_button(
+                ui,
+                "All models",
+                if missing || profile.is_none() {
+                    "All models"
+                } else {
+                    name
+                },
+                Icon::Chevron,
+            )
+            .on_hover_text("All models");
+            self.focus_destination(Destination::Model, &response);
+            if response.clicked() {
+                self.navigate(SettingsPage::AllModels);
+            }
+        });
+    }
+}
+
+pub(super) fn picker<'a, T: PartialEq>(
+    response: &Response,
+    width: f32,
+    current: &mut T,
+    options: impl IntoIterator<Item = (T, &'a str)>,
+) {
+    // A popup is its own egui layer. Disabling the trigger doesn't disable an
+    // already open popup, for example when an English-only model finishes loading.
+    if !response.enabled() {
+        egui::Popup::close_id(&response.ctx, egui::Popup::default_response_id(response));
+        return;
+    }
+    let popup = egui::Popup::menu(response)
+        .style(|style: &mut egui::Style| {
+            apply_settings_style(style);
+            style.spacing.button_padding = egui::vec2(10., 7.);
+            style.visuals.selection.bg_fill = theme::ACCENT.gamma_multiply(0.22);
+        })
+        .frame(
+            egui::Frame::popup(&response.ctx.style_of(egui::Theme::Dark))
+                .stroke(egui::Stroke::new(1., theme::FIELD_HOVER))
+                .fill(theme::CARD)
+                .inner_margin(7)
+                .corner_radius(9),
+        )
+        .sense(egui::Sense::CLICK)
+        .width(width);
+    let opened = response.clicked();
+    let was_open = popup.is_open();
+    let id = popup.get_id();
+    popup.show(|ui| {
+        ui.set_width(width - 16.);
+        ui.spacing_mut().item_spacing.y = 3.;
+        let mut scroll = egui::ScrollArea::vertical().max_height(235.);
+        if opened {
+            scroll = scroll.vertical_scroll_offset(0.);
+        }
+        scroll.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // egui's spatial focus search can otherwise select a button
+            // underneath the popup. Keep arrow navigation within this list.
+            let mut choices = Vec::new();
+            let mut selected = 0;
+            for (value, label) in options {
+                let active = *current == value;
+                if active {
+                    selected = choices.len();
+                }
+                let choice = ui.add(
+                    egui::Button::selectable(active, egui::RichText::new(label).size(13.))
+                        .corner_radius(5)
+                        .wrap()
+                        .min_size(egui::vec2(ui.available_width(), 32.)),
+                );
+                focus_ring(ui, &choice, 5);
+                if choice.clicked() {
+                    *current = value;
+                    ui.close();
+                    return;
+                }
+                choices.push(choice);
+            }
+            let focused = choices.iter().position(Response::has_focus);
+            let index = focused.unwrap_or(selected);
+            let key = ui.input_mut(|i| {
+                [
+                    egui::Key::ArrowUp,
+                    egui::Key::ArrowDown,
+                    egui::Key::ArrowLeft,
+                    egui::Key::ArrowRight,
+                    egui::Key::Home,
+                    egui::Key::End,
+                ]
+                .into_iter()
+                .find(|k| i.consume_key(egui::Modifiers::NONE, *k))
+            });
+            let last = choices.len().saturating_sub(1);
+            let next = match key {
+                Some(egui::Key::ArrowUp) => index.saturating_sub(1),
+                Some(egui::Key::ArrowDown) => (index + 1).min(last),
+                Some(egui::Key::Home) => 0,
+                Some(egui::Key::End) => last,
+                _ => index,
+            };
+            // The first pass sizes a new popup before it can take focus.
+            if (opened || focused.is_none() || key.is_some())
+                && let Some(choice) = choices.get(next)
+            {
+                ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+                choice.request_focus();
+                choice.scroll_to_me(None);
+            }
+        });
+        if ui.input(|i| i.key_pressed(egui::Key::Tab)) {
+            ui.close();
+        }
+    });
+    if was_open
+        && !egui::Popup::is_id_open(&response.ctx, id)
+        && !response.ctx.input(|i| i.key_pressed(egui::Key::Tab))
+    {
+        response.request_focus();
+    }
+}
