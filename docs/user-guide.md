@@ -196,7 +196,7 @@ must be running.
 
 Mumbl copies each completed dictation and sends a paste shortcut where supported. This also applies if you turned off automatic paste in an earlier version. Applications rarely confirm receipt, so check the target field. If the text is missing, copy it from **History** and paste it manually.
 
-On X11, Mumbl tries to return to the original window. If that fails, it leaves the transcript on the clipboard. On Wayland, keep the intended field focused until the text appears.
+On X11, if Mumbl cannot tell which window you dictated into, or cannot return focus to it, it leaves the transcript on the clipboard instead of pasting into another window. On Wayland, keep the intended field focused until the text appears.
 
 For recognised X11 terminals such as GNOME Terminal, Konsole and kitty, Mumbl uses `Ctrl+Shift+V`, removes trailing line breaks and leaves multiline text on the clipboard for review. Each dictation starts a new command without a leading space. For xterm, urxvt and Wayland terminals, dictate into Scratchpad first and copy the reviewed text into the terminal.
 

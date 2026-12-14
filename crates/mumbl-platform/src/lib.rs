@@ -734,7 +734,7 @@ pub fn notify(summary: &str, body: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::Cell, fs};
+    use std::{cell::Cell, fs, os::unix::fs::PermissionsExt};
 
     #[test]
     fn parses_xrandr_monitor_geometry() {
@@ -941,44 +941,68 @@ mod tests {
 
     #[test]
     fn x11_paste_without_a_known_target_only_copies() {
-        // focused_window() returns None when the xdotool lookup fails or is empty.
-        let deliver = |target: Option<&FocusTarget>, target_required| {
-            let copies = Cell::new(0);
-            let pasted = Cell::new(false);
-            let outcome = deliver_with_steps(
-                "text",
-                target,
-                target_required,
-                || true,
-                |_| {
-                    copies.set(copies.get() + 1);
-                    Ok(())
-                },
-                || {},
-                |_| Ok(true),
-                |_| true,
-                || {
-                    pasted.set(true);
-                    Ok(true)
-                },
-            )
-            .unwrap();
-            (outcome, copies.get(), pasted.get())
+        const CHILD_DIR: &str = "MUMBL_X11_TARGET_TEST_DIR";
+        let Some(dir) = env::var_os(CHILD_DIR).map(PathBuf::from) else {
+            // Fake X11 helpers on an isolated PATH, in a child so the env stays local.
+            let dir = tempfile::tempdir().unwrap();
+            let fake = |name: &str, body: &str| {
+                let path = dir.path().join(name);
+                fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            };
+            // Shell builtins only: PATH holds nothing but these fakes.
+            fake("xclip", "while read -r _; do :; done");
+            fake(
+                "xdotool",
+                &format!(
+                    "cd '{}'\necho \"$*\" >> log\n[ \"$1\" = getactivewindow ] || exit 0\n\
+                     read -r active < active\n\
+                     case $active in fail) exit 1 ;; empty) ;; *) echo \"$active\" ;; esac",
+                    dir.path().display()
+                ),
+            );
+            let output = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::x11_paste_without_a_known_target_only_copies",
+                ])
+                .env(CHILD_DIR, dir.path())
+                .env("PATH", dir.path())
+                .env("XDG_SESSION_TYPE", "x11")
+                .env_remove("DISPLAY")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
         };
-        assert_eq!(
-            deliver(None, true),
-            (DeliveryOutcome::ManualRequired, 1, false)
-        );
-        let target = FocusTarget {
-            window_id: "42".into(),
-            app_name: None,
+        let run = |active: &str, deliver: &dyn Fn() -> Result<DeliveryOutcome>| {
+            fs::write(dir.join("active"), active).unwrap();
+            let _ = fs::remove_file(dir.join("log"));
+            let outcome = deliver().unwrap();
+            let log = fs::read_to_string(dir.join("log")).unwrap_or_default();
+            (outcome, log.lines().any(|line| line.starts_with("key ")))
         };
+        let automatic = || deliver_text_to_checked("text", focused_window().as_ref(), || true);
+        // A failed or empty window lookup copies only.
         assert_eq!(
-            deliver(Some(&target), true),
-            (DeliveryOutcome::Attempted, 1, true)
+            run("fail", &automatic),
+            (DeliveryOutcome::ManualRequired, false)
         );
+        assert_eq!(
+            run("empty", &automatic),
+            (DeliveryOutcome::ManualRequired, false)
+        );
+        assert_eq!(run("42", &automatic), (DeliveryOutcome::Attempted, true));
         // mumblctl test-insert pastes into whatever the user focused.
-        assert_eq!(deliver(None, false), (DeliveryOutcome::Attempted, 1, true));
+        assert_eq!(
+            run("fail", &|| deliver_text("text")),
+            (DeliveryOutcome::Attempted, true)
+        );
     }
 
     #[test]
