@@ -16,6 +16,7 @@ pub(crate) enum Icon {
     Clock,
     Chevron,
     Down,
+    More,
     Back,
     Quit,
     Search,
@@ -151,6 +152,11 @@ pub(super) fn draw(painter: &Painter, center: Pos2, icon: Icon, color: Color32) 
         }
         Icon::Back => {
             path(&[(2, -5), (-3, 0), (2, 5)]);
+        }
+        Icon::More => {
+            for x in [-5., 0., 5.] {
+                painter.circle_filled(p(x, 0.), 1.35, color);
+            }
         }
         Icon::Quit => {
             painter.add(egui::Shape::line(

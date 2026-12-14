@@ -238,7 +238,7 @@ fn narrow_actions_and_long_values_stay_inside_the_pane() {
                 );
             }
             if page == SettingsPage::AllModels {
-                let action = label(&out, "Verify / repair");
+                let action = label(&out, "In use");
                 let details = labels(&out).find(|(s, _)| s.contains("574 MB")).unwrap().1;
                 assert!(!details.intersects(action));
             }
@@ -283,12 +283,6 @@ fn render_settings() {
     {
         for size in [DEFAULT, MIN] {
             let mut app = fixture(page, "Built-in Audio Analog Stereo");
-            if page == SettingsPage::AllModels {
-                app.settings_cache
-                    .fixture_models()
-                    .sizes
-                    .insert("tiny.en".into(), Some(75_000_000));
-            }
             if page == SettingsPage::History {
                 populate(&app, 5);
             }
@@ -308,6 +302,30 @@ fn render_settings() {
             }
         }
     }
+    let mut models = fixture(SettingsPage::AllModels, "Studio microphone");
+    for (name, bytes) in [
+        ("tiny.en", 77_704_715),
+        ("large-v3", 3_095_033_483),
+        ("large-v3-turbo", 1_624_555_275),
+    ] {
+        models
+            .settings_cache
+            .fixture_models()
+            .sizes
+            .insert(name.into(), Some(bytes));
+    }
+    lock(&models.shared.config).model = "large-v3-turbo".to_owned();
+    lock(&models.shared.config).language = Some("en".to_owned());
+    capture(
+        &mut models,
+        "Installed models",
+        [1080, 720],
+        SessionPhase::Idle,
+    );
+    models.settings_cache.more_models = true;
+    capture(&mut models, "More models", DEFAULT, SessionPhase::Idle);
+    lock(&models.shared.config).model = "tiny.en".to_owned();
+    capture(&mut models, "More models", MIN, SessionPhase::Idle);
     for size in [DEFAULT, MIN] {
         let mut app = fixture(SettingsPage::Dictation, LONG_DEVICE);
         app.settings_cache
@@ -441,12 +459,164 @@ fn key(app: &mut MumblApp, ctx: &egui::Context, key: egui::Key) -> egui::FullOut
 }
 
 #[test]
+fn model_comparison_separates_the_four_english_choices() {
+    let mut app = fixture(SettingsPage::AllModels, "Studio");
+    let (ctx, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
+    let more = label(&out, "4 more models");
+    let profiles = mumbl_asr::MODEL_PROFILES;
+    assert_eq!(profiles.iter().filter(|p| p.multilingual).count(), 3);
+    for p in profiles {
+        assert_eq!(labels(&out).any(|(s, _)| s == p.label), p.multilingual);
+    }
+    label(&out, "Download 1.6 GB");
+    label(&out, "Download 3.1 GB");
+    assert!(!labels(&out).any(|(s, _)| matches!(s, "Remove model" | "Verify / repair")));
+    click(&mut app, &ctx, more.center());
+    let expanded = input(&mut app, &ctx, vec![]);
+    label(&expanded, "English-only models");
+    for p in profiles.iter().filter(|p| !p.multilingual) {
+        label(&expanded, p.label);
+    }
+    assert!(!labels(&expanded).any(|(s, _)| s == "Whisper Large v3"));
+    let closed = key(&mut app, &ctx, egui::Key::Escape);
+    let more = label(&closed, "4 more models").center();
+    let focus = ctx.memory(|m| m.focused()).unwrap();
+    assert!(ctx.read_response(focus).unwrap().rect.contains(more));
+    assert_eq!(app.settings_page, SettingsPage::AllModels);
+    assert!(!labels(&closed).any(|(s, _)| s == "Whisper Tiny"));
+    assert_eq!(lock(&app.shared.config).model, mumbl_asr::DEFAULT_MODEL);
+}
+
+#[test]
+fn model_actions_close_before_the_dialog_and_cannot_remove_the_active_model() {
+    let mut app = fixture(SettingsPage::AllModels, "Studio");
+    app.settings_cache
+        .fixture_models()
+        .sizes
+        .insert("large-v3".into(), Some(3_100_000_000));
+    let (ctx, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
+    let manage = label(&out, "In use").right_center() + egui::vec2(20., 0.);
+    click(&mut app, &ctx, manage);
+    let active = input(&mut app, &ctx, vec![]);
+    label(&active, "Verify / repair");
+    assert!(!labels(&active).any(|(s, _)| s == "Remove model"));
+    let out = key(&mut app, &ctx, egui::Key::Escape);
+    assert_eq!(app.settings_page, SettingsPage::AllModels);
+    assert!(!egui::Popup::is_any_open(&ctx));
+    let manage = label(&out, "Use").right_center() + egui::vec2(30., 0.);
+    click(&mut app, &ctx, manage);
+    let other = input(&mut app, &ctx, vec![]);
+    label(&other, "Repair and use");
+    label(&other, "Remove model");
+    let mut recording = draw(&mut app, &ctx, DEFAULT, SessionPhase::Recording, vec![]);
+    recording.textures_delta.clear();
+    label(&recording, "Cancel");
+    assert!(!labels(&recording).any(|(s, _)| s == "Remove model"));
+    assert!(!egui::Popup::is_any_open(&ctx));
+}
+
+#[test]
+fn model_switch_to_english_closes_the_open_language_picker() {
+    let mut app = fixture(SettingsPage::AllModels, "Studio");
+    let (ctx, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
+    click(&mut app, &ctx, label(&out, "Any language").center());
+    assert!(egui::Popup::is_any_open(&ctx));
+    lock(&app.shared.config).model = "tiny.en".into();
+    app.settings_cache
+        .fixture_models()
+        .sizes
+        .insert("tiny.en".into(), Some(75_000_000));
+    let english = input(&mut app, &ctx, vec![]);
+    assert!(!egui::Popup::is_any_open(&ctx));
+    assert!(!labels(&english).any(|(s, _)| s == "Detect automatically"));
+    assert_eq!(lock(&app.shared.config).language, None);
+    assert_eq!(app.settings_page, SettingsPage::AllModels);
+}
+
+#[test]
+fn model_chooser_surfaces_english_selection_and_repair_at_minimum_size() {
+    let mut app = fixture(SettingsPage::AllModels, "Studio");
+    lock(&app.shared.config).model = "tiny.en".into();
+    app.settings_cache
+        .fixture_models()
+        .sizes
+        .insert("tiny.en".into(), Some(75_000_000));
+    let (_, out) = frame(&mut app, MIN, SessionPhase::Idle);
+    label(&out, "Whisper Tiny in use");
+    assert!(label(&out, "4 more models").bottom() < MIN[1] as f32);
+    app.shared.model_load_failed.store(true, Ordering::SeqCst);
+    let (_, out) = frame(&mut app, MIN, SessionPhase::Idle);
+    label(&out, "Repair Whisper Tiny");
+    app.settings_cache.more_models = true;
+    let (_, out) = frame(&mut app, MIN, SessionPhase::Idle);
+    label(&out, "Verify / repair");
+    assert!(label(&out, "Whisper Medium").bottom() < MIN[1] as f32);
+    assert!(!labels(&out).any(|(s, _)| s == "In use"));
+}
+
+#[test]
+fn model_error_is_reachable_after_scrolling_the_english_list() {
+    let mut app = fixture(SettingsPage::AllModels, "Studio");
+    app.settings_cache.more_models = true;
+    let error = "Model download failed. ".repeat(50);
+    app.shared.set_error(&error);
+    let (ctx, out) = frame(&mut app, MIN, SessionPhase::Idle);
+    let start = label(&out, &error).top();
+    let title = label(&out, "English-only models");
+    let reveal = labels(&out)
+        .find(|(s, r)| *s == "View error" && title.y_range().contains(r.center().y))
+        .unwrap()
+        .1
+        .center();
+    let mut update = |events| {
+        let mut frame = draw(&mut app, &ctx, MIN, SessionPhase::Idle, events);
+        frame.textures_delta.clear();
+        frame
+    };
+    update(vec![
+        egui::Event::PointerMoved(egui::pos2(400., 260.)),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            phase: egui::TouchPhase::Move,
+            delta: egui::vec2(0., -1300.),
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    for _ in 0..8 {
+        update(vec![]);
+    }
+    assert!(label(&update(vec![]), &error).top() < start - 30.);
+    for pressed in [true, false] {
+        update(pointer(reveal, pressed));
+    }
+    for _ in 0..8 {
+        update(vec![]);
+    }
+    assert!((label(&update(vec![]), &error).top() - start).abs() < 1.);
+}
+
+#[test]
+fn model_dialog_closes_without_activating_the_control_underneath() {
+    let mut app = fixture(SettingsPage::AllModels, "Studio");
+    let (ctx, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
+    let nav = label(&out, "Dictation").center();
+    click(&mut app, &ctx, nav);
+    assert_eq!(app.settings_page, SettingsPage::Dictation);
+    app.navigate(SettingsPage::AllModels);
+    let out = input(&mut app, &ctx, vec![]);
+    let close = egui::pos2(725., label(&out, "Speech model for").center().y);
+    click(&mut app, &ctx, close);
+    assert_eq!(app.settings_page, SettingsPage::Dictation);
+    assert!(!app.settings_cache.more_models);
+}
+
+#[test]
 fn sidebar_navigation_and_model_back_return_to_the_right_control() {
     let mut app = fixture(SettingsPage::Dictation, "Studio");
     let (ctx, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
-    let catalog = click(&mut app, &ctx, label(&out, "Best (compact)").center());
+    let catalog = click(&mut app, &ctx, label(&out, "Whisper Turbo Q5").center());
     assert_eq!(app.settings_page, SettingsPage::AllModels);
-    label(&catalog, "Verify / repair");
+    label(&catalog, "In use");
     let dictation = key(&mut app, &ctx, egui::Key::Escape);
     assert_eq!(app.settings_page, SettingsPage::Dictation);
     let focus = ctx.memory(|m| m.focused()).unwrap();
@@ -454,7 +624,7 @@ fn sidebar_navigation_and_model_back_return_to_the_right_control() {
         ctx.read_response(focus)
             .unwrap()
             .rect
-            .contains(label(&dictation, "Best (compact)").center())
+            .contains(label(&dictation, "Whisper Turbo Q5").center())
     );
     let history = click(&mut app, &ctx, label(&dictation, "History").center());
     label(&history, "Keep transcripts after quitting");
@@ -837,7 +1007,7 @@ fn disconnected_input_keeps_the_selected_id_and_shows_the_model() {
     lock(&app.shared.config).microphone = Some("usb-unplugged".into());
     let (_, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
     label(&out, "usb-unplugged is unavailable");
-    label(&out, "Best (compact)");
+    label(&out, "Whisper Turbo Q5");
     assert_eq!(
         lock(&app.shared.config).microphone.as_deref(),
         Some("usb-unplugged")

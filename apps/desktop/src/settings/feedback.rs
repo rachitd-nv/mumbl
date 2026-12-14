@@ -147,6 +147,7 @@ pub(crate) struct SettingsCache {
     #[cfg(test)]
     frozen: bool,
     pub(super) focus: Option<Destination>,
+    pub(super) more_models: bool,
     pub(super) history_epoch: u64,
     pub(super) retry_clear: bool,
     pub(super) pending_copy: Option<Receiver<Copied>>,

@@ -33,7 +33,7 @@ target/release/mumblctl install-model large-v3-turbo-q5_0   # also fetches the S
 target/release/mumblctl show
 ```
 
-The idle dash appears near the bottom of the active monitor. Hold the left mouse button on the dash while speaking and release it to transcribe, or use **Windows-logo key + Ctrl** the same way on X11 or on Wayland after enabling keyboard access. Wayland sessions can also use the dash or a desktop-configured toggle shortcut. Right-click the dash or launch **Mumbl** from the application menu to open Settings. **Dictation** brings the microphone, speech model, language and paste options together. Select the current speech model to open **All models** and install or repair a model. The local model worker is preloaded in the background, and installed builds start automatically when you sign in. In another terminal you can also use the control commands:
+The idle dash appears near the bottom of the active monitor. Hold the left mouse button on the dash while speaking and release it to transcribe, or use **Windows-logo key + Ctrl** the same way on X11 or on Wayland after enabling keyboard access. Wayland sessions can also use the dash or a desktop-configured toggle shortcut. Right-click the dash or launch **Mumbl** from the application menu to open Settings. **Dictation** brings the microphone, speech model, language and paste options together. Select the current speech model to compare models. Open the **…** menu beside an installed model to verify or repair it. The local model worker is preloaded in the background, and installed builds start automatically when you sign in. In another terminal you can also use the control commands:
 
 ```bash
 target/release/mumblctl toggle
@@ -61,7 +61,7 @@ Open **History** to search or copy recent transcripts. By default, they disappea
 
 - One active recording; it stops automatically at 120 seconds and what you said is still transcribed.
 - Selectable microphone with live recording-level feedback.
-- Seven local recognition profiles: Best (compact) (`large-v3-turbo-q5_0`, the default and recommended profile), Fast (`tiny.en`), Balanced (`base.en`), Accurate (`small.en`), Precise (`medium.en`), Best (faster) (`large-v3-turbo`), and Best (accuracy) (`large-v3`). The three Best profiles recognise any language; the others are English-only.
+- Compare three multilingual Whisper models in Settings. Turbo Q5 is the default. Turbo favors speed and Large v3 favors accuracy. **More models** offers Tiny, Base, Small and Medium for English.
 - Ordered literal phrase replacements while retaining the raw transcript.
 - Cancellation invalidates the session so late worker results cannot paste.
 - The raw transcript is retained in memory separately from cleaned text.

@@ -200,7 +200,7 @@ impl MumblApp {
             (_, None) => name.to_owned(),
             _ => String::new(),
         };
-        let width = if missing { 218. } else { 139. };
+        let width = if missing { 218. } else { 162. };
         row(ui, Some(Icon::Wave), "Speech model", &detail, width, |ui| {
             if let (true, Some(p)) = (missing, profile) {
                 let busy = self.settings_cache.target.is_some()
@@ -239,6 +239,12 @@ pub(super) fn picker<'a, T: PartialEq>(
     current: &mut T,
     options: impl IntoIterator<Item = (T, &'a str)>,
 ) {
+    // A popup is its own egui layer. Disabling the trigger doesn't disable an
+    // already open popup, for example when an English-only model finishes loading.
+    if !response.enabled() {
+        egui::Popup::close_id(&response.ctx, egui::Popup::default_response_id(response));
+        return;
+    }
     let popup = egui::Popup::menu(response)
         .style(|style: &mut egui::Style| {
             apply_settings_style(style);

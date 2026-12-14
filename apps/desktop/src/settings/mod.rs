@@ -44,6 +44,7 @@ pub(crate) enum Destination {
     Microphone,
     Timing,
     Model,
+    MoreModels,
 }
 
 impl SettingsPage {

@@ -16,7 +16,17 @@ mumblctl install-model large-v3-turbo-q5_0
 
 This also downloads the small Silero voice activity model (under 1 MB). It trims silence before recognition, speeds up short dictations, and stops silent recordings from producing phantom words. If that download fails, the speech model still works. Run `mumblctl install-model silero-vad` and restart Mumbl to add silence detection.
 
-`large-v3-turbo-q5_0` is the default, shown as **Best (compact)** and marked Recommended in Settings. It is roughly 574 MB, recognises any language, and is the most accurate choice that still runs acceptably on a CPU. For a GPU, **Best (faster)** (`large-v3-turbo`, 1.6 GB) uses the unquantised Turbo model, while **Best (accuracy)** (`large-v3`, 3.1 GB) prioritises accuracy over speed. The English-only profiles are smaller and faster: Fast (`tiny.en`, 75 MB), Balanced (`base.en`, 142 MB), Accurate (`small.en`, 466 MB), and Precise (`medium.en`, 1.5 GB, slow without a GPU). Each row in **Dictation → All models** shows whether a profile is English-only or handles any language. Install any of them from Settings or with `mumblctl install-model NAME`. The model download is verified against the checksum supplied by the model host. Mumbl works offline after installation.
+In **Settings → Dictation**, select the current **Speech model** to compare three multilingual options.
+
+| Model | Download | Best for | CLI name |
+| --- | --- | --- | --- |
+| Whisper Turbo Q5 | 574 MB | Everyday dictation on a CPU or GPU. This is the default. | `large-v3-turbo-q5_0` |
+| Whisper Turbo | 1.6 GB | Shorter waits on a GPU | `large-v3-turbo` |
+| Whisper Large v3 | 3.1 GB | Accuracy when a longer wait is acceptable | `large-v3` |
+
+Open **4 more models** for English-only Whisper Tiny (`tiny.en`, 75 MB), Base (`base.en`, 142 MB), Small (`small.en`, 466 MB) and Medium (`medium.en`, 1.5 GB). When you switch back to a multilingual model, Mumbl restores your language preference.
+
+**Download** installs and selects a model. **Use** switches to an installed model. Open **…** beside an installed model to verify or repair it. Repairing another model also selects it. To remove a model, first switch to another one. You can also install a model with `mumblctl install-model NAME`. Mumbl verifies the download against the model host’s checksum and works offline after installation.
 
 ### Which build am I running?
 
@@ -26,7 +36,7 @@ The Settings sidebar and **Diagnostics → Copy diagnostics** show the build. `v
 
 1. Start **Mumbl** from the application menu, or run `mumblctl show`.
 2. A small dash appears at the bottom of the monitor containing your focused window.
-3. Right-click the dash or open **Mumbl** from the application menu to open Settings. **Dictation** opens first. Choose a microphone and check the speech model, language and **Paste automatically**. If you see **Setup needed**, click **Download** for Best (compact), or open **All models** for other choices.
+3. Right-click the dash or open **Mumbl** from the application menu to open Settings. **Dictation** opens first. Choose a microphone and check the speech model, language and **Paste automatically**. If you see **Setup needed**, click **Download** for Whisper Turbo Q5, or open **All models** for other choices.
 4. Focus a text field. Hold the left mouse button on the dash while speaking, then release it. You can instead hold **Windows-logo key + Ctrl** and release either key. Linux calls the Windows-logo key `Super` internally. On Wayland, first [enable keyboard access](#enable-wayland-hold-to-talk), or use the dash or a desktop-configured toggle shortcut.
 
    To dictate hands-free, turn on **Tap to toggle** in **Dictation → Recording**. Then tap the chord to start, and press it again to finish. Escape cancels. Holding the chord still works as before.
@@ -39,7 +49,7 @@ The installed app starts automatically when you sign in. Closing Settings leaves
 
 ## Finding settings
 
-- **Dictation** controls the shortcut, microphone, model, language, transcription timing and paste behaviour. **System default** follows the desktop input. Choosing a device pins that microphone. Select the current speech model to open **All models**. Use **Verify / repair** if the selected model will not load. English-only models use English while preserving your language preference for multilingual models.
+- **Dictation** controls the shortcut, microphone, model, language, transcription timing and paste behaviour. **System default** follows the desktop input. Choosing a device pins that microphone. Select the speech model to compare options. If the selected model fails to load, choose **Verify / repair**.
 - **Audio** shows silence detection and manages audio snippets. **Change microphone** returns to the input picker.
 - **Output** controls cleanup, vocabulary, screen context, app styles and phrase replacements.
 - **Transforms** sets the local Ollama model, mode and instructions.
@@ -238,4 +248,4 @@ It waits three seconds before attempting the paste.
 
 `mumblctl show` launches Mumbl if it is not running and brings the existing window back when it is running. The status, recording, cancellation, and transcript commands require the app to be running.
 
-If no text appears, click the copy icon in **History**, return to the destination, and paste manually. For poor recognition, first check that the ribbon clearly reacts to speech, choose the microphone physically closest to you, and use the recommended Best (compact) model or, with a GPU, Best (accuracy). Fast and Balanced use less CPU but make more recognition errors.
+If no text appears, click the copy icon in **History**, return to the destination, and paste manually. For poor recognition, first check that the ribbon clearly reacts to speech, choose the microphone physically closest to you, and use the recommended Whisper Turbo Q5 model or, with a GPU, Whisper Large v3. Whisper Tiny and Base use less CPU but make more recognition errors.

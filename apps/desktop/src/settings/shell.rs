@@ -16,6 +16,20 @@ fn child(ui: &mut Ui, rect: Rect) -> Ui {
     )
 }
 
+// Reading the focused widget's response on a pointer click can cancel focus
+// handed off by a different control (for instance, clearing a search).
+pub(super) fn follow_keyboard_focus(ui: &Ui) {
+    if !ui.input(|i| i.pointer.any_click())
+        && let Some(id) = ui.memory(|m| m.focused())
+        && let Some(response) = ui.ctx().read_response(id)
+        && response.gained_focus()
+        && response.layer_id == ui.layer_id()
+        && ui.min_rect().contains(response.rect.center())
+    {
+        response.scroll_to_me(None);
+    }
+}
+
 impl MumblApp {
     pub(crate) fn navigate(&mut self, page: SettingsPage) {
         if self.settings_page == page {
@@ -29,6 +43,7 @@ impl MumblApp {
             self.settings_cache.history_epoch += 1;
         }
         self.settings_cache.focus = None;
+        self.settings_cache.more_models = false;
         self.settings_page = page;
     }
 
@@ -90,6 +105,11 @@ impl MumblApp {
         ui.painter().rect_filled(ui.max_rect(), 0., theme::WINDOW);
         self.settings_cache
             .update(ctx, &self.shared, self.settings_page);
+        let page = self.settings_page;
+        let comparing = page == SettingsPage::AllModels;
+        if comparing {
+            ui.disable();
+        }
         let rect = ui.max_rect();
         let mut nav = rect;
         nav.max.x = nav.left() + NAV;
@@ -107,36 +127,16 @@ impl MumblApp {
         let side = (pane.width() - content_width) / 2.;
         let mut head = pane.shrink2(vec2(side + 16., 0.));
         head.max.y = head.top() + HEADER;
-        let page = self.settings_page;
         let mut header = ui.new_child(
             UiBuilder::new()
                 .max_rect(head)
                 .layout(Layout::left_to_right(Align::Center)),
         );
-        if page == SettingsPage::AllModels {
-            let (rect, back) = header.allocate_exact_size(vec2(24., 32.), Sense::click());
-            if back.hovered() {
-                header.painter().rect_filled(rect, 5., theme::FIELD_HOVER);
-            }
-            icons::draw(header.painter(), rect.center(), Icon::Back, theme::TEXT);
-            focus_ring(&header, &back, 5);
-            back.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Back to Dictation")
-            });
-            let escape_for_recording = (phase == SessionPhase::Recording
-                && lock(&self.shared.config).tap_to_toggle)
-                || lock(&self.shared.escape_cancelled_at)
-                    .is_some_and(|at| at.elapsed() < Duration::from_millis(250));
-            if back.on_hover_text("Back to Dictation").clicked()
-                || (!escape_for_recording
-                    && !egui::Popup::is_any_open(ctx)
-                    && header.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)))
-            {
-                self.go_to(Destination::Model);
-                ctx.request_repaint();
-            }
-        }
-        header.heading(page.title());
+        header.heading(if comparing {
+            SettingsPage::Dictation.title()
+        } else {
+            page.title()
+        });
         let reveal_error = header
             .with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.status_ui(ui, phase)
@@ -176,6 +176,9 @@ impl MumblApp {
                     ui.add_space(16.);
                     // Transient notices must not change the IDs of page controls.
                     ui.scope(|ui| {
+                        if comparing {
+                            return;
+                        }
                         self.alert_ui(ui, reveal_error);
                         if !phase_busy(phase)
                             && let Some((message, at)) = *lock(&self.shared.notice)
@@ -207,30 +210,25 @@ impl MumblApp {
                         }
                     });
                     match page {
-                        SettingsPage::Dictation => self.settings_dictation(ui),
+                        SettingsPage::Dictation | SettingsPage::AllModels => {
+                            self.settings_dictation(ui)
+                        }
                         SettingsPage::Audio => self.settings_audio(ui),
                         SettingsPage::Output => self.settings_output(ui),
                         SettingsPage::Transforms => self.settings_transforms(ui),
                         SettingsPage::History => self.settings_history(ui),
                         SettingsPage::Diagnostics => self.settings_diagnostics(ui, phase),
-                        SettingsPage::AllModels => self.settings_model(ui),
                     }
                     ui.add_space(20.);
                 });
                 ui.advance_cursor_after_rect(content.min_rect());
-                // Only follow keyboard focus. Reading the target's response on a
-                // click would also cancel focus handed off by a different control.
-                if !navigating
-                    && !ui.input(|i| i.pointer.any_click())
-                    && let Some(id) = ui.memory(|m| m.focused())
-                    && let Some(response) = ctx.read_response(id)
-                    && response.gained_focus()
-                    && response.layer_id == ui.layer_id()
-                    && content.min_rect().contains(response.rect.center())
-                {
-                    response.scroll_to_me(None);
+                if !navigating {
+                    follow_keyboard_focus(&content);
                 }
             });
+        if comparing {
+            self.settings_model(ui, phase);
+        }
         if self.settings_page != page {
             ctx.request_repaint();
         }
@@ -382,7 +380,7 @@ impl MumblApp {
         });
     }
 
-    fn alert_ui(&self, ui: &mut Ui, reveal: bool) {
+    pub(super) fn alert_ui(&self, ui: &mut Ui, reveal: bool) {
         let error = lock(&self.shared.error).clone();
         if let Some(message) = error {
             let alert = egui::Frame::new()
@@ -412,7 +410,7 @@ impl MumblApp {
         }
     }
 
-    fn status_ui(&self, ui: &mut Ui, phase: SessionPhase) -> bool {
+    pub(super) fn status_ui(&self, ui: &mut Ui, phase: SessionPhase) -> bool {
         if phase_busy(phase) && quiet_button(ui, "Cancel").clicked() {
             self.shared.cancel();
         }
