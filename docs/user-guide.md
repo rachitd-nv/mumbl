@@ -52,7 +52,7 @@ The Settings sidebar and **Diagnostics → Copy diagnostics** show the build. `v
 
 Mumbl never presses Enter. To stop a recording or cancel processing, use **Cancel** at the top of any Settings page. Changes to recording preferences apply to your next recording.
 
-Settings opens in fullscreen. Press **F11** to switch between fullscreen and a resizable window, or click the restore icon in the upper right. The **×** beside it closes Settings and leaves the dash running.
+Settings opens maximized. Use the title bar to restore the window, then drag an edge to resize it. Closing Settings leaves the dash running.
 
 The installed app starts automatically when you sign in. Select **Quit Mumbl** in the sidebar to stop it for the current session.
 

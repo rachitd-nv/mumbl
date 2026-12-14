@@ -33,8 +33,8 @@ pub(crate) fn settings_viewport() -> egui::ViewportBuilder {
         .with_title("Mumbl Settings")
         .with_icon(crate::icon::app_icon())
         .with_app_id("io.mumbl.Mumbl")
-        .with_fullscreen(true)
-        // The window manager uses this size when leaving fullscreen.
+        .with_maximized(true)
+        // The window manager uses this size when the user restores the window.
         .with_inner_size([780.0, 640.0])
         .with_min_inner_size([620.0, 480.0])
         .with_decorations(true)

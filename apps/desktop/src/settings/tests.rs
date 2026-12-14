@@ -78,6 +78,16 @@ fn whisper_fixture(page: SettingsPage, device: &str) -> MumblApp {
 const DEFAULT: [u32; 2] = [780, 640];
 const MIN: [u32; 2] = [620, 480];
 
+#[test]
+fn settings_opens_maximized_with_native_window_controls() {
+    let window = settings_viewport();
+    assert_eq!(window.maximized, Some(true));
+    assert_ne!(window.fullscreen, Some(true));
+    assert_eq!(window.decorations, Some(true));
+    assert_eq!(window.resizable, Some(true));
+    assert_ne!(window.close_button, Some(false));
+}
+
 fn populate(app: &MumblApp, count: usize) {
     let mut history = lock(&app.shared.history);
     let examples = [
@@ -122,17 +132,16 @@ fn draw(
     phase: SessionPhase,
     events: Vec<egui::Event>,
 ) -> egui::FullOutput {
-    draw_viewport(app, ctx, size, phase, events, 1., false)
+    draw_scaled(app, ctx, size, phase, events, 1.)
 }
 
-fn draw_viewport(
+fn draw_scaled(
     app: &mut MumblApp,
     ctx: &egui::Context,
     size: [u32; 2],
     phase: SessionPhase,
     events: Vec<egui::Event>,
     scale: f32,
-    fullscreen: bool,
 ) -> egui::FullOutput {
     let mut input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
@@ -143,18 +152,18 @@ fn draw_viewport(
         events,
         ..Default::default()
     };
-    let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
-    viewport.native_pixels_per_point = Some(scale);
-    viewport.fullscreen = Some(fullscreen);
+    input
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .native_pixels_per_point = Some(scale);
     let shared = app.shared.clone();
     let mut clipboard = None;
     ctx.run_ui(input, |ui| {
         if clipboard.is_none() {
             clipboard = shared.reserve_clipboard(ui);
         }
-        if app.settings_ui(ui, ctx, phase) {
-            app.close_settings();
-        }
+        app.settings_ui(ui, ctx, phase);
     })
 }
 
@@ -423,33 +432,17 @@ fn render_settings() {
     crate::fonts::install(&ctx);
     let mut rendered = egui::FullOutput::default();
     for _ in 0..3 {
-        rendered.append(draw_viewport(
+        rendered.append(draw_scaled(
             &mut app,
             &ctx,
             DEFAULT,
             SessionPhase::Idle,
             vec![],
             1.5,
-            false,
         ));
     }
     assert_eq!(rendered.pixels_per_point, 1.5);
     passed &= render::paint(&ctx, rendered, [1170, 960], "Scaled");
-    let ctx = egui::Context::default();
-    crate::fonts::install(&ctx);
-    let mut rendered = egui::FullOutput::default();
-    for _ in 0..3 {
-        rendered.append(draw_viewport(
-            &mut app,
-            &ctx,
-            [1920, 1080],
-            SessionPhase::Idle,
-            vec![],
-            1.,
-            true,
-        ));
-    }
-    passed &= render::paint(&ctx, rendered, [1920, 1080], "Fullscreen");
     assert!(
         passed,
         "Review actuals and diffs in target/settings/screens"
@@ -481,90 +474,21 @@ fn click(app: &mut MumblApp, ctx: &egui::Context, pos: egui::Pos2) -> egui::Full
     input(app, ctx, vec![])
 }
 
-fn key_events(key: egui::Key) -> Vec<egui::Event> {
-    [true, false]
-        .map(|pressed| egui::Event::Key {
-            key,
-            physical_key: None,
-            pressed,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        })
-        .to_vec()
-}
-
 fn key(app: &mut MumblApp, ctx: &egui::Context, key: egui::Key) -> egui::FullOutput {
-    input(app, ctx, key_events(key));
+    input(
+        app,
+        ctx,
+        [true, false]
+            .map(|pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .to_vec(),
+    );
     input(app, ctx, vec![])
-}
-
-#[test]
-fn new_settings_windows_start_fullscreen_and_f11_keeps_the_current_page() {
-    let window = settings_viewport();
-    assert_eq!(window.fullscreen, Some(true));
-    assert_eq!(window.resizable, Some(true));
-    let mut app = fixture(SettingsPage::History, "Studio");
-    let (ctx, _) = frame(&mut app, DEFAULT, SessionPhase::Idle);
-    for fullscreen in [true, false] {
-        let mut out = draw_viewport(
-            &mut app,
-            &ctx,
-            DEFAULT,
-            SessionPhase::Idle,
-            key_events(egui::Key::F11),
-            1.,
-            fullscreen,
-        );
-        out.textures_delta.clear();
-        assert!(out.viewport_output[&egui::ViewportId::ROOT].commands.iter().any(
-            |cmd| matches!(cmd, egui::ViewportCommand::Fullscreen(value) if *value != fullscreen)
-        ));
-        assert_eq!(app.settings_page, SettingsPage::History);
-    }
-}
-
-#[test]
-fn fullscreen_buttons_restore_or_close_only_settings() {
-    for size in [MIN, [1920, 1080]] {
-        let mut app = fixture(SettingsPage::Dictation, "Studio");
-        let ctx = egui::Context::default();
-        crate::fonts::install(&ctx);
-        app.open_settings(&ctx);
-        let mut draw = |events| {
-            let mut out = draw_viewport(
-                &mut app,
-                &ctx,
-                size,
-                SessionPhase::Recording,
-                events,
-                1.,
-                true,
-            );
-            out.textures_delta.clear();
-            out
-        };
-        let close = egui::pos2(size[0] as f32 - 36., 36.);
-        let restore = close - egui::vec2(36., 0.);
-        let out = draw(vec![]);
-        assert!(label(&out, "Recording  0.0 s").right() < restore.x - 16.);
-        draw(pointer(restore, true));
-        let restored = draw(pointer(restore, false));
-        assert!(
-            restored.viewport_output[&egui::ViewportId::ROOT]
-                .commands
-                .iter()
-                .any(|cmd| matches!(cmd, egui::ViewportCommand::Fullscreen(false)))
-        );
-        draw(pointer(close, true));
-        let closed = draw(pointer(close, false));
-        assert!(!app.settings_open);
-        assert!(
-            !closed.viewport_output[&egui::ViewportId::ROOT]
-                .commands
-                .iter()
-                .any(|cmd| matches!(cmd, egui::ViewportCommand::Close))
-        );
-    }
 }
 
 fn assert_recommended(out: &egui::FullOutput, model: &str) {

@@ -448,7 +448,8 @@ impl eframe::App for MumblApp {
                     ctx.send_viewport_cmd_to(settings_viewport, egui::ViewportCommand::CancelClose);
                     return true;
                 }
-                self.settings_ui(ui, &ctx, phase)
+                self.settings_ui(ui, &ctx, phase);
+                false
             },
         );
         if close_settings {
