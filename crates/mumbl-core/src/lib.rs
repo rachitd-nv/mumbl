@@ -5,6 +5,8 @@ pub use text::{TextCleanupOptions, clean_text, clean_text_after, clean_text_with
 use thiserror::Error;
 
 pub const MAX_RECORDING_SECONDS: u64 = 120;
+pub const PARAKEET_MODEL: &str = "parakeet-unified-en-0.6b";
+pub const DEFAULT_MODEL: &str = PARAKEET_MODEL;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -143,7 +145,7 @@ impl Default for UserConfig {
         Self {
             transforms: TransformConfig::default(),
             microphone: None,
-            model: "large-v3-turbo-q5_0".into(),
+            model: DEFAULT_MODEL.into(),
             streaming: true,
             save_audio_snippets: false,
             replacements: Vec::new(),

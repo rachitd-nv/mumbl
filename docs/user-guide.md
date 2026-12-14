@@ -8,20 +8,20 @@ From the project directory:
 sudo apt install ./target/package/mumbl_0.5.3_amd64.deb
 ```
 
-The model is stored in your user account and is not bundled into the package. Install it once:
+The Debian package stores speech models separately in your user account. To install the default Parakeet Unified English model, run the following command.
 
 ```bash
-mumblctl install-model large-v3-turbo-q5_0
+mumblctl install-model
 ```
 
 This also downloads the small Silero voice activity model (under 1 MB). It trims silence before recognition, speeds up short dictations, and stops silent recordings from producing phantom words. If that download fails, the speech model still works. Run `mumblctl install-model silero-vad` and restart Mumbl to add silence detection.
 
-In **Settings → Dictation**, select **Speech model**. With **English** or **Any language** selected, Mumbl recommends Parakeet Unified for English dictation. For other languages, Mumbl recommends Whisper Turbo Q5 and includes Whisper Turbo in the comparison. The **In use** label marks your current model.
+New profiles start with Parakeet Unified English. Upgrading preserves your saved model and language. For multilingual dictation, open **Settings → Dictation → Speech model**, choose **Whisper Turbo Q5**, then choose a language or leave detection on **Automatic**. The **In use** label marks your current model.
 
 | Model | Download | Best for | CLI name |
 | --- | --- | --- | --- |
-| Parakeet Unified | 731 MB | Fast English dictation with punctuation | `parakeet` |
-| Whisper Turbo Q5 | 574 MB | Everyday multilingual dictation. This is the installation default. | `large-v3-turbo-q5_0` |
+| Parakeet Unified | 731 MB | Fast English dictation with punctuation (default) | `parakeet` |
+| Whisper Turbo Q5 | 574 MB | Everyday multilingual dictation | `large-v3-turbo-q5_0` |
 | Whisper Turbo | 1.6 GB | Shorter waits on a GPU | `large-v3-turbo` |
 | Whisper Large v3 | 3.1 GB | Accuracy when a longer wait is acceptable | `large-v3` |
 
@@ -31,7 +31,7 @@ Open **5 more models** for the other option and the English-only Whisper models 
 
 ### Parakeet Unified English
 
-To install Parakeet from a terminal, run `mumblctl install-model parakeet`, then choose **Use** in Settings. Mumbl checks the [731 MB Q8_0 conversion](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf) of [NVIDIA Parakeet Unified English](https://huggingface.co/nvidia/parakeet-unified-en-0.6b) against its pinned SHA-256 checksum. Recognition runs locally with [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp).
+If you already use Whisper, choose **Download** or **Use** under Parakeet Unified to switch. Mumbl checks the [731 MB Q8_0 conversion](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf) of [NVIDIA Parakeet Unified English](https://huggingface.co/nvidia/parakeet-unified-en-0.6b) against its pinned SHA-256 checksum. Recognition runs locally with [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp).
 
 Parakeet uses your vocabulary and the same **Transcribe while recording** setting as Whisper. Mumbl recognises completed phrases at pauses and delivers the text when you stop. Turn this setting off to process the entire recording at once. Parakeet skips screen context. Your saved preference applies again with Whisper.
 
@@ -43,7 +43,7 @@ The Settings sidebar and **Diagnostics → Copy diagnostics** show the build. `v
 
 1. Start **Mumbl** from the application menu, or run `mumblctl show`.
 2. A small dash appears at the bottom of the monitor containing your focused window.
-3. Right-click the dash or open **Mumbl** from the application menu to open Settings. **Dictation** opens first. Choose a microphone, speech model and language. If you see **Setup needed**, click **Download** for Whisper Turbo Q5, or open **All models** for other choices.
+3. Right-click the dash or open **Mumbl** from the application menu to open Settings. **Dictation** opens first. Choose a microphone. If you see **Setup needed**, click **Download** for Parakeet Unified English or open **All models** for a multilingual model.
 4. Focus a text field. Hold the left mouse button on the dash while speaking, then release it. You can instead hold **Windows-logo key + Ctrl** and release either key. Linux calls the Windows-logo key `Super` internally. On Wayland, first [enable keyboard access](#enable-wayland-hold-to-talk), or use the dash or a desktop-configured toggle shortcut.
 
    To dictate hands-free, turn on **Tap to toggle** in **Dictation → Recording**. Then tap the chord to start, and press it again to finish. Escape cancels. Holding the chord still works as before.

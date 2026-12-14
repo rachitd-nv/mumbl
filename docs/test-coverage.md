@@ -4,7 +4,7 @@
 
 `cargo test --workspace` covers the session state machine and text rules, audio chunking and capture cleanup, worker request ranges and IPC, model download integrity, delivery cancellation and fallback, control-socket messages, and transcript history retention and file behavior. `scripts/test-package.sh` builds a release package and inspects its binaries, launchers, icons, metadata, and optional accelerator workers. CI runs these checks with formatting, strict Clippy, and shell syntax validation.
 
-`scripts/test-worker-smoke.sh` is an optional real-model check. It requires the default model, `espeak`, and Python 3. It synthesizes a short utterance, runs the release CPU worker, and verifies the startup and transcription IPC responses. The test expects a nonempty transcript. Run `scripts/test-worker-smoke.sh parakeet` after `mumblctl install-model parakeet` to exercise the Parakeet worker, including a reserved vocabulary term and two short noise-only chunks that must produce no text.
+`scripts/test-worker-smoke.sh` is an optional real-model check. It requires the default Parakeet model, `espeak`, and Python 3. It synthesizes a short utterance, runs the release CPU worker, and verifies the startup and transcription IPC responses. The test expects a nonempty transcript even with a reserved vocabulary term, then no text for two short noise-only chunks. Run `scripts/test-worker-smoke.sh whisper` after `mumblctl install-model large-v3-turbo-q5_0` to check the Whisper worker.
 
 ## Gaps requiring a desktop or clean install environment
 

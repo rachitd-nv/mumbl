@@ -2,7 +2,7 @@
 set -euo pipefail
 
 project_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-case "${1:-whisper}" in
+case "${1:-parakeet}" in
     whisper) engine=whisper; file=ggml-large-v3-turbo-q5_0.bin ;;
     parakeet) engine=parakeet; file=parakeet-unified-en-0.6b-Q8_0.gguf ;;
     *) printf 'Usage: %s [whisper|parakeet]\n' "$0" >&2; exit 1 ;;

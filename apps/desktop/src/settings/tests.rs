@@ -56,13 +56,22 @@ fn fixture(page: SettingsPage, device: &str) -> MumblApp {
             .iter()
             .map(|p| {
                 let installed = p.name == mumbl_asr::DEFAULT_MODEL;
-                (p.name.into(), installed.then_some(574_000_000))
+                (p.name.into(), installed.then_some(731_357_568))
             })
             .collect(),
         vad: Some(true),
         directory: "/home/demo/.local/share/mumbl/models".into(),
     };
     app.settings_cache.seed(desktop, models);
+    app
+}
+
+fn whisper_fixture(page: SettingsPage, device: &str) -> MumblApp {
+    let mut app = fixture(page, device);
+    lock(&app.shared.config).model = mumbl_asr::WHISPER_TURBO_Q5.into();
+    let sizes = &mut app.settings_cache.fixture_models().sizes;
+    sizes.insert(mumbl_asr::PARAKEET_MODEL.into(), None);
+    sizes.insert(mumbl_asr::WHISPER_TURBO_Q5.into(), Some(574_041_195));
     app
 }
 
@@ -243,7 +252,7 @@ fn narrow_actions_and_long_values_stay_inside_the_pane() {
             }
             if page == SettingsPage::AllModels {
                 let action = label(&out, "In use");
-                let details = labels(&out).find(|(s, _)| s.contains("574 MB")).unwrap().1;
+                let details = label(&out, "731 MB");
                 assert!(!details.intersects(action));
             }
         }
@@ -259,6 +268,7 @@ fn missing_model_has_one_download_and_cancel_takes_priority() {
         .insert(UserConfig::default().model, None);
     let (_, out) = frame(&mut app, MIN, SessionPhase::Idle);
     label(&out, "Setup needed");
+    label(&out, "Parakeet Unified · 731 MB");
     label(&out, "All models");
     assert_eq!(labels(&out).filter(|(s, _)| *s == "Download").count(), 1);
     for phase in [
@@ -309,7 +319,7 @@ fn render_settings() {
     let mut models = fixture(SettingsPage::AllModels, "Studio microphone");
     for (name, bytes) in [
         ("tiny.en", 77_704_715),
-        (mumbl_asr::PARAKEET_MODEL, 731_357_568),
+        (mumbl_asr::WHISPER_TURBO_Q5, 574_041_195),
         ("large-v3", 3_095_033_483),
         ("large-v3-turbo", 1_624_555_275),
     ] {
@@ -319,7 +329,6 @@ fn render_settings() {
             .sizes
             .insert(name.into(), Some(bytes));
     }
-    lock(&models.shared.config).model = mumbl_asr::PARAKEET_MODEL.into();
     lock(&models.shared.config).language = Some("en".to_owned());
     capture(
         &mut models,
@@ -488,7 +497,8 @@ fn model_comparison_features_parakeet_and_keeps_every_whisper_choice() {
     let profiles = mumbl_asr::MODEL_PROFILES;
     let featured = ["Parakeet Unified", "Whisper Turbo Q5", "Whisper Large v3"];
     assert_recommended(&out, "Parakeet Unified");
-    assert!(label(&out, "Download 731 MB").right() < label(&out, "In use").left());
+    assert!(label(&out, "In use").right() < label(&out, "Download 574 MB").left());
+    label(&out, "English");
     for p in profiles {
         assert_eq!(
             labels(&out).any(|(s, _)| s == p.label),
@@ -518,7 +528,7 @@ fn model_comparison_features_parakeet_and_keeps_every_whisper_choice() {
 
 #[test]
 fn model_chooser_respects_language_and_surfaces_parakeet_repairs() {
-    let mut app = fixture(SettingsPage::AllModels, "Studio");
+    let mut app = whisper_fixture(SettingsPage::AllModels, "Studio");
     lock(&app.shared.config).language = Some("fr".into());
     let (_, out) = frame(&mut app, MIN, SessionPhase::Idle);
     label(&out, "French");
@@ -593,8 +603,10 @@ fn model_actions_close_before_the_dialog_and_cannot_remove_the_active_model() {
 
 #[test]
 fn model_switch_to_english_closes_the_open_language_picker() {
-    let mut app = fixture(SettingsPage::AllModels, "Studio");
+    let mut app = whisper_fixture(SettingsPage::AllModels, "Studio");
     let (ctx, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
+    assert_recommended(&out, "Parakeet Unified");
+    assert!(label(&out, "Download 731 MB").right() < label(&out, "In use").left());
     click(&mut app, &ctx, label(&out, "Any language").center());
     assert!(egui::Popup::is_any_open(&ctx));
     lock(&app.shared.config).model = "tiny.en".into();
@@ -690,7 +702,7 @@ fn model_dialog_closes_without_activating_the_control_underneath() {
 fn sidebar_navigation_and_model_back_return_to_the_right_control() {
     let mut app = fixture(SettingsPage::Dictation, "Studio");
     let (ctx, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
-    let catalog = click(&mut app, &ctx, label(&out, "Whisper Turbo Q5").center());
+    let catalog = click(&mut app, &ctx, label(&out, "Parakeet Unified").center());
     assert_eq!(app.settings_page, SettingsPage::AllModels);
     label(&catalog, "In use");
     let dictation = key(&mut app, &ctx, egui::Key::Escape);
@@ -700,7 +712,7 @@ fn sidebar_navigation_and_model_back_return_to_the_right_control() {
         ctx.read_response(focus)
             .unwrap()
             .rect
-            .contains(label(&dictation, "Whisper Turbo Q5").center())
+            .contains(label(&dictation, "Parakeet Unified").center())
     );
     let history = click(&mut app, &ctx, label(&dictation, "History").center());
     label(&history, "Keep transcripts after quitting");
@@ -1056,21 +1068,21 @@ fn diagnostics_reports_failed_startup_and_missing_capture_helper() {
         .retain(|c| c.name != "parec");
     let (_, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
     label(&out, "Model unavailable");
-    label(&out, "Could not load large-v3-turbo-q5_0");
+    label(&out, "Could not load parakeet-unified-en-0.6b");
     label(&out, "The parec recording command is missing");
     assert!(!labels(&out).any(|(s, _)| s.contains("via parec")));
 }
 
 #[test]
 fn english_only_profiles_preserve_the_multilingual_preference() {
-    let mut app = fixture(SettingsPage::Dictation, "Studio");
+    let mut app = whisper_fixture(SettingsPage::Dictation, "Studio");
     let original = lock(&app.shared.config).model.clone();
     lock(&app.shared.config).language = Some("fr".into());
     for model in ["tiny.en", mumbl_asr::PARAKEET_MODEL] {
         lock(&app.shared.config).model = model.into();
         let (_, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
         label(&out, "English");
-        label(&out, "This model recognises English only.");
+        label(&out, "For other languages, choose Whisper Turbo Q5.");
     }
     lock(&app.shared.config).model = original;
     let (_, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
@@ -1084,7 +1096,7 @@ fn disconnected_input_keeps_the_selected_id_and_shows_the_model() {
     lock(&app.shared.config).microphone = Some("usb-unplugged".into());
     let (_, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
     label(&out, "usb-unplugged is unavailable");
-    label(&out, "Whisper Turbo Q5");
+    label(&out, "Parakeet Unified");
     assert_eq!(
         lock(&app.shared.config).microphone.as_deref(),
         Some("usb-unplugged")
@@ -1094,7 +1106,7 @@ fn disconnected_input_keeps_the_selected_id_and_shows_the_model() {
 #[test]
 fn arrow_keys_stay_in_the_picker_and_end_reaches_the_last_language() {
     let dir = tempfile::tempdir().unwrap();
-    let mut app = fixture(SettingsPage::Dictation, "Studio 1");
+    let mut app = whisper_fixture(SettingsPage::Dictation, "Studio 1");
     Arc::get_mut(&mut app.shared).unwrap().config_path = dir.path().join("config.json");
     app.settings_cache
         .fixture_report()

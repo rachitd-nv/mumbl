@@ -1,6 +1,6 @@
 use super::*;
 use egui::{Align, Layout, Rect, RichText, Sense, Stroke, Ui, UiBuilder, vec2};
-use mumbl_asr::{MODEL_PROFILES, ModelProfile, PARAKEET_MODEL, english_only};
+use mumbl_asr::{MODEL_PROFILES, ModelProfile, PARAKEET_MODEL, WHISPER_TURBO_Q5, english_only};
 
 // Keep three columns at every window size. For a specific non-English
 // language, lead with Whisper Turbo Q5 and include multilingual Turbo.
@@ -167,7 +167,7 @@ impl MumblApp {
         let recommended = profiles
             .clone()
             .find(|p| p.recommended)
-            .map_or(mumbl_asr::DEFAULT_MODEL, |p| p.name);
+            .map_or(WHISPER_TURBO_Q5, |p| p.name);
         let area = ui.available_rect_before_wrap();
         let stub = (area.width() * 0.20).clamp(108., 156.);
         let column = (area.width() - stub) / profiles.clone().count() as f32;
@@ -223,7 +223,7 @@ impl MumblApp {
         let bottom = action_y + 52.;
         for (i, profile) in profiles.enumerate() {
             let (priority, hardware) = match profile.name {
-                mumbl_asr::DEFAULT_MODEL => ("Everyday use", "CPU or GPU"),
+                WHISPER_TURBO_Q5 => ("Everyday use", "CPU or GPU"),
                 PARAKEET_MODEL => ("Speed", "CPU or GPU"),
                 "large-v3-turbo" => ("Speed", "GPU preferred"),
                 _ => ("Accuracy", "GPU preferred"),
@@ -471,7 +471,7 @@ impl MumblApp {
     pub(super) fn language_row(&self, ui: &mut egui::Ui) {
         let english = english_only(&lock(&self.shared.config).model);
         let description = if english {
-            "This model recognises English only."
+            "For other languages, choose Whisper Turbo Q5."
         } else {
             ""
         };

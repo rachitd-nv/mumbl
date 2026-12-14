@@ -29,7 +29,7 @@ For a manual build, prerequisites are Rust 1.95.0, C/C++ build tools, CMake, cla
 ```bash
 cargo build --release --workspace
 target/release/mumblctl doctor
-target/release/mumblctl install-model large-v3-turbo-q5_0   # also fetches the Silero silence filter
+target/release/mumblctl install-model   # Parakeet Unified English and the Silero silence filter
 target/release/mumblctl show
 ```
 
@@ -61,7 +61,7 @@ Open **History** to search or copy recent transcripts. By default, they disappea
 
 - One active recording; it stops automatically at 120 seconds and what you said is still transcribed.
 - Selectable microphone with live recording-level feedback.
-- Compare three models under **Dictation → Speech model**. Whisper Turbo Q5 is the default. [Parakeet Unified English](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf) (731 MB) runs locally with [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp). Choose **Download** in Settings or run `mumblctl install-model parakeet` and choose **Use**. Five more options are available under **More models**.
+- New profiles use [Parakeet Unified English](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf) (731 MB), which runs locally with [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp). For other languages, choose Whisper Turbo Q5 under **Dictation → Speech model**. Upgrades preserve your saved model and language.
 - Ordered literal phrase replacements while retaining the raw transcript.
 - Cancellation invalidates the session so late worker results cannot paste.
 - The raw transcript is retained in memory separately from cleaned text.
@@ -78,7 +78,7 @@ cargo test --workspace
 ./scripts/test-package.sh
 ```
 
-With `espeak` and the corresponding models installed, run `./scripts/test-worker-smoke.sh` for Whisper and `./scripts/test-worker-smoke.sh parakeet` for Parakeet.
+With `espeak` and the corresponding models installed, run `./scripts/test-worker-smoke.sh` for Parakeet and `./scripts/test-worker-smoke.sh whisper` for Whisper Turbo Q5.
 
 Release builds always include both CPU workers. Each engine can also build a separate GPU worker. Parakeet CUDA builds target the build machine’s GPU and require the matching CUDA Toolkit, cuBLAS and NVML development headers. The default backend tries the GPU worker when `nvidia-smi -L` succeeds and falls back to CPU if startup fails. Parakeet tests its GPU with one second of silence before reporting readiness. In automatic mode it also retries a failed GPU transcription on the CPU. Set `MUMBL_ASR_BACKEND=vulkan` to request an installed Vulkan worker on a non-NVIDIA system.
 

@@ -1,6 +1,7 @@
 pub mod worker;
 
 use anyhow::{Context, Result, bail};
+pub use mumbl_core::{DEFAULT_MODEL, PARAKEET_MODEL};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -12,8 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const DEFAULT_MODEL: &str = "large-v3-turbo-q5_0";
-pub const PARAKEET_MODEL: &str = "parakeet-unified-en-0.6b";
+pub const WHISPER_TURBO_Q5: &str = "large-v3-turbo-q5_0";
 const PARAKEET_FILE: &str = "parakeet-unified-en-0.6b-Q8_0.gguf";
 const PARAKEET_REVISION: &str = "7e948f21b7bdbac698d3318db9d350f1096f3b6c";
 const PARAKEET_SHA256: &str = "4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795";
@@ -47,7 +47,7 @@ pub const MODEL_PROFILES: &[ModelProfile] = &[
         recommended: true,
     },
     ModelProfile {
-        name: DEFAULT_MODEL,
+        name: WHISPER_TURBO_Q5,
         label: "Whisper Turbo Q5",
         description: "A smaller Turbo model for everyday dictation.",
         approximate_size: "574 MB",
@@ -165,7 +165,7 @@ pub fn model_url(name: &str) -> Result<String> {
         "small",
         "medium",
         "large-v3-turbo",
-        "large-v3-turbo-q5_0",
+        WHISPER_TURBO_Q5,
         "large-v3",
     ];
     let name = canonical_model_name(name);
@@ -749,18 +749,18 @@ mod tests {
         let url = model_url(PARAKEET_MODEL).unwrap();
         assert!(url.ends_with(&format!("/{PARAKEET_REVISION}/{PARAKEET_FILE}")));
         assert!(english_only("parakeet") && english_only(PARAKEET_MODEL));
-        assert!(english_only("tiny.en") && !english_only(DEFAULT_MODEL));
+        assert!(english_only("tiny.en") && !english_only(WHISPER_TURBO_Q5));
         assert_eq!(
             worker_names(&path),
             ("mumbl-parakeet-worker", "mumbl-parakeet-worker-gpu")
         );
         assert_eq!(
-            worker_names(&model_path(DEFAULT_MODEL)),
+            worker_names(&model_path(WHISPER_TURBO_Q5)),
             ("mumbl-whisper-worker", "mumbl-whisper-worker-gpu")
         );
         assert_eq!(
-            model_path(DEFAULT_MODEL).with_added_extension("sha256"),
-            model_path(DEFAULT_MODEL).with_extension("bin.sha256")
+            model_path(WHISPER_TURBO_Q5).with_added_extension("sha256"),
+            model_path(WHISPER_TURBO_Q5).with_extension("bin.sha256")
         );
     }
 

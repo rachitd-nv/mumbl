@@ -982,6 +982,22 @@ mod tests {
     }
 
     #[test]
+    fn fresh_profiles_use_parakeet_and_saved_whisper_profiles_keep_their_language() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let load = || Shared::from_files(path.clone(), dir.path().join("history.jsonl"), None);
+        let fresh = load();
+        assert_eq!(lock(&fresh.config).model, mumbl_asr::PARAKEET_MODEL);
+        assert_eq!(lock(&fresh.config).model, mumbl_asr::DEFAULT_MODEL);
+        assert!(!path.exists());
+        fs::write(&path, r#"{"model":"large-v3-turbo-q5_0","language":"fr"}"#).unwrap();
+        let existing = load();
+        let config = lock(&existing.config);
+        assert_eq!(config.model, mumbl_asr::WHISPER_TURBO_Q5);
+        assert_eq!(config.language.as_deref(), Some("fr"));
+    }
+
+    #[test]
     fn new_and_legacy_profiles_use_automatic_paste() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
@@ -1156,7 +1172,13 @@ mod tests {
             return;
         }
 
-        let model = mumbl_asr::model_path(&UserConfig::default().model);
+        // Whisper carries the previous phrase into the next chunk as a prompt.
+        let config = UserConfig {
+            model: mumbl_asr::WHISPER_TURBO_Q5.into(),
+            vocabulary: vec!["Kubernetes".into()],
+            ..UserConfig::default()
+        };
+        let model = mumbl_asr::model_path(&config.model);
         fs::create_dir_all(model.parent().unwrap()).unwrap();
         fs::write(&model, b"fake model").unwrap();
         let home = PathBuf::from(std::env::var(CHILD_HOME).unwrap());
@@ -1170,8 +1192,6 @@ mod tests {
         let shared = Arc::new(Shared::new());
         *lock(&shared.worker) =
             Some((model.clone(), WorkerClient::spawn(&worker, &model).unwrap()));
-        let mut config = UserConfig::default();
-        config.vocabulary.push("Kubernetes".into());
         let id = {
             let mut machine = lock(&shared.machine);
             let id = machine.start().unwrap();

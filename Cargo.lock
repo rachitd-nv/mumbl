@@ -1364,6 +1364,7 @@ dependencies = [
  "anyhow",
  "hex",
  "libc",
+ "mumbl-core",
  "mumbl-platform",
  "serde",
  "serde_json",
