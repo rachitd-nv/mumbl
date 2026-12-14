@@ -20,6 +20,8 @@ struct Engine {
     /// per-state entry point that `whisper-rs` uses, so it is run explicitly here.
     vad: Option<WhisperVadContext>,
     threads: i32,
+    /// Language auto-detected for a dictation, keyed by its request id.
+    detected: Option<(u64, &'static str)>,
 }
 
 /// Silence kept around the detected speech envelope.
@@ -90,6 +92,7 @@ fn main() -> Result<()> {
         state,
         vad,
         threads,
+        detected: None,
     };
     eprintln!(
         "mumbl-whisper-worker: vad {}",
@@ -241,7 +244,13 @@ fn transcribe(engine: &mut Engine, request: &WorkerRequest) -> Result<String> {
     params.set_suppress_nst(true);
     params.set_temperature(0.0);
     // whisper.cpp defaults to "en"; None must reach it as null to auto-detect.
-    params.set_language(request.language.as_deref());
+    // Detect once per dictation: short later chunks misdetect (an English
+    // "Thanks." reads as German) and each detection runs the encoder twice.
+    let detected = engine
+        .detected
+        .filter(|(id, _)| *id == request.id)
+        .map(|(_, language)| language);
+    params.set_language(request.language.as_deref().or(detected));
     let prompt_tokens = prompt_tokens(&engine.ctx, request)?;
     if !prompt_tokens.is_empty() {
         params.set_tokens(&prompt_tokens);
@@ -250,6 +259,10 @@ fn transcribe(engine: &mut Engine, request: &WorkerRequest) -> Result<String> {
         .state
         .full(params, audio)
         .context("run transcription")?;
+    if request.language.is_none() {
+        engine.detected = whisper_rs::get_lang_str(engine.state.full_lang_id_from_state())
+            .map(|l| (request.id, l));
+    }
     let state = &engine.state;
     let count = state.full_n_segments();
     let mut pieces = Vec::with_capacity(count as usize);
@@ -332,10 +345,10 @@ mod prompt_tests {
 #[cfg(test)]
 mod language_tests {
     use super::*;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     /// espeak speech, resampled from its 22.05 kHz WAV to the worker's 16 kHz s16le.
-    fn speech(voice: &str, text: &str) -> PathBuf {
+    fn speech(dir: &Path, voice: &str, text: &str) -> PathBuf {
         let wav = Command::new("espeak")
             .args(["-v", voice, "--stdout", text])
             .output()
@@ -345,14 +358,14 @@ mod language_tests {
         let raw: Vec<u8> = (0..samples.len() * 16_000 / 22_050)
             .flat_map(|i| samples[i * 22_050 / 16_000].to_vec())
             .collect();
-        let path = std::env::temp_dir().join(format!("mumbl-language-{voice}.raw"));
+        let path = dir.join(format!("{}.raw", text.len()));
         std::fs::write(&path, raw).unwrap();
         path
     }
 
     #[test]
     #[ignore = "requires an installed large-v3-turbo-q5_0 model and espeak"]
-    fn no_language_auto_detects_non_english_speech() {
+    fn no_language_auto_detects_once_per_dictation() {
         let ctx = WhisperContext::new_with_params(
             mumbl_asr::model_path("large-v3-turbo-q5_0")
                 .to_string_lossy()
@@ -366,21 +379,40 @@ mod language_tests {
             state,
             vad: None,
             threads: 8,
+            detected: None,
         };
-        for (voice, text) in [
+        let dir = tempfile::tempdir().unwrap();
+        // (dictation id, voice, speech, expected language, expected word)
+        for (id, voice, text, language, word) in [
             (
+                1,
                 "es",
                 "Hola, hoy quiero escribir un mensaje a mi hermana sobre la cena del sábado.",
+                "es",
+                "hermana",
             ),
             (
+                2,
                 "de",
                 "Guten Morgen, ich möchte heute eine Nachricht an meinen Bruder schreiben.",
+                "de",
+                "Nachricht",
             ),
+            (
+                3,
+                "en",
+                "I would like to schedule a meeting with the team tomorrow morning.",
+                "en",
+                "meeting",
+            ),
+            // Alone this short chunk is detected as German; it keeps dictation 3's English.
+            (3, "en", "Thanks.", "en", "Thanks"),
         ] {
-            let request = WorkerRequest::whole_file(1, speech(voice, text), None);
+            let request = WorkerRequest::whole_file(id, speech(dir.path(), voice, text), None);
             let text = transcribe(&mut engine, &request).unwrap();
             let detected = whisper_rs::get_lang_str(engine.state.full_lang_id_from_state());
-            assert_eq!(detected, Some(voice), "{text}");
+            assert_eq!(detected, Some(language), "{text}");
+            assert!(text.contains(word), "{text}");
         }
     }
 }
