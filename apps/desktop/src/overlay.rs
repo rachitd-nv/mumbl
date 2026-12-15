@@ -49,6 +49,9 @@ pub(crate) struct MumblApp {
     pub(crate) replacement_whole_word: bool,
     pub(crate) profile_app: String,
     pub(crate) profile_style: mumbl_core::AppStyle,
+    /// Sample text and style for the Output page's cleanup preview.
+    pub(crate) try_input: String,
+    pub(crate) try_style: mumbl_core::AppStyle,
     pub(crate) history_query: String,
     /// Entries shown before "Show older".
     pub(crate) history_limit: usize,

@@ -418,6 +418,7 @@ fn render_settings() {
 
     for size in [MIN, DEFAULT] {
         let mut app = fixture(SettingsPage::Output, "Studio");
+        app.try_input = "um see you tuesday I mean wednesday comma new line thanks".into();
         let (ctx, mut rendered) = render_frame(&mut app, size, SessionPhase::Idle);
         rendered.append(draw(
             &mut app,
@@ -1498,4 +1499,61 @@ fn onboarding_runs_the_race() {
     let out = step(&mut app, vec![]);
     label(&out, "team");
     label(&out, "Start dictating");
+}
+
+#[test]
+fn try_box_previews_cleanup_and_replacements_without_saving() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = fixture(SettingsPage::Output, "Studio");
+    let path = dir.path().join("config.json");
+    Arc::get_mut(&mut app.shared).unwrap().config_path = path.clone();
+    lock(&app.shared.config)
+        .replacements
+        .push(mumbl_core::Replacement {
+            from: "mumble".into(),
+            to: "Mumbl".into(),
+            whole_word: true,
+        });
+    let tall = [780, 2400];
+    let (ctx, out) = frame(&mut app, tall, SessionPhase::Idle);
+    let step = |app: &mut MumblApp, events| {
+        let mut out = draw(app, &ctx, tall, SessionPhase::Idle, events);
+        out.textures_delta.clear();
+        out
+    };
+    let field = label(&out, "um see you tuesday I mean wednesday").center();
+    for pressed in [true, false] {
+        step(&mut app, pointer(field, pressed));
+    }
+    step(
+        &mut app,
+        vec![egui::Event::Text("um I use mumble daily".into())],
+    );
+    let out = step(&mut app, vec![]);
+    label(&out, "I use Mumbl daily.");
+    assert!(lock(&app.shared.history).is_empty());
+    assert!(!path.exists());
+    assert_eq!(lock(&app.shared.config).replacements.len(), 1);
+}
+
+#[test]
+fn cleanup_preview_follows_the_app_style() {
+    let config = UserConfig::default();
+    let say = "hello there";
+    assert_eq!(
+        output::cleanup_preview(&config, mumbl_core::AppStyle::Prose, say),
+        "Hello there."
+    );
+    assert_eq!(
+        output::cleanup_preview(&config, mumbl_core::AppStyle::Chat, say),
+        "Hello there"
+    );
+    assert_eq!(
+        output::cleanup_preview(&config, mumbl_core::AppStyle::Raw, say),
+        "hello there"
+    );
+    assert_eq!(
+        output::cleanup_preview(&config, mumbl_core::AppStyle::Prose, "um uh"),
+        ""
+    );
 }

@@ -264,6 +264,10 @@ Phrase replacements run last, in the order listed. Their output is not interpret
 
 Enter the phrase your speech model commonly produces on the left and the desired literal text on the right, then press **Add**. Replacements run in order. Mumbl keeps the unmodified raw transcript for recovery.
 
+## Try your rules
+
+At the bottom of **Settings → Output**, **Try it** previews what a dictation would insert. Type a sentence the way you would say it, for example `um see you tuesday I mean wednesday comma new line thanks`, and pick the app style to preview. The result updates as you type and uses your current cleanup switches and phrase replacements. The preview runs locally and does not save to History, copy to the clipboard or run Transforms.
+
 ## Diagnostics and recovery
 
 Check this machine:
