@@ -14,10 +14,14 @@ use egui::{
 
 /// The overlay's dash, drawn this many times its real size.
 const DASH_ZOOM: f32 = 2.0;
-/// Seconds of speech-level sound before the dash counts you as heard.
-const HEARD_SECS: f32 = 0.9;
-/// Recorder loudness that counts as speech rather than room noise.
-const SPEECH_LOUDNESS: f32 = 0.4;
+/// Seconds of voice before the dash counts you as heard.
+const HEARD_SECS: f32 = 0.6;
+/// How far above the room's noise floor, on the loudness scale (about 28 dB
+/// wide), counts as a voice: roughly 6 dB.
+const SPEECH_ABOVE_FLOOR: f32 = 0.22;
+/// Below this loudness, about -43 dBFS, nothing counts as a voice, however
+/// quiet the room.
+const SPEECH_MIN: f32 = 0.1;
 /// Pause on "There you are." before the first job opens by itself.
 const HEARD_BEAT: f64 = 1.8;
 /// Each spoken word lands this long after the previous one.
@@ -76,15 +80,22 @@ pub(crate) enum Act {
     /// One of `JOBS`: the first typed, the others said.
     Job(usize),
     Done,
+    /// A last page that shows Polish, a local transform.
+    Polish,
 }
 
+/// Mock windows: the three jobs, the summary and the Polish demo.
+const WINDOWS: usize = JOBS.len() + 2;
+
 impl Act {
-    /// The window this act brings forward; the summary is window 3.
+    /// The window this act brings forward; the summary is window 3 and the
+    /// Polish demo window 4.
     fn window(self) -> f32 {
         match self {
             Self::Wake => -1.,
             Self::Job(index) => index as f32,
             Self::Done => 3.,
+            Self::Polish => 4.,
         }
     }
 
@@ -97,13 +108,17 @@ impl Act {
             ),
             Self::Job(0) => (
                 "Type the commit message.",
-                "The clock starts on your first key.",
+                "The clock starts on your first key. Press Enter when you're done.",
             ),
             Self::Job(1) => ("Now answer Sam, out loud.", "Read the grey line."),
             Self::Job(_) => ("Last one. Say the email.", "Then you're out the door."),
             Self::Done => (
                 "That's everything.",
-                "Mumbl will be waiting at the bottom of your screen.",
+                "Each speed is in words per minute, so different lengths compare fairly.",
+            ),
+            Self::Polish => (
+                "One more thing: Polish.",
+                "Mumbl can tidy what you said with a model that runs on your machine.",
             ),
         }
     }
@@ -134,6 +149,9 @@ pub(crate) struct Onboarding {
     pub(super) morph: f32,
     /// Seconds of voice heard while waking the dash.
     pub(super) heard: f32,
+    /// The room's loudness without you: follows quiet moments down quickly
+    /// and creeps up slowly.
+    floor: Option<f32>,
     pub(super) heard_at: Option<f64>,
     download_started: bool,
     model_ready: bool,
@@ -154,6 +172,8 @@ pub(crate) struct Onboarding {
     pub(super) take: Option<(String, f64)>,
     /// When the current job was finished.
     pub(super) done_at: Option<f64>,
+    /// When the last job was finished; the clock stops there.
+    finished_at: Option<f64>,
     pub(super) added: Vec<String>,
 }
 
@@ -171,6 +191,7 @@ impl Onboarding {
             meter: LevelMeter::new(),
             morph: 0.,
             heard: 0.,
+            floor: None,
             heard_at: None,
             download_started: false,
             model_ready: false,
@@ -186,6 +207,7 @@ impl Onboarding {
             since: None,
             take: None,
             done_at: None,
+            finished_at: None,
             added: Vec::new(),
         }
     }
@@ -205,6 +227,9 @@ impl Onboarding {
     }
 
     fn go(&mut self, act: Act, now: f64) {
+        if act == Act::Done {
+            self.finished_at = Some(now);
+        }
         self.focus_from = self.focus(now);
         self.leaving = Some(self.act.captions(self.heard_at.is_some()));
         self.act = act;
@@ -224,17 +249,14 @@ impl Onboarding {
         self.caret = None;
         self.scores = [None; 3];
         self.texts = [None, None, None];
+        self.finished_at = None;
         self.started = now;
         self.go(Act::Job(0), now);
     }
 
     /// The scene's clock, which stops once everything is done.
     fn clock(&self, now: f64) -> String {
-        let end = if self.act == Act::Done {
-            self.act_since
-        } else {
-            now
-        };
+        let end = self.finished_at.unwrap_or(now);
         let minutes = (CLOCK_START + (end - self.started).max(0.) / 60.) as u32;
         let hour = (minutes / 60 + 11) % 12 + 1;
         let suffix = if minutes / 60 % 24 >= 12 { "pm" } else { "am" };
@@ -450,9 +472,30 @@ impl MumblApp {
                 // The terminal shows its own clock.
                 Act::Job(0) => {}
                 Act::Job(index) => self.onboarding_say(ui, &mut ob, row, now, phase, index),
-                Act::Done => closed = self.onboarding_done(ui, &mut ob, row, now),
+                Act::Done => self.onboarding_done(ui, &mut ob, row, now),
+                Act::Polish => closed = self.onboarding_polish(ui, row),
             }
         });
+        // Enter does each step's main action.
+        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            match ob.act {
+                Act::Wake if ob.heard_at.is_some() || now - ob.act_since > 7. => {
+                    ob.go(Act::Job(0), now);
+                }
+                // Once the take has landed, Enter accepts it, misheard or not.
+                Act::Job(index)
+                    if index > 0 && ob.done_at.is_none() && ob.scores[index].is_some() =>
+                {
+                    ob.done_at = Some(now);
+                }
+                Act::Done => ob.go(Act::Polish, now),
+                Act::Polish if !closed => {
+                    self.start_dictating();
+                    closed = true;
+                }
+                _ => {}
+            }
+        }
         if let (Act::Job(index), Some(done)) = (ob.act, ob.done_at)
             && now - done > DONE_BEAT
         {
@@ -467,7 +510,11 @@ impl MumblApp {
         }
         ui.ctx().request_repaint();
         // Skip and Start dictating leave the page, which ends the onboarding.
-        if !closed && self.settings_page == SettingsPage::Setup {
+        let open = !closed && self.settings_page == SettingsPage::Setup;
+        // Dictation during the onboarding skips local transforms, so the takes
+        // are what was said; Polish gets its own page at the end instead.
+        self.shared.onboarding_active.store(open, Ordering::SeqCst);
+        if open {
             self.settings_cache.onboarding = Some(ob);
         }
     }
@@ -498,7 +545,7 @@ impl MumblApp {
         let (done, rolling) = match ob.act {
             Act::Wake => (0, None),
             Act::Job(index) => (index, ob.done_at.map(|at| (now - at) as f32)),
-            Act::Done => (JOBS.len(), None),
+            Act::Done | Act::Polish => (JOBS.len(), None),
         };
         let fill = done as f32 + rolling.map_or(0., |t| ease_in_out(t / 0.6));
         let progress = Rect::from_min_size(
@@ -514,7 +561,7 @@ impl MumblApp {
             theme::TEXT,
             true,
         );
-        let counting = ob.act != Act::Done;
+        let counting = !matches!(ob.act, Act::Done | Act::Polish);
         let tail = galley(
             ctx,
             if counting { " left" } else { "all done" },
@@ -676,19 +723,29 @@ impl MumblApp {
         } else {
             (0., 0., false)
         };
-        let energy = if live {
+        let mut energy = if live {
             ob.meter.feed(loudness, peak)
         } else {
             ob.meter.finish();
             0.
         };
+        if ob.act == Act::Wake && live {
+            let floor = ob.floor.get_or_insert(loudness);
+            *floor = if loudness < *floor {
+                loudness
+            } else {
+                *floor + (loudness - *floor) * (dt * 0.05).min(1.)
+            };
+            // The ribbon's automatic gain would stretch room noise to full
+            // height; here it answers only to sound above the room.
+            energy = ((loudness - *floor) / 0.45).clamp(0., 1.);
+        }
         let open = live || saying && phase_busy(phase);
         let target = if open { 1. } else { 0. };
         ob.morph += (target - ob.morph) * (1. - (-dt * 10.).exp());
         if ob.act == Act::Wake {
-            // Raw loudness, not the ribbon's energy: the ribbon's automatic
-            // gain stretches room noise to full height. 0.4 is about -35 dBFS.
-            if loudness > SPEECH_LOUDNESS {
+            let floor = ob.floor.unwrap_or(0.);
+            if loudness > SPEECH_MIN && loudness - floor > SPEECH_ABOVE_FLOOR {
                 ob.heard += dt;
             }
             if ob.heard >= HEARD_SECS && ob.heard_at.is_none() {
@@ -804,6 +861,7 @@ impl MumblApp {
             ob.microphone = None;
             ob.microphone_error = None;
             ob.heard = 0.;
+            ob.floor = None;
         }
     }
 
@@ -894,20 +952,42 @@ impl MumblApp {
         }
     }
 
-    /// True once Start dictating has closed Settings.
-    fn onboarding_done(&mut self, ui: &mut Ui, ob: &mut Onboarding, row: Rect, now: f64) -> bool {
+    fn onboarding_done(&mut self, ui: &mut Ui, ob: &mut Onboarding, row: Rect, now: f64) {
         centered_row(ui, row, "done", |ui| {
             ui.spacing_mut().item_spacing.x = 12.;
             if quiet_button(ui, "Run it again").clicked() {
                 ob.restart(now);
             }
+            if primary_button(ui, "Next", true).clicked() {
+                ob.go(Act::Polish, now);
+            }
+        });
+    }
+
+    /// The Polish page's buttons. True once Start dictating has closed
+    /// Settings.
+    fn onboarding_polish(&mut self, ui: &mut Ui, row: Rect) -> bool {
+        let ready = !lock(&self.shared.config).transforms.model.is_empty();
+        centered_row(ui, row, "polish", |ui| {
+            ui.spacing_mut().item_spacing.x = 12.;
+            if !ready && quiet_button(ui, "Set up Polish").clicked() {
+                self.edit_config(|c| c.setup_done = true);
+                self.navigate(SettingsPage::Transforms);
+                return true;
+            }
             let start = primary_button(ui, "Start dictating", true).clicked();
             if start {
-                self.edit_config(|c| c.setup_done = true);
-                self.close_settings();
+                self.start_dictating();
             }
             start
         })
+    }
+
+    /// Leaves the onboarding for good: Settings closes and the real dash is
+    /// waiting at the bottom of the screen.
+    fn start_dictating(&mut self) {
+        self.edit_config(|c| c.setup_done = true);
+        self.close_settings();
     }
 }
 
@@ -936,7 +1016,7 @@ fn onboarding_keys(ui: &Ui, ob: &mut Onboarding, now: f64) {
         }
     }
     let count = ob.typed.chars().count();
-    if count >= length || ui.input(|i| i.key_pressed(egui::Key::Enter)) && count * 2 >= length {
+    if count >= length || ui.input(|i| i.key_pressed(egui::Key::Enter)) && count > 0 {
         let secs = ob
             .typing_started
             .map_or(0., |at| (now - at) as f32)
@@ -1038,7 +1118,7 @@ fn deck(ui: &Ui, ob: &mut Onboarding, center: Pos2, now: f64, dt: f32) {
     let focus = ob.focus(now);
     let (from, to) = (ob.focus_from, ob.act.window());
     let exit = from + (to - from) * ob.exit(now);
-    let mut order: Vec<(usize, f32)> = (0..=JOBS.len())
+    let mut order: Vec<(usize, f32)> = (0..WINDOWS)
         .map(|i| {
             let i = i as f32;
             // Windows finished by this act leave on the quicker exit clock.
@@ -1093,7 +1173,7 @@ fn finished(ob: &Onboarding, index: usize) -> bool {
     match ob.act {
         Act::Wake => false,
         Act::Job(current) => current > index || current == index && ob.done_at.is_some(),
-        Act::Done => true,
+        Act::Done | Act::Polish => true,
     }
 }
 
@@ -1103,7 +1183,8 @@ fn window(ctx: &egui::Context, ob: &mut Onboarding, index: usize, now: f64, dt: 
     let mut s = Vec::new();
     let (app, title) = match JOBS.get(index) {
         Some(job) => (job.app, job.title.to_owned()),
-        None => ("Today", format!("Out the door at {}", ob.clock(now))),
+        None if index == JOBS.len() => ("Today", format!("Out the door at {}", ob.clock(now))),
+        None => ("Polish", "Runs on this computer".to_owned()),
     };
     let shadow = egui::epaint::Shadow {
         offset: [0, 14],
@@ -1152,7 +1233,8 @@ fn window(ctx: &egui::Context, ob: &mut Onboarding, index: usize, now: f64, dt: 
         0 => terminal(&mut s, ctx, ob, body, now, dt),
         1 => review(&mut s, ctx, ob, body, now),
         2 => mail(&mut s, ctx, ob, body, now),
-        _ => summary(&mut s, ctx, ob, body, now),
+        3 => summary(&mut s, ctx, ob, body, now),
+        _ => polish(&mut s, ctx, ob, body, now),
     }
     s
 }
@@ -1192,17 +1274,10 @@ fn multiply(mut shape: Shape, alpha: f32) -> Shape {
 /// The window's submit button in its bottom-right corner. On submit it
 /// presses in, folds into a circle and draws a check, and one soft ring
 /// leaves it.
-fn action(
-    s: &mut Vec<Shape>,
-    ctx: &egui::Context,
-    ob: &Onboarding,
-    index: usize,
-    body: Rect,
-    now: f64,
-) {
-    let label = JOBS[index].action;
+/// `t` is seconds since the submit, if it happened.
+fn action(s: &mut Vec<Shape>, ctx: &egui::Context, label: &str, t: Option<f32>, body: Rect) {
     let right = body.right_bottom() + vec2(0., -4.);
-    let Some(t) = done_age(ob, index, now) else {
+    let Some(t) = t else {
         let galley = galley(ctx, label, 13., theme::MUTED, true);
         let width = galley.size().x + 28.;
         let rect = Rect::from_min_size(right - vec2(width, 15.), vec2(width, 30.));
@@ -1350,7 +1425,7 @@ fn terminal(
             Align2::LEFT_CENTER,
         );
     }
-    action(s, ctx, ob, 0, body, now);
+    action(s, ctx, JOBS[0].action, done_age(ob, 0, now), body);
 }
 
 /// The grey line to say, or the take landing word by word.
@@ -1468,7 +1543,7 @@ fn review(s: &mut Vec<Shape>, ctx: &egui::Context, ob: &Onboarding, body: Rect, 
         reply.width() - 24.,
         now,
     );
-    action(s, ctx, ob, 1, body, now);
+    action(s, ctx, JOBS[1].action, done_age(ob, 1, now), body);
 }
 
 /// Job three: the email that says you are done.
@@ -1494,13 +1569,15 @@ fn mail(s: &mut Vec<Shape>, ctx: &egui::Context, ob: &Onboarding, body: Rect, no
         ));
     }
     speech(s, ctx, ob, 2, pos2(body.left(), y + 4.), body.width(), now);
-    action(s, ctx, ob, 2, body, now);
+    action(s, ctx, JOBS[2].action, done_age(ob, 2, now), body);
 }
 
 /// The last card: how much faster speaking was, as one big number, and the
 /// time each job took, as bars that grow in once the card is in front.
 fn summary(s: &mut Vec<Shape>, ctx: &egui::Context, ob: &Onboarding, body: Rect, now: f64) {
-    let age = if ob.act == Act::Done {
+    let age = if ob.act == Act::Polish {
+        10.
+    } else if ob.act == Act::Done {
         (now - ob.act_since) as f32
     } else {
         0.
@@ -1543,7 +1620,8 @@ fn summary(s: &mut Vec<Shape>, ctx: &egui::Context, ob: &Onboarding, body: Rect,
     job.wrap.max_width = 210.;
     let note = ctx.fonts_mut(|f| f.layout_job(job));
     put(s, note, body.left_top() + vec2(2., 100.), Align2::LEFT_TOP);
-    // Time per job.
+    // Speed per job, in words per minute so lines of different lengths
+    // compare fairly.
     let left = body.left() + 270.;
     s.push(Shape::line_segment(
         [
@@ -1552,12 +1630,7 @@ fn summary(s: &mut Vec<Shape>, ctx: &egui::Context, ob: &Onboarding, body: Rect,
         ],
         Stroke::new(1., theme::CARD_STROKE),
     ));
-    let longest = ob
-        .scores
-        .iter()
-        .flatten()
-        .map(|s| s.secs)
-        .fold(1., f32::max);
+    let fastest = ob.scores.iter().flatten().map(|s| s.wpm).fold(1., f32::max);
     let track = body.right() - left - 56.;
     for (index, job) in JOBS.iter().enumerate() {
         let y = body.top() + index as f32 * 58.;
@@ -1575,7 +1648,7 @@ fn summary(s: &mut Vec<Shape>, ctx: &egui::Context, ob: &Onboarding, body: Rect,
         let Some(score) = ob.scores[index] else {
             continue;
         };
-        let detail = format!("{how} · {:.0} wpm", score.wpm);
+        let detail = format!("{how} in {:.1} s", score.secs);
         put(
             s,
             galley(ctx, &detail, 12., theme::MUTED, false),
@@ -1584,12 +1657,12 @@ fn summary(s: &mut Vec<Shape>, ctx: &egui::Context, ob: &Onboarding, body: Rect,
         );
         // Bars grow one after another, eased in and out as they move on screen.
         let grow = ease_in_out((age - 0.6 - index as f32 * 0.12) / 0.7);
-        let width = (track * score.secs / longest * grow).max(8.);
+        let width = (track * score.wpm / fastest * grow).max(8.);
         let bar = Rect::from_min_size(pos2(left, y + 24.), vec2(width, 8.));
         s.push(Shape::rect_filled(bar, 4., color));
         let secs = galley(
             ctx,
-            &format!("{:.1} s", score.secs * grow),
+            &format!("{:.0} wpm", score.wpm * grow),
             12.,
             theme::MUTED,
             false,
@@ -1601,6 +1674,107 @@ fn summary(s: &mut Vec<Shape>, ctx: &egui::Context, ob: &Onboarding, body: Rect,
             Align2::LEFT_CENTER,
         );
     }
+}
+
+/// The Polish demo: a rambling line as dictated, then filler words fade out
+/// and the sentence closes up around them, and the Polish button checks.
+fn polish(s: &mut Vec<Shape>, ctx: &egui::Context, ob: &Onboarding, body: Rect, now: f64) {
+    // Each word as dictated, and what Polish makes of it; None drops it.
+    const WORDS: [(&str, Option<&str>); 17] = [
+        ("So", None),
+        ("um,", None),
+        ("I", Some("I")),
+        ("think", Some("think")),
+        ("we", Some("we")),
+        ("should,", Some("should")),
+        ("like,", None),
+        ("merge", Some("merge")),
+        ("the", Some("the")),
+        ("crash", Some("crash")),
+        ("fix", Some("fix")),
+        ("tonight", Some("tonight")),
+        ("and,", Some("and")),
+        ("uh,", None),
+        ("tell", Some("tell")),
+        ("the", Some("the")),
+        ("team.", Some("team.")),
+    ];
+    let age = if ob.act == Act::Polish {
+        (now - ob.act_since) as f32
+    } else {
+        0.
+    };
+    // Fillers warm to amber, then fade while the gaps close, one after another.
+    let mark = enter(age, 0.9, 0.3);
+    let size = 17.;
+    let space = galley(ctx, " ", size, theme::TEXT, false).size().x;
+    let mut x = body.left();
+    let y = body.top() + 30.;
+    let mut dropped = 0;
+    for (said, polished) in WORDS {
+        let before = galley(ctx, said, size, theme::TEXT, false);
+        // Each changed word fades out first; its gap closes once it is gone.
+        let (start, color) = match polished {
+            None => {
+                dropped += 1;
+                let start = 1.4 + dropped as f32 * 0.08;
+                (start, theme::MUTED.lerp_to_gamma(theme::WARN, mark))
+            }
+            Some(_) => (1.4, theme::TEXT),
+        };
+        let fade = 1. - ease_out((age - start) / 0.2);
+        let close = ease_in_out((age - start - 0.15) / 0.45);
+        let after = polished.map(|word| galley(ctx, word, size, theme::TEXT, false));
+        let width_after = after.as_ref().map_or(-space, |g| g.size().x);
+        let width = egui::emath::lerp(before.size().x..=width_after, close);
+        let at = pos2(x, y);
+        match (&after, said == polished.unwrap_or("")) {
+            // Unchanged words just slide along.
+            (Some(_), true) => s.push(Shape::galley(at, before, theme::TEXT)),
+            _ => {
+                if fade > 0. {
+                    let before = galley(ctx, said, size, color, false);
+                    s.push(multiply(Shape::galley(at, before, color), fade));
+                }
+                // A reworded word crossfades in place.
+                if let Some(after) = after
+                    && fade < 1.
+                {
+                    s.push(multiply(Shape::galley(at, after, theme::TEXT), 1. - fade));
+                }
+            }
+        }
+        x += width + space;
+    }
+    let state = if age > 1.9 {
+        "After Polish"
+    } else {
+        "As you said it"
+    };
+    put(
+        s,
+        galley(ctx, state, 12., theme::MUTED, true),
+        body.left_top(),
+        Align2::LEFT_TOP,
+    );
+    let note = "Highlight text in any app, then choose Polish from the sparkle menu on the \
+                dash. It needs a local Ollama model; nothing leaves your computer.";
+    let mut job = LayoutJob::simple(
+        note.to_owned(),
+        FontId::proportional(13.),
+        theme::MUTED,
+        440.,
+    );
+    job.wrap.max_width = 440.;
+    let note = ctx.fonts_mut(|f| f.layout_job(job));
+    put(
+        s,
+        note,
+        pos2(body.left(), body.bottom() - 2.),
+        Align2::LEFT_BOTTOM,
+    );
+    let pressed = (age > 2.1).then_some(age - 2.1);
+    action(s, ctx, "Polish", pressed, body);
 }
 
 /// The overlay's dash and recording pill, `DASH_ZOOM` times larger, on their

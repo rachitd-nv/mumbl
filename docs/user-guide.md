@@ -45,8 +45,11 @@ The Settings sidebar and **Diagnostics → Copy diagnostics** show the build. `v
 2. A small dash appears at the bottom of the monitor containing your focused window.
 3. The first launch opens a full-window onboarding: a short end-of-day scene with three jobs left before you head out. The speech model downloads in the top bar while you go through it.
    - **Wake the dash**: say anything. A larger copy of the dash listens to your microphone and turns into your voice's waveform. Pick another microphone there if nothing moves.
-   - **Three jobs**: type a commit message in a mock terminal, then hold the shortcut and say a review reply and an email. A clock in the top bar keeps time. If Mumbl mishears a word, click **Teach** to add it to your vocabulary, or say it again.
-   - **Wrap-up**: a summary compares your typing and speaking speed. **Start dictating** closes Settings, and the dash is waiting at the bottom of your screen.
+   - **Three jobs**: type a commit message in a mock terminal, then hold the shortcut and say a review reply and an email. A clock in the top bar keeps time. If Mumbl mishears a word, click **Teach** to add it to your vocabulary, say it again, or press Enter to move on.
+   - **Wrap-up**: a summary compares your typing and speaking speed in words per minute, so lines of different lengths compare fairly.
+   - **Polish**: a last page shows a local transform tidying a rambling sentence. **Set up Polish** opens the Transforms page; **Start dictating** closes Settings, and the dash is waiting at the bottom of your screen.
+
+   Enter does each step's main action: finish typing, accept a take, or move on. Practice dictation during the onboarding skips local transforms, so the takes show exactly what Mumbl heard.
 
    Click **Start dictating** at the end, or **Skip** at any time. To run it again, choose **Diagnostics → Run setup again** or run `mumblctl setup`. Later, right-click the dash or open **Mumbl** from the application menu to open Settings on **Dictation**.
 4. Focus a text field. Hold the left mouse button on the dash while speaking, then release it. You can instead hold **Windows-logo key + Ctrl** and release either key. Linux calls the Windows-logo key `Super` internally. On Wayland, first [enable keyboard access](#enable-wayland-hold-to-talk), or use the dash or a desktop-configured toggle shortcut.

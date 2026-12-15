@@ -1415,7 +1415,7 @@ fn replying(app: &mut MumblApp) {
 
 type Prepare = fn(&mut MumblApp);
 
-fn onboarding_frames() -> [(&'static str, Prepare); 9] {
+fn onboarding_frames() -> [(&'static str, Prepare); 11] {
     [
         ("Onboarding wake", |app| {
             app.settings_cache
@@ -1462,6 +1462,17 @@ fn onboarding_frames() -> [(&'static str, Prepare); 9] {
         }),
         ("Onboarding mail", |app| {
             at_job(app, 2);
+        }),
+        // Fillers fading while the sentence closes up.
+        ("Onboarding polishing", |app| {
+            let ob = at_job(app, 3);
+            ob.act = Act::Polish;
+            ob.act_since = -1.15;
+        }),
+        ("Onboarding polish", |app| {
+            let ob = at_job(app, 3);
+            ob.act = Act::Polish;
+            ob.act_since = -10.;
         }),
         ("Onboarding done", |app| {
             let ob = at_job(app, 3);
@@ -1531,14 +1542,35 @@ fn onboarding_clears_the_desk() {
     let added = &app.settings_cache.onboarding.as_ref().unwrap().added;
     assert_eq!(added, &["green"]);
     let out = step(&mut app, vec![]);
-    let next = label(&out, "Next").center();
-    for pressed in [true, false] {
-        step(&mut app, pointer(next, pressed));
-    }
+    label(&out, "Next");
+    // Practice dictation skips local transforms while the onboarding is open.
+    assert!(app.shared.onboarding_active.load(Ordering::SeqCst));
+    // Enter accepts the take, as Next does.
+    step(&mut app, enter());
     for _ in 0..8 {
         step(&mut app, vec![]);
     }
     assert_eq!(ob(&app), Act::Done);
+    step(&mut app, enter());
+    assert_eq!(ob(&app), Act::Polish);
+    // The buttons fade in behind the page's text.
+    step(&mut app, vec![]);
+    step(&mut app, vec![]);
     let out = step(&mut app, vec![]);
     label(&out, "Start dictating");
+    step(&mut app, enter());
+    assert!(app.settings_cache.onboarding.is_none());
+    assert!(!app.shared.onboarding_active.load(Ordering::SeqCst));
+}
+
+fn enter() -> Vec<egui::Event> {
+    [true, false]
+        .map(|pressed| egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        })
+        .to_vec()
 }
