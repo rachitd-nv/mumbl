@@ -767,6 +767,7 @@ impl MumblApp {
             t,
             &self.meter,
             opacity,
+            1.0,
         );
     }
 
@@ -898,6 +899,10 @@ pub(crate) fn paint_ribbon(
     t: f32,
     meter: &LevelMeter,
     opacity: f32,
+    // How much a layer transform enlarges the ribbon. Its mesh is built by
+    // hand, so the edge feather and point spacing shrink to match and stay
+    // one device pixel when enlarged.
+    zoom: f32,
 ) {
     // The ribbon is the only recording indicator: no record dot, so red
     // never competes with the ribbon and the pill can hug the content.
@@ -918,7 +923,7 @@ pub(crate) fn paint_ribbon(
     // lengthens as the ribbon thickens so loud frames end in a lens, not
     // a blunt cut.
     let taper_length = 5.0 + 10.0 * energy;
-    let steps = (band_width / 0.75).ceil().max(8.0) as usize;
+    let steps = (band_width * zoom / 0.75).ceil().max(8.0) as usize;
     let phase = meter.phase();
     // Builds the ribbon outline. `phase_offset` shifts the drift so a
     // second layer moves out of step; `scale` thickens the whole shape.
@@ -975,7 +980,7 @@ pub(crate) fn paint_ribbon(
     let clip_color = egui::Color32::from_rgb(255, 176, 46);
     let clipping = meter.clipping();
 
-    let feather = 1.0 / painter.pixels_per_point();
+    let feather = 1.0 / (painter.pixels_per_point() * zoom);
     let fill = |top: &[egui::Pos2], bottom: &[egui::Pos2], base_color: egui::Color32| {
         let colors: Vec<egui::Color32> = (0..top.len())
             .map(|index| {
@@ -1014,12 +1019,12 @@ pub(crate) fn paint_ribbon(
     if highlight_alpha > 0.0 {
         let highlight: Vec<egui::Pos2> = top
             .iter()
-            .map(|point| egui::pos2(point.x, point.y + 1.0))
+            .map(|point| egui::pos2(point.x, point.y + 1.0 / zoom))
             .collect();
         painter.add(egui::Shape::line(
             highlight,
             egui::Stroke::new(
-                1.0,
+                1.0 / zoom,
                 egui::Color32::WHITE.gamma_multiply(highlight_alpha * opacity),
             ),
         ));

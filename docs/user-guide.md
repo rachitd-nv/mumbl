@@ -43,9 +43,10 @@ The Settings sidebar and **Diagnostics → Copy diagnostics** show the build. `v
 
 1. Start **Mumbl** from the application menu, or run `mumblctl show`.
 2. A small dash appears at the bottom of the monitor containing your focused window.
-3. The first launch opens a full-window onboarding. The speech model downloads in the corner pill while you go through it.
-   - **Meet the dash**: a large copy of the dash listens to your microphone and turns into your voice's waveform when you speak. Pick another microphone there if nothing moves.
-   - **The race**: type a short line against the clock, then hold the shortcut and say it. Mumbl compares your typing and speaking speed. Words it misheard are underlined. Click one to add it to your vocabulary.
+3. The first launch opens a full-window onboarding: a short end-of-day scene with three jobs left before you head out. The speech model downloads in the top bar while you go through it.
+   - **Wake the dash**: say anything. A larger copy of the dash listens to your microphone and turns into your voice's waveform. Pick another microphone there if nothing moves.
+   - **Three jobs**: type a commit message in a mock terminal, then hold the shortcut and say a review reply and an email. A clock in the top bar keeps time. If Mumbl mishears a word, click **Teach** to add it to your vocabulary, or say it again.
+   - **Wrap-up**: a summary compares your typing and speaking speed. **Start dictating** closes Settings, and the dash is waiting at the bottom of your screen.
 
    Click **Start dictating** at the end, or **Skip** at any time. To run it again, choose **Diagnostics → Run setup again** or run `mumblctl setup`. Later, right-click the dash or open **Mumbl** from the application menu to open Settings on **Dictation**.
 4. Focus a text field. Hold the left mouse button on the dash while speaking, then release it. You can instead hold **Windows-logo key + Ctrl** and release either key. Linux calls the Windows-logo key `Super` internally. On Wayland, first [enable keyboard access](#enable-wayland-hold-to-talk), or use the dash or a desktop-configured toggle shortcut.
