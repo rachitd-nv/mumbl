@@ -835,18 +835,72 @@ impl Shared {
         // Preserve the CLI contract: a fresh process has no last dictation,
         // even if it restored older entries for the History page.
         if self.history_revision.load(Ordering::SeqCst) == 0 {
-            bail!("there is no transcript to copy");
+            bail!("there is no transcript yet");
         }
         history
             .last()
             .map(|entry| entry.text.clone())
-            .context("there is no transcript to copy")
+            .context("there is no transcript yet")
     }
 
     pub(crate) fn copy_last(&self) -> Result<()> {
         let text = self.last_text()?;
         self.copy_manually(&text)?;
         self.set_status("Last transcript copied.");
+        Ok(())
+    }
+
+    /// Recover a missed paste: deliver the last transcript into whichever
+    /// window has focus now, with the same terminal and clipboard checks.
+    pub(crate) fn paste_last(&self) -> Result<()> {
+        // Ready is a take still being delivered; pasting it too would double it.
+        let (session, revision) = {
+            let machine = lock(&self.machine);
+            if phase_busy(machine.phase()) || machine.phase() == SessionPhase::Ready {
+                bail!("Finish dictating first.");
+            }
+            (machine.id(), self.history_revision.load(Ordering::SeqCst))
+        };
+        let text = self.last_text()?;
+        // The window focused when asked, not one switched to during the wait.
+        let target = mumbl_platform::focused_window();
+        // shortcut: a fixed wait for the Ctrl+Alt+V chord to be released, so the
+        // paste key is not swallowed or modifiers left held; poll the keymap if it misses.
+        thread::sleep(Duration::from_millis(400));
+        // A new take or Clear History meanwhile cancels this paste.
+        let idle = || {
+            lock(&self.machine).id() == session
+                && self.history_revision.load(Ordering::SeqCst) == revision
+        };
+        let _delivery = self.begin_delivery();
+        if !idle() {
+            bail!("Dictation started or History was cleared.");
+        }
+        let outcome = if self.automatic_paste_allowed() {
+            mumbl_platform::deliver_text_to_checked(&text, target.as_ref(), idle)?
+        } else {
+            mumbl_platform::copy_text(&text)?;
+            mumbl_platform::DeliveryOutcome::ManualRequired
+        };
+        self.set_status(match outcome {
+            mumbl_platform::DeliveryOutcome::Attempted => {
+                *lock(&self.last_delivery) = Some(Delivered {
+                    window: target.map(|t| t.window_id),
+                    at: Instant::now(),
+                    text,
+                });
+                "Paste attempted. Check the field."
+            }
+            mumbl_platform::DeliveryOutcome::ManualRequired => {
+                "Automatic paste is unavailable here. The last transcript is on the clipboard."
+            }
+            mumbl_platform::DeliveryOutcome::ClipboardChanged => {
+                bail!("Paste skipped: the clipboard changed. Try again.")
+            }
+            mumbl_platform::DeliveryOutcome::Cancelled => {
+                bail!("Dictation started or History was cleared.")
+            }
+        });
         Ok(())
     }
 

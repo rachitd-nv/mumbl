@@ -183,7 +183,7 @@ Run this once after installing the package:
 mumblctl bind-gnome
 ```
 
-This optional command adds three shortcuts: Windows-logo key + `T` starts and stops hands-free dictation (`mumblctl toggle`), Windows-logo key + `R` transforms the highlighted text with the selected mode (`mumblctl transform`), and Windows-logo key + Shift + `R` cleans and transforms the entire focused field (`mumblctl transform-field`). It refuses a key GNOME already uses and names the setting that has it. Running it again keeps your other custom shortcuts. Super + Ctrl hold-to-talk does not require this command. The GNOME toggle is a separate shortcut. Mumbl must already be running.
+This optional command adds four shortcuts: Windows-logo key + `T` starts and stops hands-free dictation (`mumblctl toggle`), Windows-logo key + `R` transforms the highlighted text with the selected mode (`mumblctl transform`), Windows-logo key + Shift + `R` cleans and transforms the entire focused field (`mumblctl transform-field`), and `Ctrl` + `Alt` + `V` pastes the last dictation again into the focused field (`mumblctl paste-last`). It refuses a key GNOME already uses and names the setting that has it; if only `Ctrl` + `Alt` + `V` is taken, it adds the other three and skips that one. Running it again keeps your other custom shortcuts. Super + Ctrl hold-to-talk does not require this command. The GNOME toggle is a separate shortcut. Mumbl must already be running.
 
 ## Enable Wayland hold-to-talk
 
@@ -228,6 +228,8 @@ must be running.
 ## Automatic paste
 
 Mumbl copies each completed dictation and sends a paste shortcut where supported. This also applies if you turned off automatic paste in an earlier version. Applications rarely confirm receipt, so check the target field. If the text is missing, copy it from **History** and paste it manually.
+
+If a paste missed, focus the right field and press `Ctrl` + `Alt` + `V` (added by `mumblctl bind-gnome`), or bind your own shortcut to `mumblctl paste-last`. It pastes the last transcript, the same text `mumblctl copy-last` copies, into the window that has focus now. It refuses while you are dictating and after History is cleared. Where automatic paste is unavailable, such as multi-line text in a terminal, it leaves the transcript on the clipboard.
 
 On X11, Mumbl identifies the focused window when recording starts and tries to return to it. If it cannot identify that window or restore and verify focus, it leaves the transcript on the clipboard. If you copy something else while Mumbl returns to the window, it keeps your copy, skips the paste and you can copy the transcript from **History**. On Wayland, keep the intended field focused until the text appears.
 
@@ -279,6 +281,7 @@ mumblctl status
 mumblctl toggle
 mumblctl cancel
 mumblctl copy-last
+mumblctl paste-last
 mumblctl transform
 mumblctl transform-field
 mumblctl show

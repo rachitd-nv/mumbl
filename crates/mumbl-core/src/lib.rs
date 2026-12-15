@@ -461,6 +461,8 @@ pub enum ControlCommand {
     Setup,
     Status,
     CopyLast,
+    /// Paste the last delivered transcript into the focused window.
+    PasteLast,
     /// Apply the selected transform to the highlighted text in the focused window.
     TransformSelection,
     /// Run the focused app's full output pipeline on the entire focused text field.
