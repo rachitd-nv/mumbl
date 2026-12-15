@@ -173,6 +173,58 @@ impl MumblApp {
         ui.add_space(24.);
         section(ui, "Phrase replacements");
         card(ui, |ui| self.phrase_rules(ui));
+        ui.add_space(24.);
+        section(ui, "Try it");
+        card(ui, |ui| self.try_cleanup(ui));
+    }
+
+    /// Previews cleanup and replacements locally; never transforms, saves or copies.
+    fn try_cleanup(&mut self, ui: &mut Ui) {
+        ui.label(
+            muted("Type a sentence the way you would say it, such as “um see you tuesday I mean wednesday”, to preview a new dictation.")
+                .size(12.),
+        );
+        let compact = ui.available_width() < 390.;
+        let hint = "Sample sentence";
+        if compact {
+            text_field(ui, &mut self.try_input, hint, ui.available_width());
+        }
+        ui.horizontal(|ui| {
+            if !compact {
+                text_field(ui, &mut self.try_input, hint, ui.available_width() - 96.);
+            }
+            let response = value_button(ui, "Preview style", self.try_style.label(), Icon::Down);
+            dictation::picker(
+                &response,
+                150.,
+                &mut self.try_style,
+                mumbl_core::AppStyle::ALL.map(|style| (style, style.label())),
+            );
+        });
+        if self.try_input.trim().is_empty() {
+            return;
+        }
+        let (preview, transforms) = {
+            let config = lock(&self.shared.config);
+            (
+                cleanup_preview(&config, self.try_style, &self.try_input),
+                config.transforms.enabled && config.transforms.auto_apply,
+            )
+        };
+        rule(ui);
+        let text = preview.trim_end_matches(['\n', '\r']);
+        if preview.is_empty() {
+            ui.label(muted("Nothing would be inserted.").size(13.));
+        } else if !text.is_empty() {
+            ui.label(egui::RichText::new(text).size(13.));
+        }
+        // A spoken "new line" is invisible as a trailing label line.
+        if text.len() != preview.len() {
+            ui.label(muted("Then a line break.").size(12.));
+        }
+        if transforms {
+            ui.label(muted("Transforms then rewrite this before it is inserted.").size(12.));
+        }
     }
 
     fn app_styles(&mut self, ui: &mut Ui) {
@@ -309,4 +361,17 @@ impl MumblApp {
             }
         }
     }
+}
+
+/// The text a dictation of `input` would insert into an app with `style`.
+pub(super) fn cleanup_preview(
+    config: &mumbl_core::UserConfig,
+    style: mumbl_core::AppStyle,
+    input: &str,
+) -> String {
+    style.finish(mumbl_core::clean_text_with_options(
+        input,
+        &config.replacements,
+        &style.options(&config.text_cleanup),
+    ))
 }

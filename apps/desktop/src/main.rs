@@ -115,6 +115,8 @@ impl MumblApp {
             replacement_whole_word: true,
             profile_app: String::new(),
             profile_style: mumbl_core::AppStyle::Chat,
+            try_input: String::new(),
+            try_style: mumbl_core::AppStyle::Prose,
             history_query: String::new(),
             history_limit: overlay::HISTORY_PAGE,
             history_clear_armed: None,
