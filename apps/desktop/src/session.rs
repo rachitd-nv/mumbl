@@ -516,21 +516,65 @@ impl Shared {
                     )
                 });
         let style = mumbl_core::style_for(&config.app_profiles, app.as_deref());
+        let mut cleanup_options = style.options(&config.text_cleanup);
+        cleanup_options.vocabulary = config.vocabulary.clone();
+        // Read the clipboard outside the machine lock and only when the user
+        // opted in and actually spoke an unescaped "my clipboard" phrase.
+        let clipboard_splice = (cleanup_options.english
+            && cleanup_options.spoken_commands
+            && cleanup_options.spoken_clipboard_splice
+            && mumbl_core::has_clipboard_splice_trigger(&raw))
+        .then(mumbl_platform::clipboard_text)
+        .flatten();
         let previous = continuation(lock(&self.last_delivery).as_ref(), &window, terminal);
-        let mut options = style.options(&config.text_cleanup);
-        options.vocabulary = config.vocabulary.clone();
-        let mut transcript = lock(&self.machine).finish_after(
+        let mut transcript = lock(&self.machine).finish_after_with_clipboard(
             id,
             raw,
             &config.replacements,
-            &options,
+            &cleanup_options,
             previous.as_deref(),
+            clipboard_splice.as_deref(),
         )?;
         transcript.cleaned = style.finish(transcript.cleaned);
         if transcript.cleaned.is_empty() {
             return Err(NoSpeechDetected.into());
         }
-        if config.transforms.enabled
+        let mut voice_prompt = None;
+        if config.transforms.enabled && config.transforms.voice_prompt {
+            match mumbl_core::extract_voice_prompt(&transcript.cleaned) {
+                mumbl_core::VoicePromptMatch::Prompt(vp) => voice_prompt = Some(vp),
+                mumbl_core::VoicePromptMatch::Escaped(unescaped) => {
+                    transcript.cleaned = crate::transforms::preserve_delivery_boundaries(
+                        &transcript.cleaned,
+                        &unescaped,
+                    );
+                }
+                mumbl_core::VoicePromptMatch::None => {}
+            }
+        }
+        if let Some(vp) = voice_prompt {
+            lock(&self.machine).transition(id, SessionPhase::Transforming)?;
+            self.set_status("Applying voice prompt locally…");
+            match crate::transforms::transform_with_instruction(
+                &config.transforms,
+                &vp.instruction,
+                &vp.body,
+                || lock(&self.machine).id() == id,
+            ) {
+                Ok(text) => {
+                    let text =
+                        crate::transforms::preserve_delivery_boundaries(&transcript.cleaned, &text);
+                    lock(&self.machine).finish_transform(id)?;
+                    transcript.cleaned = text;
+                }
+                Err(error) => {
+                    if lock(&self.machine).id() == id {
+                        self.remember(&transcript, app, config.keep_history);
+                    }
+                    return Err(error);
+                }
+            }
+        } else if config.transforms.enabled
             && config.transforms.auto_apply
             && !transcript.cleaned.trim().is_empty()
         {
@@ -556,6 +600,11 @@ impl Shared {
                 }
             }
         }
+        transcript.cleaned = mumbl_core::apply_dictation_signature(
+            &transcript.cleaned,
+            &config.dictation_signature,
+            terminal,
+        );
         self.remember(&transcript, app, config.keep_history);
         self.set_status("Transcript ready");
         let _delivery = self.begin_delivery();
@@ -815,10 +864,14 @@ impl Shared {
             let mut current = lock(&self.config);
             let revoked = (current.keep_history && !next.keep_history)
                 || (current.screen_context && !next.screen_context)
-                || (current.save_audio_snippets && !next.save_audio_snippets);
+                || (current.save_audio_snippets && !next.save_audio_snippets)
+                || (current.text_cleanup.spoken_clipboard_splice
+                    && !next.text_cleanup.spoken_clipboard_splice);
             current.keep_history &= next.keep_history;
             current.screen_context &= next.screen_context;
             current.save_audio_snippets &= next.save_audio_snippets;
+            current.text_cleanup.spoken_clipboard_splice &=
+                next.text_cleanup.spoken_clipboard_splice;
             revoked
         };
         if let Err(error) = save_config(&self.config_path, &next) {
@@ -1486,6 +1539,93 @@ mod tests {
         fs::write(&clipboard, "unrelated").unwrap();
         assert!(shared.copy_last().is_err());
         assert_eq!(copied(), "unrelated");
+    }
+
+    #[test]
+    fn spoken_clipboard_splice_and_dictation_signature_apply_during_delivery() {
+        const CHILD_HOME: &str = "MUMBL_SPLICE_SIG_TEST_HOME";
+        if std::env::var_os(CHILD_HOME).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let clip = dir.path().join("xclip");
+            fs::write(
+                &clip,
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = -o ]; then\n  /bin/cat '{}'\n  exit\nfi\n/bin/cat > '{}'\n",
+                    dir.path().join("clipboard").display(),
+                    dir.path().join("clipboard").display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&clip, fs::Permissions::from_mode(0o700)).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "session::tests::spoken_clipboard_splice_and_dictation_signature_apply_during_delivery",
+                ])
+                .env(CHILD_HOME, dir.path())
+                .env("PATH", dir.path())
+                .env("XDG_SESSION_TYPE", "x11")
+                .env("XDG_DATA_HOME", dir.path())
+                .env("XDG_CONFIG_HOME", dir.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let home = PathBuf::from(std::env::var(CHILD_HOME).unwrap());
+        let clipboard = home.join("clipboard");
+        let shared = isolated_shared(home.join("history.jsonl"));
+        {
+            let mut config = lock(&shared.config);
+            config.text_cleanup.spoken_clipboard_splice = true;
+            config.dictation_signature = "— Voice".into();
+        }
+        let run = |speech: &str, app_name: Option<&str>| {
+            let id = lock(&shared.machine).start().unwrap();
+            lock(&shared.machine)
+                .transition(id, SessionPhase::Finalizing)
+                .unwrap();
+            *lock(&shared.focus_target) = app_name.map(|name| mumbl_platform::FocusTarget {
+                window_id: "not-x11".into(),
+                app_name: Some(name.into()),
+            });
+            let buffer = Arc::new(mumbl_audio::CaptureBuffer::new_in(&home).unwrap());
+            fs::write(buffer.path(), vec![0_u8; 6400]).unwrap();
+            let recording = mumbl_audio::Recording {
+                buffer,
+                duration: Duration::from_secs(1),
+                bytes: 6400,
+            };
+            let (text, config) = (speech.to_owned(), lock(&shared.config).clone());
+            let pump = thread::spawn(move || {
+                (
+                    Ok(vec![SpokenPiece {
+                        text,
+                        start_ms: 0,
+                        end_ms: 1000,
+                    }]),
+                    config,
+                )
+            });
+            shared
+                .finish_recording(id, Ok(recording), Some(pump))
+                .unwrap();
+            fs::read_to_string(&clipboard).unwrap()
+        };
+
+        fs::write(&clipboard, "error E0425").unwrap();
+        let delivered = run("please inspect my clipboard today", Some("Firefox"));
+        assert_eq!(delivered, "Please inspect \"error E0425\" today. — Voice");
+
+        // Terminals never receive the dictation signature.
+        let term = run("git status", Some("Gnome Terminal"));
+        assert_eq!(term, "Git status.");
     }
 }
 

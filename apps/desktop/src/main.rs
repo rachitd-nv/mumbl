@@ -1,4 +1,5 @@
 mod control;
+mod diff;
 mod fonts;
 mod history;
 mod hover;
@@ -110,6 +111,8 @@ impl MumblApp {
             history_query: String::new(),
             history_limit: overlay::HISTORY_PAGE,
             history_clear_armed: None,
+            history_rewrite_job: None,
+            ollama_model_query: String::new(),
             settings_open: false,
             hover_left_at: None,
             hover_expanded: false,

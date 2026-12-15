@@ -229,7 +229,7 @@ impl MumblApp {
     }
 }
 
-pub(super) fn picker<'a, T: PartialEq>(
+pub(crate) fn picker<'a, T: PartialEq>(
     response: &Response,
     width: f32,
     current: &mut T,

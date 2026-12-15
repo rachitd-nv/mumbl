@@ -45,9 +45,10 @@ fn main() -> Result<()> {
         Some("status") => send(ControlCommand::Status)?,
         Some("copy-last") => send(ControlCommand::CopyLast)?,
         Some("transform") => send(ControlCommand::TransformSelection)?,
+        Some("transform-field") => send(ControlCommand::TransformField)?,
         _ => {
             println!(
-                "mumblctl <doctor [--json]|install-model [NAME|parakeet|silero-vad]|bind-gnome|test-insert TEXT|toggle|start|stop|cancel|show|setup|status|copy-last|transform>"
+                "mumblctl <doctor [--json]|install-model [NAME|parakeet|silero-vad]|bind-gnome|test-insert TEXT|toggle|start|stop|cancel|show|setup|status|copy-last|transform|transform-field>"
             );
         }
     }
@@ -182,7 +183,10 @@ fn bind_gnome() -> Result<()> {
     // That listing leaves out custom shortcuts, so read those one by one.
     let paths = gsettings_output(&["get", MEDIA_KEYS, "custom-keybindings"])?;
     for path in custom_shortcut_paths(&paths) {
-        if path.ends_with("/mumbl/") || path.ends_with("/mumbl-transform/") {
+        if path.ends_with("/mumbl/")
+            || path.ends_with("/mumbl-transform/")
+            || path.ends_with("/mumbl-transform-field/")
+        {
             continue;
         }
         let key = format!("{MEDIA_KEYS}.custom-keybinding:{path}");
@@ -194,7 +198,7 @@ fn bind_gnome() -> Result<()> {
             binding.trim()
         ));
     }
-    for binding in ["<Super>t", "<Super>r"] {
+    for binding in ["<Super>t", "<Super>r", "<Shift><Super>r"] {
         if let Some(owner) = binding_owner(&settings, binding) {
             bail!(
                 "{binding} is already used by {owner}. Free it in GNOME Settings → Keyboard, or add a Mumbl shortcut by hand."
@@ -213,8 +217,14 @@ fn bind_gnome() -> Result<()> {
         &format!("{} transform", shell_quote(&mumblctl)),
         "<Super>r",
     )?;
+    bind_gnome_shortcut(
+        "mumbl-transform-field",
+        "Mumbl: transform whole field",
+        &format!("{} transform-field", shell_quote(&mumblctl)),
+        "<Shift><Super>r",
+    )?;
     println!(
-        "Shortcuts added:\n  Windows key+T  start/stop dictation\n  Windows key+R  transform highlighted text (selected Polish/Prompt Engineer mode)\nChange them in GNOME Settings → Keyboard → Custom Shortcuts."
+        "Shortcuts added:\n  Windows key+T        start/stop dictation\n  Windows key+R        transform highlighted text (selected Polish/Prompt Engineer mode)\n  Windows key+Shift+R  clean and transform the entire focused field\nChange them in GNOME Settings → Keyboard → Custom Shortcuts."
     );
     Ok(())
 }

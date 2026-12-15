@@ -1,12 +1,18 @@
 mod text;
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
-pub use text::{TextCleanupOptions, clean_text, clean_text_after, clean_text_with_options};
+pub use text::{
+    TextCleanupOptions, clean_text, clean_text_after, clean_text_after_with_clipboard,
+    clean_text_with_options, has_clipboard_splice_trigger,
+};
 use thiserror::Error;
 
 pub const MAX_RECORDING_SECONDS: u64 = 120;
 pub const PARAKEET_MODEL: &str = "parakeet-unified-en-0.6b";
 pub const DEFAULT_MODEL: &str = PARAKEET_MODEL;
+pub const DEFAULT_TRANSFORM_TIMEOUT_SECS: u64 = 90;
+pub const MIN_TRANSFORM_TIMEOUT_SECS: u64 = 5;
+pub const MAX_TRANSFORM_TIMEOUT_SECS: u64 = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -137,6 +143,9 @@ pub struct UserConfig {
     /// Escape cancels.
     #[serde(default)]
     pub tap_to_toggle: bool,
+    /// Optional short signature appended to dictated text (never in terminals).
+    #[serde(default)]
+    pub dictation_signature: String,
 }
 
 fn default_true() -> bool {
@@ -161,6 +170,7 @@ impl Default for UserConfig {
             has_dictated: false,
             setup_done: false,
             tap_to_toggle: false,
+            dictation_signature: String::new(),
         }
     }
 }
@@ -193,6 +203,17 @@ pub struct TransformConfig {
     pub model: String,
     pub polish_prompt: String,
     pub engineer_prompt: String,
+    /// Maximum seconds to wait for a local Ollama transform response.
+    pub timeout_secs: u64,
+    /// Opt-in: detect inline "rewrite this <instruction>" voice prompts during dictation.
+    pub voice_prompt: bool,
+}
+
+impl TransformConfig {
+    pub fn clamped_timeout_secs(&self) -> u64 {
+        self.timeout_secs
+            .clamp(MIN_TRANSFORM_TIMEOUT_SECS, MAX_TRANSFORM_TIMEOUT_SECS)
+    }
 }
 
 impl Default for TransformConfig {
@@ -204,6 +225,8 @@ impl Default for TransformConfig {
             model: String::new(),
             polish_prompt: String::new(),
             engineer_prompt: String::new(),
+            timeout_secs: DEFAULT_TRANSFORM_TIMEOUT_SECS,
+            voice_prompt: false,
         }
     }
 }
@@ -302,10 +325,29 @@ impl SessionMachine {
         options: &TextCleanupOptions,
         previous: Option<&str>,
     ) -> Result<Transcript, SessionError> {
+        self.finish_after_with_clipboard(id, raw, replacements, options, previous, None)
+    }
+
+    /// Like [`Self::finish_after`], supplying optional clipboard text for spoken clipboard splice.
+    pub fn finish_after_with_clipboard(
+        &mut self,
+        id: u64,
+        raw: String,
+        replacements: &[Replacement],
+        options: &TextCleanupOptions,
+        previous: Option<&str>,
+        clipboard: Option<&str>,
+    ) -> Result<Transcript, SessionError> {
         self.transition(id, SessionPhase::Transforming)?;
         let transcript = Transcript {
             session_id: id,
-            cleaned: clean_text_after(&raw, replacements, options, previous),
+            cleaned: clean_text_after_with_clipboard(
+                &raw,
+                replacements,
+                options,
+                previous,
+                clipboard,
+            ),
             raw,
         };
         self.transition(id, SessionPhase::Ready)?;
@@ -421,6 +463,293 @@ pub enum ControlCommand {
     CopyLast,
     /// Apply the selected transform to the highlighted text in the focused window.
     TransformSelection,
+    /// Run the focused app's full output pipeline on the entire focused text field.
+    TransformField,
+}
+
+/// An inline spoken voice prompt extracted from a dictation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoicePrompt {
+    pub instruction: String,
+    pub body: String,
+}
+
+/// Result of checking a dictation for an inline "rewrite this <instruction>" prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoicePromptMatch {
+    None,
+    /// Escaped with "literal rewrite this"; holds the text with "literal " removed.
+    Escaped(String),
+    Prompt(VoicePrompt),
+}
+
+/// Appends an optional dictation signature to finished prose while skipping
+/// terminals, empty outputs, and command-only/punctuation-only dictations.
+pub fn apply_dictation_signature(text: &str, signature: &str, terminal: bool) -> String {
+    let sig = signature.trim();
+    if terminal
+        || sig.is_empty()
+        || text.trim().is_empty()
+        || !text.chars().any(char::is_alphanumeric)
+    {
+        return text.to_owned();
+    }
+    let body_end = text.trim_end_matches(['\n', '\r']).len();
+    let (body, trailing_breaks) = text.split_at(body_end);
+    let body_trimmed = body.trim_end();
+    if body_trimmed.ends_with(sig) {
+        return text.to_owned();
+    }
+    format!("{body_trimmed} {sig}{trailing_breaks}")
+}
+
+/// Extracts an inline spoken voice prompt ("rewrite this <instruction>") from
+/// either the start or end of a cleaned dictation, preserving literal escapes
+/// ("literal rewrite this") and refusing single-sentence false positives.
+pub fn extract_voice_prompt(text: &str) -> VoicePromptMatch {
+    if let Some(unescaped) = strip_literal_rewrite_escape(text) {
+        return VoicePromptMatch::Escaped(unescaped);
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return VoicePromptMatch::None;
+    }
+    if let Some(prompt) = extract_prefix_voice_prompt(trimmed) {
+        return VoicePromptMatch::Prompt(prompt);
+    }
+    if let Some(prompt) = extract_suffix_voice_prompt(trimmed) {
+        return VoicePromptMatch::Prompt(prompt);
+    }
+    VoicePromptMatch::None
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '\'' || c == '’'
+}
+
+fn strip_literal_rewrite_escape(text: &str) -> Option<String> {
+    let phrase = "literal rewrite this";
+    let lower = text.to_ascii_lowercase();
+    let mut in_quote: Option<char> = None;
+    let mut index = 0;
+    while index < text.len() {
+        let rest = &text[index..];
+        let ch = rest.chars().next()?;
+        if let Some(close) = in_quote {
+            if ch == close {
+                in_quote = None;
+            }
+            index += ch.len_utf8();
+            continue;
+        }
+        if let Some(close) = match ch {
+            '"' => Some('"'),
+            '“' => Some('”'),
+            _ => None,
+        } {
+            in_quote = Some(close);
+            index += ch.len_utf8();
+            continue;
+        }
+        if lower[index..].starts_with(phrase) {
+            let before_ok = text[..index]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !is_word_char(c));
+            let after_idx = index + phrase.len();
+            let after_ok = text[after_idx..]
+                .chars()
+                .next()
+                .is_none_or(|c| !is_word_char(c));
+            if before_ok && after_ok {
+                let literal_len = "literal ".len();
+                let mut rebuilt = String::with_capacity(text.len() - literal_len);
+                rebuilt.push_str(&text[..index]);
+                let after = &text[index + literal_len..];
+                if ch.is_uppercase() {
+                    let mut chars = after.chars();
+                    if let Some(first) = chars.next() {
+                        rebuilt.extend(first.to_uppercase());
+                        rebuilt.push_str(chars.as_str());
+                    }
+                } else {
+                    rebuilt.push_str(after);
+                }
+                return Some(rebuilt);
+            }
+        }
+        index += ch.len_utf8();
+    }
+    None
+}
+
+fn match_rewrite_this_prefix(s: &str) -> Option<&str> {
+    let trigger = "rewrite this";
+    if s.len() < trigger.len() || !s.is_char_boundary(trigger.len()) {
+        return None;
+    }
+    if !s[..trigger.len()].eq_ignore_ascii_case(trigger) {
+        return None;
+    }
+    let rest = &s[trigger.len()..];
+    if rest.chars().next().is_some_and(is_word_char) {
+        return None;
+    }
+    Some(rest)
+}
+
+fn clean_instruction(raw: &str) -> Option<String> {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches([',', ':', '-', '—', ';'])
+        .trim()
+        .trim_end_matches(['.', '!', '?', ',', ':', ';', '-', '—'])
+        .trim();
+    if cleaned.is_empty() || !cleaned.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    Some(cleaned.to_owned())
+}
+
+fn ends_with_abbreviation(prefix: &str) -> bool {
+    let word = prefix
+        .rsplit(|c: char| !c.is_alphanumeric())
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    word.chars().count() == 1
+        || matches!(
+            word.as_str(),
+            "mr" | "mrs" | "ms" | "dr" | "prof" | "sr" | "jr" | "st" | "vs" | "etc" | "eg" | "ie"
+        )
+}
+
+fn has_substantive_text(s: &str) -> bool {
+    let trimmed = s.trim();
+    !trimmed.is_empty() && trimmed.chars().any(char::is_alphanumeric)
+}
+
+fn extract_prefix_voice_prompt(trimmed: &str) -> Option<VoicePrompt> {
+    let after_trigger = match_rewrite_this_prefix(trimmed)?;
+    let rest = after_trigger.trim_start_matches([',', ':', '-', '—', ' ', '\t']);
+    if rest.is_empty() {
+        return None;
+    }
+    // Prefer an explicit separator (`:` followed by whitespace, or a newline),
+    // then fall back to the first sentence boundary (`.` / `!` / `?` + space).
+    let mut in_quote: Option<char> = None;
+    let mut sentence_split: Option<(usize, usize)> = None;
+    for (idx, ch) in rest.char_indices() {
+        if let Some(close) = in_quote {
+            if ch == close {
+                in_quote = None;
+            }
+            continue;
+        }
+        if let Some(close) = match ch {
+            '"' => Some('"'),
+            '“' => Some('”'),
+            _ => None,
+        } {
+            in_quote = Some(close);
+            continue;
+        }
+        if ch == '\n' {
+            let instruction = clean_instruction(&rest[..idx])?;
+            let body = rest[idx + 1..].trim();
+            return has_substantive_text(body).then(|| VoicePrompt {
+                instruction,
+                body: body.to_owned(),
+            });
+        }
+        if ch == ':' {
+            let after = &rest[idx + 1..];
+            if after.chars().next().is_some_and(char::is_whitespace) {
+                let instruction = clean_instruction(&rest[..idx])?;
+                let body = after.trim();
+                return has_substantive_text(body).then(|| VoicePrompt {
+                    instruction,
+                    body: body.to_owned(),
+                });
+            }
+        }
+        if sentence_split.is_none() && matches!(ch, '.' | '!' | '?') {
+            let next_idx = idx + ch.len_utf8();
+            let after = &rest[next_idx..];
+            let abbrev = ch == '.' && ends_with_abbreviation(&rest[..idx]);
+            if !abbrev && after.chars().next().is_some_and(char::is_whitespace) {
+                sentence_split = Some((idx, next_idx));
+            }
+        }
+    }
+    let (end, next_start) = sentence_split?;
+    let instruction = clean_instruction(&rest[..end])?;
+    let body = rest[next_start..].trim();
+    has_substantive_text(body).then(|| VoicePrompt {
+        instruction,
+        body: body.to_owned(),
+    })
+}
+
+fn extract_suffix_voice_prompt(trimmed: &str) -> Option<VoicePrompt> {
+    let mut in_quote: Option<char> = None;
+    let mut candidate: Option<(usize, usize)> = None;
+    for (idx, ch) in trimmed.char_indices() {
+        if let Some(close) = in_quote {
+            if ch == close {
+                in_quote = None;
+            }
+            continue;
+        }
+        if let Some(close) = match ch {
+            '"' => Some('"'),
+            '“' => Some('”'),
+            _ => None,
+        } {
+            in_quote = Some(close);
+            continue;
+        }
+        if matches!(ch, '.' | '!' | '?' | ';' | '\n' | '—') {
+            let after_mark = idx + ch.len_utf8();
+            let skipped = trimmed[after_mark..].len()
+                - trimmed[after_mark..]
+                    .trim_start_matches([' ', '\t', '\n', '\r'])
+                    .len();
+            let start = after_mark + skipped;
+            if start < trimmed.len() && match_rewrite_this_prefix(&trimmed[start..]).is_some() {
+                let body_end = if matches!(ch, '.' | '!' | '?') {
+                    after_mark
+                } else {
+                    idx
+                };
+                candidate = Some((body_end, start));
+            }
+        }
+    }
+    let (body_end, trigger_start) = candidate?;
+    let body = trimmed[..body_end].trim();
+    if !has_substantive_text(body) {
+        return None;
+    }
+    let after_trigger = match_rewrite_this_prefix(&trimmed[trigger_start..])?;
+    let trimmed_inst = after_trigger
+        .trim_start_matches([',', ':', '-', '—', ' ', '\t'])
+        .trim_end();
+    // Ensure "rewrite this" is the final sentence/line, not mid-passage.
+    let without_final_mark = trimmed_inst.trim_end_matches(['.', '!', '?']);
+    if without_final_mark.contains('\n')
+        || without_final_mark.char_indices().any(|(i, c)| {
+            matches!(c, '.' | '!' | '?')
+                && without_final_mark[i + c.len_utf8()..].starts_with(char::is_whitespace)
+        })
+    {
+        return None;
+    }
+    let instruction = clean_instruction(trimmed_inst)?;
+    Some(VoicePrompt {
+        instruction,
+        body: body.to_owned(),
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -635,5 +964,126 @@ mod tests {
         let mut machine = SessionMachine::default();
         machine.start().unwrap();
         assert_eq!(machine.start(), Err(SessionError::Busy));
+    }
+
+    #[test]
+    fn transform_timeout_and_signature_defaults_are_backward_compatible() {
+        let config: UserConfig =
+            serde_json::from_str(r#"{"microphone":null,"model":"tiny.en"}"#).unwrap();
+        assert_eq!(
+            config.transforms.timeout_secs,
+            DEFAULT_TRANSFORM_TIMEOUT_SECS
+        );
+        assert!(!config.transforms.voice_prompt);
+        assert!(config.dictation_signature.is_empty());
+        assert!(!config.text_cleanup.spoken_clipboard_splice);
+
+        let low = TransformConfig {
+            timeout_secs: 0,
+            ..Default::default()
+        };
+        assert_eq!(low.clamped_timeout_secs(), MIN_TRANSFORM_TIMEOUT_SECS);
+        let high = TransformConfig {
+            timeout_secs: 9_999,
+            ..Default::default()
+        };
+        assert_eq!(high.clamped_timeout_secs(), MAX_TRANSFORM_TIMEOUT_SECS);
+    }
+
+    #[test]
+    fn dictation_signature_appends_safely_and_skips_terminals() {
+        assert_eq!(
+            apply_dictation_signature("See you tomorrow.", "— Dictated with Mumbl", false),
+            "See you tomorrow. — Dictated with Mumbl"
+        );
+        assert_eq!(
+            apply_dictation_signature(" Next sentence.\n", "(voice)", false),
+            " Next sentence. (voice)\n"
+        );
+        // Terminals never receive a signature.
+        assert_eq!(
+            apply_dictation_signature("git status", "— Dictated with Mumbl", true),
+            "git status"
+        );
+        // Empty, punctuation-only, or already signed outputs stay untouched.
+        assert_eq!(apply_dictation_signature("\n", "(voice)", false), "\n");
+        assert_eq!(apply_dictation_signature(".", "(voice)", false), ".");
+        assert_eq!(
+            apply_dictation_signature("Hello. (voice)", "(voice)", false),
+            "Hello. (voice)"
+        );
+        assert_eq!(apply_dictation_signature("Hello.", "   ", false), "Hello.");
+    }
+
+    #[test]
+    fn voice_prompt_extracts_prefix_suffix_and_respects_escapes() {
+        assert_eq!(
+            extract_voice_prompt(
+                "Rewrite this as a polite email. Tell Sarah I cannot make Thursday."
+            ),
+            VoicePromptMatch::Prompt(VoicePrompt {
+                instruction: "as a polite email".into(),
+                body: "Tell Sarah I cannot make Thursday.".into(),
+            })
+        );
+        assert_eq!(
+            extract_voice_prompt(
+                "Rewrite this, make it concise: We were thinking of delaying the launch."
+            ),
+            VoicePromptMatch::Prompt(VoicePrompt {
+                instruction: "make it concise".into(),
+                body: "We were thinking of delaying the launch.".into(),
+            })
+        );
+        assert_eq!(
+            extract_voice_prompt("Rewrite this for Dr. Smith. Tell him we arrive at 3:30."),
+            VoicePromptMatch::Prompt(VoicePrompt {
+                instruction: "for Dr. Smith".into(),
+                body: "Tell him we arrive at 3:30.".into(),
+            })
+        );
+        assert_eq!(
+            extract_voice_prompt("Rewrite this in bullet points: \"first item and second item\""),
+            VoicePromptMatch::Prompt(VoicePrompt {
+                instruction: "in bullet points".into(),
+                body: "\"first item and second item\"".into(),
+            })
+        );
+        assert_eq!(
+            extract_voice_prompt(
+                "Tell Sarah I cannot make Thursday. Rewrite this as a polite email."
+            ),
+            VoicePromptMatch::Prompt(VoicePrompt {
+                instruction: "as a polite email".into(),
+                body: "Tell Sarah I cannot make Thursday.".into(),
+            })
+        );
+        assert_eq!(
+            extract_voice_prompt("Ship on Friday\nRewrite this in a friendly tone"),
+            VoicePromptMatch::Prompt(VoicePrompt {
+                instruction: "in a friendly tone".into(),
+                body: "Ship on Friday".into(),
+            })
+        );
+        // Literal escape strips only "literal ".
+        assert_eq!(
+            extract_voice_prompt("Literal rewrite this as a list. Buy milk."),
+            VoicePromptMatch::Escaped("Rewrite this as a list. Buy milk.".into())
+        );
+        // Ordinary prose and single-sentence directives are not hijacked.
+        for prose in [
+            "Rewrite this function to avoid allocations.",
+            "I think we should rewrite this module before merging.",
+            "He said \"Rewrite this nicely.\"",
+            "Intro sentence. Rewrite this concisely. Actually never mind.",
+            "Done. Rewrite this.",
+            "Rewrite this: ",
+        ] {
+            assert_eq!(
+                extract_voice_prompt(prose),
+                VoicePromptMatch::None,
+                "{prose}"
+            );
+        }
     }
 }

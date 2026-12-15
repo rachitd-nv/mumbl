@@ -138,3 +138,89 @@ fi
         "copy probe\nread -o -selection clipboard\nkey --clearmodifiers ctrl+v\n"
     );
 }
+
+#[test]
+fn x11_whole_field_capture_and_replace_restores_clipboard() {
+    use mumbl_platform::{capture_focused_field, replace_focused_field};
+    const CHILD: &str = "MUMBL_TEST_X11_FIELD";
+    if env::var_os(CHILD).is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "x11_whole_field_capture_and_replace_restores_clipboard",
+            ])
+            .current_dir(dir.path())
+            .env_clear()
+            .env(CHILD, "1")
+            .env("PATH", dir.path())
+            .env("XDG_SESSION_TYPE", "x11")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let helper = |name, script| {
+        fs::write(name, script).unwrap();
+        fs::set_permissions(name, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    helper(
+        "xclip",
+        r#"#!/bin/sh
+if [ "$1" = -o ]; then
+    if [ "$4" = -t ] && [ "$5" = TARGETS ]; then
+        printf 'UTF8_STRING\n'
+        exit
+    fi
+    /bin/cat clipboard
+    exit
+fi
+/bin/cat >clipboard
+"#,
+    );
+    helper(
+        "xdotool",
+        r#"#!/bin/sh
+printf '%s\n' "$*" >>trace
+if [ "$1" = getactivewindow ]; then
+    printf '42\n'
+    exit
+fi
+if [ "$1" = key ] && [ "$3" = ctrl+c ] && [ -f field ]; then
+    /bin/cat field >clipboard
+fi
+if [ "$1" = key ] && [ "$3" = ctrl+v ]; then
+    /bin/cat clipboard >pasted
+fi
+"#,
+    );
+
+    let target = FocusTarget {
+        window_id: "42".into(),
+        app_name: Some("Firefox".into()),
+    };
+
+    // Empty field: sentinel stays unchanged, original clipboard is restored.
+    fs::write("clipboard", "saved clip").unwrap();
+    assert!(capture_focused_field(Some(&target), || true).is_err());
+    assert_eq!(fs::read_to_string("clipboard").unwrap(), "saved clip");
+
+    // Non-empty field: captures field text and restores original clipboard.
+    fs::write("field", "um hello world").unwrap();
+    fs::write("clipboard", "saved clip").unwrap();
+    let captured = capture_focused_field(Some(&target), || true).unwrap();
+    assert_eq!(captured, "um hello world");
+    assert_eq!(fs::read_to_string("clipboard").unwrap(), "saved clip");
+
+    // Replace field: sends Ctrl+A then Ctrl+V and restores original clipboard.
+    let outcome = replace_focused_field("Hello world.", Some(&target), || true, || true).unwrap();
+    assert_eq!(outcome, DeliveryOutcome::Attempted);
+    assert_eq!(fs::read_to_string("pasted").unwrap(), "Hello world.");
+    assert_eq!(fs::read_to_string("clipboard").unwrap(), "saved clip");
+}

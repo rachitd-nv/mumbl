@@ -71,27 +71,18 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
                 true,
             ) =>
         {
-            Err(anyhow::anyhow!("Already transforming highlighted text."))
+            Err(anyhow::anyhow!("Already transforming text."))
         }
         ControlCommand::TransformSelection => {
-            // Report the outcome, so the CLI and the desktop's shortcut log say what happened.
-            // Two Ollama requests (model check, then the rewrite) of up to 90 s each.
-            for _ in 0..3700 {
-                if !shared.selection_busy.load(Ordering::SeqCst) {
-                    break;
-                }
-                thread::sleep(std::time::Duration::from_millis(50));
-            }
-            match lock(&shared.selection_note).clone() {
-                Some(note) if note.failed => Err(anyhow::anyhow!(note.text)),
-                Some(note) => {
-                    message = Some(note.text);
-                    Ok(())
-                }
-                None => Err(anyhow::anyhow!(
-                    "The highlighted text is still being transformed."
-                )),
-            }
+            wait_for_transform(&shared, &mut message, "highlighted text")
+        }
+        ControlCommand::TransformField
+            if !crate::transforms::transform_field(&shared, mumbl_platform::focused_window()) =>
+        {
+            Err(anyhow::anyhow!("Already transforming text."))
+        }
+        ControlCommand::TransformField => {
+            wait_for_transform(&shared, &mut message, "focused field")
         }
     };
     let phase = lock(&shared.machine).phase();
@@ -110,6 +101,27 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
     serde_json::to_writer(&mut stream, &response)?;
     stream.write_all(b"\n")?;
     Ok(())
+}
+
+fn wait_for_transform(shared: &Shared, message: &mut Option<String>, subject: &str) -> Result<()> {
+    // Wait long enough for /api/show (up to 10 s), /api/chat (timeout_secs),
+    // and clipboard/focus steps before giving up on a response.
+    let timeout_secs = lock(&shared.config).transforms.clamped_timeout_secs();
+    let max_polls = (timeout_secs + 20) * 20;
+    for _ in 0..max_polls {
+        if !shared.selection_busy.load(Ordering::SeqCst) {
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(50));
+    }
+    match lock(&shared.selection_note).clone() {
+        Some(note) if note.failed => Err(anyhow::anyhow!(note.text)),
+        Some(note) => {
+            *message = Some(note.text);
+            Ok(())
+        }
+        None => Err(anyhow::anyhow!("The {subject} is still being transformed.")),
+    }
 }
 
 #[cfg(test)]
@@ -153,7 +165,14 @@ mod tests {
         );
         shared.selection_busy.store(true, Ordering::SeqCst);
         let response = exchange(shared.clone(), ControlCommand::TransformSelection);
-        assert_eq!(response.message, "Already transforming highlighted text.");
+        assert_eq!(response.message, "Already transforming text.");
+        let field_response = exchange(shared.clone(), ControlCommand::TransformField);
+        assert!(!field_response.ok);
+        assert_eq!(field_response.message, "Already transforming text.");
+        shared.selection_busy.store(false, Ordering::SeqCst);
+        let field_during_dictation = exchange(shared, ControlCommand::TransformField);
+        assert!(!field_during_dictation.ok);
+        assert_eq!(field_during_dictation.message, "Finish dictating first.");
     }
 
     #[test]

@@ -1167,6 +1167,148 @@ fn arrow_keys_stay_in_the_picker_and_end_reaches_the_last_language() {
 }
 
 #[test]
+fn ollama_model_picker_filters_discovered_models_and_supports_manual_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let mut app = fixture(SettingsPage::Transforms, "Studio");
+    Arc::get_mut(&mut app.shared).unwrap().config_path = path.clone();
+    app.settings_cache
+        .seed_ollama(crate::transforms::OllamaDiscovery::Available(vec![
+            crate::transforms::LocalOllamaModel {
+                name: "llama3.2:latest".into(),
+                size_bytes: Some(2_000_000_000),
+            },
+            crate::transforms::LocalOllamaModel {
+                name: "qwen2.5:7b".into(),
+                size_bytes: Some(4_700_000_000),
+            },
+        ]));
+
+    let (ctx, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
+    label(&out, "2 local models available on 127.0.0.1:11434.");
+    let opened = click(&mut app, &ctx, label(&out, "Choose model").center());
+    label(&opened, "qwen2.5:7b  ·  4.7 GB");
+    label(&opened, "llama3.2:latest  ·  2.0 GB");
+
+    // Filtering hides non-matching entries and clicking selects the match.
+    let filtered = input(&mut app, &ctx, vec![egui::Event::Text("qwen".into())]);
+    label(&filtered, "qwen2.5:7b  ·  4.7 GB");
+    assert!(!labels(&filtered).any(|(s, _)| s.contains("llama3.2")));
+    click(
+        &mut app,
+        &ctx,
+        label(&filtered, "qwen2.5:7b  ·  4.7 GB").center(),
+    );
+    assert_eq!(lock(&app.shared.config).transforms.model, "qwen2.5:7b");
+
+    // Typing an unlisted name offers a manual fallback.
+    let after = input(&mut app, &ctx, vec![]);
+    click(&mut app, &ctx, label(&after, "qwen2.5:7b").center());
+    let custom = input(&mut app, &ctx, vec![egui::Event::Text("mistral:7b".into())]);
+    click(
+        &mut app,
+        &ctx,
+        label(&custom, "Use \"mistral:7b\"").center(),
+    );
+    assert_eq!(lock(&app.shared.config).transforms.model, "mistral:7b");
+
+    // Configurable timeout picker saves the chosen timeout.
+    let after_model = input(&mut app, &ctx, vec![]);
+    let timeouts = click(&mut app, &ctx, label(&after_model, "90 s").center());
+    click(&mut app, &ctx, label(&timeouts, "30 s").center());
+    assert_eq!(lock(&app.shared.config).transforms.timeout_secs, 30);
+    let saved: UserConfig = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(saved.transforms.model, "mistral:7b");
+    assert_eq!(saved.transforms.timeout_secs, 30);
+}
+
+#[test]
+fn history_diff_expands_side_by_side_and_copy_rewritten_never_mutates_history() {
+    let mut app = fixture(SettingsPage::History, "Studio");
+    populate(&app, 2);
+    let before_entries = lock(&app.shared.history).clone();
+    let before_rev = app.shared.history_revision.load(Ordering::SeqCst);
+
+    // Wide/default window shows Raw and Final side by side.
+    let (ctx, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
+    let expanded = click(&mut app, &ctx, label(&out, "Compare raw & final").center());
+    let raw_head = label(&expanded, "Raw");
+    let final_head = label(&expanded, "Final");
+    assert!(raw_head.right() < final_head.left());
+    assert!((raw_head.top() - final_head.top()).abs() < 2.0);
+    for (text, r) in labels(&expanded) {
+        assert!(
+            r.right() <= DEFAULT[0] as f32 + 0.5 && r.left() >= 0.,
+            "History diff overflow {text:?}: {r:?}"
+        );
+    }
+
+    // Narrow width stacks Raw above Final without overflow.
+    let narrow_size = [MIN[0], 640];
+    let mut narrow = draw(&mut app, &ctx, narrow_size, SessionPhase::Idle, vec![]);
+    narrow.textures_delta.clear();
+    let raw_narrow = label(&narrow, "Raw");
+    let final_narrow = label(&narrow, "Final");
+    assert!(raw_narrow.bottom() < final_narrow.top());
+    for (text, r) in labels(&narrow) {
+        assert!(
+            r.right() <= narrow_size[0] as f32 + 0.5 && r.left() >= 0.,
+            "Narrow History diff overflow {text:?}: {r:?}"
+        );
+    }
+
+    // Rewriting an entry by style produces styled output without mutating History.
+    let mut config = lock(&app.shared.config).clone();
+    config.replacements.push(mumbl_core::Replacement {
+        from: "microphone".into(),
+        to: "mic".into(),
+        whole_word: true,
+    });
+    let entry = before_entries.last().unwrap();
+    let chat = history::rewrite_history_by_style(entry, &config, mumbl_core::AppStyle::Chat);
+    assert!(chat.contains("mic"), "{chat}");
+    assert!(!chat.ends_with('.'), "{chat}");
+    let raw_style = history::rewrite_history_by_style(entry, &config, mumbl_core::AppStyle::Raw);
+    assert!(raw_style.starts_with("the "), "{raw_style}");
+    assert_eq!(*lock(&app.shared.history), before_entries);
+    assert_eq!(
+        app.shared.history_revision.load(Ordering::SeqCst),
+        before_rev
+    );
+}
+
+#[test]
+fn clipboard_splice_revokes_on_unwritable_config_and_signature_persists() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let mut app = fixture(SettingsPage::Output, "Studio");
+    Arc::get_mut(&mut app.shared).unwrap().config_path = path.clone();
+
+    app.shared
+        .update_config(|c| {
+            c.text_cleanup.spoken_clipboard_splice = true;
+            c.dictation_signature = "— Dictated".into();
+        })
+        .unwrap();
+    let saved: UserConfig = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(saved.text_cleanup.spoken_clipboard_splice);
+    assert_eq!(saved.dictation_signature, "— Dictated");
+
+    // Revoking spoken_clipboard_splice still takes effect in memory if saving fails.
+    Arc::get_mut(&mut app.shared).unwrap().config_path = dir.path().to_owned();
+    assert!(
+        app.shared
+            .update_config(|c| c.text_cleanup.spoken_clipboard_splice = false)
+            .is_err()
+    );
+    assert!(
+        !lock(&app.shared.config)
+            .text_cleanup
+            .spoken_clipboard_splice
+    );
+}
+
+#[test]
 fn a_competing_native_cut_preserves_the_editor_and_clipboard() {
     let mut app = fixture(SettingsPage::History, "Studio");
     populate(&app, 3);

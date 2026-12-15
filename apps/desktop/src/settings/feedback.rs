@@ -104,6 +104,10 @@ impl<T: Send + 'static> Probe<T> {
         self.discard = self.pending.is_some();
     }
 
+    fn needs_refresh(&self) -> bool {
+        self.refreshed.is_none() || self.pending.is_some()
+    }
+
     fn update(&mut self, ctx: &egui::Context, read: impl FnOnce() -> T + Send + 'static) {
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
@@ -135,6 +139,7 @@ impl<T: Send + 'static> Probe<T> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Copied {
     History { at: i64, epoch: u64 },
+    HistoryRewrite { at: i64, epoch: u64 },
     Diagnostics,
     Command,
     Path,
@@ -144,6 +149,7 @@ pub(super) enum Copied {
 pub(crate) struct SettingsCache {
     desktop: Probe<Desktop>,
     models: Probe<Models>,
+    ollama: Probe<crate::transforms::OllamaDiscovery>,
     #[cfg(test)]
     frozen: bool,
     pub(super) focus: Option<Destination>,
@@ -173,12 +179,19 @@ impl SettingsCache {
     pub(super) fn models(&self) -> &Models {
         &self.models.snapshot
     }
+    pub(crate) fn ollama(&self) -> &crate::transforms::OllamaDiscovery {
+        &self.ollama.snapshot
+    }
+    pub(crate) fn refresh_ollama(&mut self) {
+        self.ollama.invalidate();
+    }
     pub(super) fn refresh_models(&mut self) {
         self.models.invalidate();
     }
     pub(crate) fn refresh(&mut self) {
         self.desktop.invalidate();
         self.refresh_models();
+        self.ollama.invalidate();
     }
 
     pub(super) fn update(
@@ -218,6 +231,12 @@ impl SettingsCache {
         {
             self.desktop.update(ctx, Desktop::read);
         }
+        if page == SettingsPage::Transforms
+            && (!egui::Popup::is_any_open(ctx) || self.ollama.needs_refresh())
+        {
+            self.ollama
+                .update(ctx, crate::transforms::discover_local_models);
+        }
     }
 
     #[cfg(test)]
@@ -231,12 +250,21 @@ impl SettingsCache {
     }
 
     #[cfg(test)]
+    pub(super) fn seed_ollama(&mut self, discovery: crate::transforms::OllamaDiscovery) {
+        self.ollama.snapshot = discovery;
+        self.ollama.refreshed = Some(Instant::now());
+    }
+
+    #[cfg(test)]
     pub(super) fn seed(&mut self, desktop: Desktop, models: Models) {
         self.frozen = true;
         self.desktop.snapshot = desktop;
         self.models.snapshot = models;
+        self.ollama.snapshot =
+            crate::transforms::OllamaDiscovery::Unavailable("Ollama is not running".into());
         self.desktop.refreshed = Some(Instant::now());
         self.models.refreshed = Some(Instant::now());
+        self.ollama.refreshed = Some(Instant::now());
     }
 }
 
@@ -283,6 +311,10 @@ impl MumblApp {
             match rx.try_recv() {
                 Err(TryRecvError::Empty) => return,
                 Ok(Copied::Path) => self.shared.notify("File path copied."),
+                Ok(target @ Copied::HistoryRewrite { .. }) => {
+                    self.settings_cache.last_copy = Some((target, Instant::now()));
+                    self.shared.notify("Rewritten transcript copied.");
+                }
                 Ok(target) => self.settings_cache.last_copy = Some((target, Instant::now())),
                 Err(TryRecvError::Disconnected) => {}
             }

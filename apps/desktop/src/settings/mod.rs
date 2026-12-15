@@ -14,14 +14,15 @@ mod shell;
 mod tests;
 mod widgets;
 
+pub(crate) use dictation::picker;
 pub(crate) use feedback::SettingsCache;
+pub(crate) use icons::Icon;
 pub(crate) use widgets::*;
 
 use crate::overlay::MumblApp;
 use crate::session::{lock, phase_busy};
 use eframe::egui;
 use feedback::Availability;
-use icons::Icon;
 use mumbl_core::{SessionPhase, UserConfig};
 use std::{
     sync::atomic::Ordering,

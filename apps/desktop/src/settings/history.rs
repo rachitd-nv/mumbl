@@ -1,6 +1,9 @@
 use super::*;
+use crate::diff::{DiffKind, DiffSpan, diff_texts};
 use crate::history::{self, HistoryEntry};
-use egui::{Align, Layout, Ui};
+use egui::{Align, Color32, FontId, Layout, TextFormat, Ui};
+use mumbl_core::{AppStyle, TransformMode};
+use std::sync::{Arc, atomic::AtomicBool};
 
 const CONFIRM: Duration = Duration::from_secs(4);
 
@@ -210,9 +213,10 @@ impl MumblApp {
             if keep && entry.memory_only {
                 meta.push_str("  ·  Session only");
             }
+            let actions_width = ICON_BUTTON_SIZE * 2. + ui.spacing().item_spacing.x * 2.;
             ui.allocate_ui_with_layout(
                 egui::vec2(
-                    ui.available_width() - ICON_BUTTON_SIZE - ui.spacing().item_spacing.x,
+                    (ui.available_width() - actions_width).max(60.),
                     ICON_BUTTON_SIZE,
                 ),
                 Layout::left_to_right(Align::Center),
@@ -221,17 +225,19 @@ impl MumblApp {
                 },
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // Keep the primary Copy button first so keyboard Tab reaches it first.
                 let target = feedback::Copied::History {
                     at: entry.at,
                     epoch: self.settings_cache.history_epoch,
                 };
                 self.copy_button(ui, "Copy transcript", &entry.text, target);
+                self.history_rewrite_menu(ui, entry);
             });
         });
         let display_text = entry.text.trim();
         ui.add(egui::Label::new(display_text).wrap().selectable(true));
         if !entry.raw.is_empty() && entry.raw != display_text {
-            egui::CollapsingHeader::new(muted("Raw transcript").size(12.))
+            egui::CollapsingHeader::new(muted("Compare raw & final").size(12.))
                 .icon(|ui, openness, response| {
                     let icon = if openness > 0.5 {
                         Icon::Down
@@ -241,13 +247,252 @@ impl MumblApp {
                     icons::draw(ui.painter(), response.rect.center(), icon, theme::MUTED);
                 })
                 .show_unindented(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(muted(&entry.raw).size(13.))
-                            .wrap()
-                            .selectable(true),
-                    );
+                    show_raw_final_diff(ui, &entry.raw, display_text);
                 });
         }
         ui.add_space(12.);
+    }
+
+    fn history_rewrite_menu(&mut self, ui: &mut Ui, entry: &HistoryEntry) {
+        let epoch = self.settings_cache.history_epoch;
+        let rewrite_target = feedback::Copied::HistoryRewrite {
+            at: entry.at,
+            epoch,
+        };
+        let rewriting_this = self
+            .history_rewrite_job
+            .as_ref()
+            .is_some_and(|job| job.at == entry.at && job.epoch == epoch);
+        if rewriting_this {
+            let (rect, _) =
+                ui.allocate_exact_size(egui::Vec2::splat(ICON_BUTTON_SIZE), egui::Sense::hover());
+            ui.put(rect, egui::Spinner::new().size(15.));
+            return;
+        }
+        let icon = if self.settings_cache.recently_copied(rewrite_target) {
+            Icon::Copied
+        } else {
+            Icon::Sparkle
+        };
+        let trigger = icon_button(ui, icon, "Copy rewritten…");
+        let popup = egui::Popup::menu(&trigger)
+            .style(|style: &mut egui::Style| {
+                apply_settings_style(style);
+                style.spacing.button_padding = egui::vec2(10., 6.);
+                style.visuals.selection.bg_fill = theme::ACCENT.gamma_multiply(0.22);
+            })
+            .frame(
+                egui::Frame::popup(&ui.ctx().style_of(egui::Theme::Dark))
+                    .stroke(egui::Stroke::new(1., theme::FIELD_HOVER))
+                    .fill(theme::CARD)
+                    .inner_margin(7)
+                    .corner_radius(9),
+            )
+            .width(214.);
+        popup.show(|ui| {
+            ui.set_width(200.);
+            ui.spacing_mut().item_spacing.y = 3.;
+            ui.label(muted("Copy rewritten (keeps original)").size(11.5));
+            let config = lock(&self.shared.config).clone();
+            for style in AppStyle::ALL {
+                let button = ui.add(
+                    egui::Button::selectable(
+                        false,
+                        egui::RichText::new(format!("Copy as {}", style.label())).size(13.),
+                    )
+                    .corner_radius(5)
+                    .min_size(egui::vec2(ui.available_width(), 28.)),
+                );
+                focus_ring(ui, &button, 5);
+                if button.clicked() {
+                    let rewritten = rewrite_history_by_style(entry, &config, style);
+                    self.copy_in_settings(rewritten, rewrite_target);
+                    ui.close();
+                    return;
+                }
+            }
+            hairline(ui);
+            let ollama_ready = config.transforms.enabled
+                && !config.transforms.model.trim().is_empty()
+                && self.history_rewrite_job.is_none();
+            ui.add_enabled_ui(ollama_ready, |ui| {
+                for mode in [TransformMode::Polish, TransformMode::PromptEngineer] {
+                    let button = ui.add(
+                        egui::Button::selectable(
+                            false,
+                            egui::RichText::new(format!("Copy as {}", mode.label())).size(13.),
+                        )
+                        .corner_radius(5)
+                        .min_size(egui::vec2(ui.available_width(), 28.)),
+                    );
+                    focus_ring(ui, &button, 5);
+                    if button.clicked() {
+                        self.start_history_ollama_rewrite(ui.ctx(), entry, mode);
+                        ui.close();
+                        return;
+                    }
+                }
+            });
+            if !config.transforms.enabled || config.transforms.model.trim().is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        muted("Enable Transforms and choose a local Ollama model for AI rewrites.")
+                            .size(11.5),
+                    )
+                    .wrap(),
+                );
+            }
+        });
+    }
+
+    pub(super) fn start_history_ollama_rewrite(
+        &mut self,
+        ctx: &egui::Context,
+        entry: &HistoryEntry,
+        mode: TransformMode,
+    ) {
+        if self.history_rewrite_job.is_some() {
+            return;
+        }
+        let config = lock(&self.shared.config).clone();
+        let style = mumbl_core::style_for(&config.app_profiles, entry.app.as_deref());
+        let base = rewrite_history_by_style(entry, &config, style);
+        let mut transform_config = config.transforms;
+        transform_config.mode = mode;
+        let shared = self.shared.clone();
+        let ctx = ctx.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = cancelled.clone();
+        let at = entry.at;
+        let epoch = self.settings_cache.history_epoch;
+        let worker = thread::spawn(move || {
+            let result = crate::transforms::transform(&transform_config, &base, || {
+                !worker_cancelled.load(Ordering::SeqCst)
+            })
+            .and_then(|rewritten| shared.copy_manually(&rewritten));
+            ctx.request_repaint();
+            let _ = sender.send(result);
+        });
+        self.history_rewrite_job = Some(crate::transforms::HistoryRewriteJob {
+            at,
+            epoch,
+            receiver,
+            cancelled,
+            worker: Some(worker),
+        });
+    }
+
+    pub(super) fn poll_history_rewrite(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.history_rewrite_job else {
+            return;
+        };
+        match job.receiver.try_recv() {
+            Ok(result) => {
+                let target = feedback::Copied::HistoryRewrite {
+                    at: job.at,
+                    epoch: job.epoch,
+                };
+                self.history_rewrite_job = None;
+                match result {
+                    Ok(()) => {
+                        self.settings_cache.last_copy = Some((target, Instant::now()));
+                        self.shared.notify("Rewritten transcript copied.");
+                    }
+                    Err(error) => {
+                        self.shared
+                            .set_error(format!("Copy rewritten transcript: {error:#}"));
+                    }
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.history_rewrite_job = None;
+                self.shared
+                    .set_error("Copy rewritten transcript stopped before finishing.");
+            }
+        }
+    }
+}
+
+pub(super) fn rewrite_history_by_style(
+    entry: &HistoryEntry,
+    config: &UserConfig,
+    style: AppStyle,
+) -> String {
+    let source = if !entry.raw.trim().is_empty() {
+        entry.raw.as_str()
+    } else {
+        entry.text.as_str()
+    };
+    let cleaned = mumbl_core::clean_text_with_options(
+        source,
+        &config.replacements,
+        &style.options(&config.text_cleanup),
+    );
+    style.finish(cleaned)
+}
+
+fn diff_layout_job(spans: &[DiffSpan], is_raw: bool) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let font = FontId::proportional(12.5);
+    for span in spans {
+        let (color, background) = match (span.kind, is_raw) {
+            (DiffKind::Equal, true) => (theme::MUTED, Color32::TRANSPARENT),
+            (DiffKind::Equal, false) => (theme::TEXT, Color32::TRANSPARENT),
+            (DiffKind::Changed, true) => (
+                Color32::from_rgb(255, 182, 182),
+                theme::DANGER.gamma_multiply(0.24),
+            ),
+            (DiffKind::Changed, false) => (theme::TEXT, theme::ACCENT.gamma_multiply(0.32)),
+        };
+        job.append(
+            &span.text,
+            0.0,
+            TextFormat {
+                font_id: font.clone(),
+                color,
+                background,
+                ..Default::default()
+            },
+        );
+    }
+    job
+}
+
+fn diff_column(ui: &mut Ui, width: f32, title: &str, job: egui::text::LayoutJob) {
+    egui::Frame::new()
+        .fill(theme::WINDOW)
+        .stroke(egui::Stroke::new(1., theme::CARD_STROKE))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width((width - 20.).max(80.));
+            ui.spacing_mut().item_spacing.y = 4.;
+            ui.label(muted(title).size(11.5).family(crate::fonts::semibold()));
+            ui.add(egui::Label::new(job).wrap().selectable(true));
+        });
+}
+
+fn show_raw_final_diff(ui: &mut Ui, raw: &str, final_text: &str) {
+    let diff = diff_texts(raw, final_text);
+    let raw_job = diff_layout_job(&diff.raw, true);
+    let final_job = diff_layout_job(&diff.final_text, false);
+    let available = ui.available_width();
+    ui.add_space(4.);
+    if available >= 440. {
+        let gap = 8.;
+        let half = (available - gap) / 2.;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            diff_column(ui, half, "Raw", raw_job);
+            diff_column(ui, half, "Final", final_job);
+        });
+    } else {
+        ui.spacing_mut().item_spacing.y = 6.;
+        diff_column(ui, available, "Raw", raw_job);
+        diff_column(ui, available, "Final", final_job);
     }
 }

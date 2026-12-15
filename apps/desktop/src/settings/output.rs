@@ -62,6 +62,15 @@ impl MumblApp {
                     &mut options.spoken_commands,
                 );
                 rule(ui);
+                ui.add_enabled_ui(options.spoken_commands, |ui| {
+                    changed |= switch_row(
+                        ui,
+                        "Spoken clipboard splice",
+                        "Say “my clipboard” to insert your clipboard text in quotes. Say “literal my clipboard” to keep the words. Off by default.",
+                        &mut options.spoken_clipboard_splice,
+                    );
+                });
+                rule(ui);
                 changed |= switch_row(
                     ui,
                     "Self-corrections",
@@ -140,6 +149,27 @@ impl MumblApp {
         ui.add_space(24.);
         section(ui, "App styles");
         card(ui, |ui| self.app_styles(ui));
+        ui.add_space(24.);
+        section(ui, "Dictation signature");
+        card(ui, |ui| {
+            ui.label(
+                muted(
+                    "Optional short note appended to dictated text. Leave blank for none. Skipped in terminals.",
+                )
+                .size(12.),
+            );
+            let mut signature = lock(&self.shared.config).dictation_signature.clone();
+            let before = signature.clone();
+            text_field(
+                ui,
+                &mut signature,
+                "e.g. — Dictated with Mumbl",
+                ui.available_width(),
+            );
+            if signature != before {
+                self.edit_config(|c| c.dictation_signature = signature);
+            }
+        });
         ui.add_space(24.);
         section(ui, "Phrase replacements");
         card(ui, |ui| self.phrase_rules(ui));

@@ -57,6 +57,8 @@ impl MumblApp {
     pub(crate) fn close_settings(&mut self) {
         self.flush_vocabulary();
         self.history_clear_armed = None;
+        self.history_rewrite_job = None;
+        self.ollama_model_query.clear();
         self.settings_cache.pending_copy = None;
         self.settings_cache.last_copy = None;
         self.history_query.clear();
@@ -85,6 +87,7 @@ impl MumblApp {
             });
         });
         self.poll_copy(ctx);
+        self.poll_history_rewrite(ctx);
         let style = ui.style_mut();
         apply_settings_style(style);
         style
