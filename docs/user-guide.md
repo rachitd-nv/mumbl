@@ -235,7 +235,7 @@ For recognised X11 terminals such as GNOME Terminal, Konsole and kitty, Mumbl us
 
 ## Sound cues
 
-Turn on **Settings → Audio → Play sound cues** to hear a short tone when recording starts, stops, is cancelled or fails, so you don't have to look at the dash. Choose **Classic**, **Soft** or **Click** under **Sound**, and set **Volume**. Each change plays a preview. Cues are off by default, and they play through `paplay` (in the `pulseaudio-utils` package that also provides `parec`). If `paplay` is missing or the sound server is busy, dictation carries on silently. The start tone is under a tenth of a second, but on speakers the microphone may pick it up at the very beginning of a recording, and a take where you then say nothing may briefly show Processing before it is discarded. Use headphones, **Click** or a lower volume if that matters. A take with no speech plays only the stop tone.
+Turn on **Settings → Audio → Play sound cues** to hear a short tone when recording starts, stops, is cancelled or fails, so you don't have to look at the dash. Choose **Classic**, **Soft** or **Click** under **Sound**, and set **Volume**. Each change plays a preview. Cues are off by default, and they play through `paplay` (in the `pulseaudio-utils` package that also provides `parec`). If `paplay` is missing or the sound server is busy, dictation carries on silently. The start tone is under a tenth of a second, but on speakers the microphone may pick it up at the very beginning of a recording, and a take where you then say nothing may briefly show Processing before it is discarded. Use headphones, **Click** or a lower volume if that matters. A take with no speech plays the start and stop tones but no error tone.
 
 ## Save an audio snippet
 

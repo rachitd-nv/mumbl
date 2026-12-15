@@ -456,12 +456,14 @@ impl Shared {
         let id = lock(&self.machine).id();
         lock(&self.machine).transition(id, SessionPhase::Finalizing)?;
         self.set_status("Finalizing audio…");
-        self.cue(crate::cues::Cue::Stop);
         let shared = self.clone();
         thread::spawn(move || {
             // No duration check here: the overlay's auto-stop fires at the cap, so
             // the stopped length is always slightly over it (issue #7).
-            let result = shared.finish_recording(id, recorder.stop(), pump);
+            let recording = recorder.stop();
+            // After capture ends, so the tone is not in the take.
+            shared.cue(crate::cues::Cue::Stop);
+            let result = shared.finish_recording(id, recording, pump);
             if let Err(error) = result {
                 let current = lock(&shared.machine).id();
                 if current != id {
