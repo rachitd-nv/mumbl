@@ -18,6 +18,10 @@ pub struct TextCleanupOptions {
     /// Legacy setting, ignored: example speech can leak into recognition output.
     #[serde(skip_serializing)]
     pub experimental_prompt_bias: bool,
+    /// The user's vocabulary, set per recording: its spelling of a built-in
+    /// term such as "GitHub" wins. Stored in `UserConfig`, not here.
+    #[serde(skip)]
+    pub vocabulary: Vec<String>,
 }
 impl Default for TextCleanupOptions {
     fn default() -> Self {
@@ -30,6 +34,7 @@ impl Default for TextCleanupOptions {
             normalize_numbers_dates: true,
             numbers_as_digits: true,
             experimental_prompt_bias: false,
+            vocabulary: Vec::new(),
         }
     }
 }
@@ -165,8 +170,11 @@ fn phrase(ts: &[Token], at: usize, words: &str) -> Option<usize> {
     Some(i)
 }
 /// An empty symbol retracts the previous sentence.
-const COMMANDS: [(&str, &str); 11] = [
+const COMMANDS: [(&str, &str); 14] = [
     ("new paragraph", "\n\n"),
+    ("open quote", "\""),
+    ("close quote", "\""),
+    ("end quote", "\""),
     ("new line", "\n"),
     ("scratch that", ""),
     ("question mark", "?"),
@@ -179,6 +187,18 @@ const COMMANDS: [(&str, &str); 11] = [
     ("period", "."),
 ];
 const PUNCTUATION: [&str; 6] = [",", ".", "?", "!", ":", ";"];
+/// Symbols that join the words beside them: "hashtag launch" -> "#launch",
+/// "user underscore id" -> "user_id".
+const JOINS: [(&str, &str); 3] = [("hashtag", "#"), ("hash tag", "#"), ("underscore", "_")];
+/// After one of these, or before one of these and `CONNECTIVES`, "hashtag" or
+/// "underscore" is an ordinary noun or verb: "a hashtag", "underscore the point".
+const DETERMINERS: [&str; 14] = [
+    "a", "an", "the", "this", "that", "these", "those", "my", "your", "our", "their", "his", "her",
+    "its",
+];
+const CONNECTIVES: [&str; 13] = [
+    "is", "are", "was", "for", "to", "of", "in", "on", "and", "or", "with", "as", "how",
+];
 /// Commands that act on the words after them.
 const WORD_COMMANDS: [&str; 7] = [
     "bullet point",
@@ -405,6 +425,39 @@ fn commands(ts: Vec<Token>) -> Vec<Token> {
                 continue;
             }
         }
+        if let Some((name, symbol, end)) = JOINS
+            .iter()
+            .find_map(|(name, symbol)| phrase(&ts, start, name).map(|end| (*name, *symbol, end)))
+        {
+            if escaped.is_some() {
+                out.push(token(name, Kind::Literal));
+                i = end;
+                continue;
+            }
+            let is =
+                |t: &Token, words: &[&str]| words.contains(&t.text.to_ascii_lowercase().as_str());
+            let prev = out.iter().rposition(|t| t.kind != Kind::Space);
+            let next = next_word(&ts, end)
+                .filter(|&j| !is(&ts[j], &DETERMINERS) && !is(&ts[j], &CONNECTIVES));
+            if let Some(j) = next.filter(|_| !prev.is_some_and(|p| is(&out[p], &DETERMINERS))) {
+                let joined = if symbol == "#" {
+                    Some(format!("#{}", ts[j].text))
+                } else if let Some(p) =
+                    prev.filter(|&p| matches!(out[p].kind, Kind::Word | Kind::Literal))
+                {
+                    let joined = format!("{}_{}", out[p].text, ts[j].text);
+                    out.truncate(p);
+                    Some(joined)
+                } else {
+                    None
+                };
+                if let Some(joined) = joined {
+                    out.push(token(joined, Kind::Literal));
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
         if let Some((name, symbol, end)) = COMMANDS
             .iter()
             .find_map(|(name, symbol)| phrase(&ts, start, name).map(|end| (*name, *symbol, end)))
@@ -416,6 +469,35 @@ fn commands(ts: Vec<Token>) -> Vec<Token> {
             } else {
                 Kind::Mark
             };
+            if escaped.is_none() && symbol == "\"" {
+                let opening = name == "open quote";
+                if !opening {
+                    while out.last().is_some_and(|t| t.kind == Kind::Space) {
+                        out.pop();
+                    }
+                    // Recognition often pauses with a comma before "close quote".
+                    if out.last().is_some_and(|t| t.text == "," && !t.generated) {
+                        out.pop();
+                    }
+                }
+                let mut quote = token(symbol, kind);
+                quote.generated = true;
+                out.push(quote);
+                i = end;
+                if opening {
+                    // The quote hugs its first word.
+                    if ts
+                        .get(i)
+                        .is_some_and(|t| PUNCTUATION.contains(&t.text.as_str()))
+                    {
+                        i += 1;
+                    }
+                    while ts.get(i).is_some_and(|t| t.kind == Kind::Space) {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
             if escaped.is_none() && symbol.is_empty() {
                 scratch(&mut out);
                 i = end;
@@ -507,6 +589,129 @@ fn fillers(ts: Vec<Token>) -> Vec<Token> {
     }
     out
 }
+/// Words a speaker stutters on. Doubles of other words are often meant:
+/// "that that", "had had", "very very", "you you'll", "log in in".
+const STUTTERS: [&str; 15] = [
+    "i", "we", "he", "she", "they", "the", "a", "an", "and", "but", "or", "of", "to", "with",
+    "this",
+];
+/// "I I think" -> "I think"; "we should, we should go" -> "we should go".
+/// Only phrases of up to three words that start with a stutter word.
+fn repeats(mut ts: Vec<Token>) -> Vec<Token> {
+    let mut out: Vec<Token> = Vec::new();
+    let mut i = 0;
+    'scan: while i < ts.len() {
+        if word_at(&ts, i).is_some_and(|w| STUTTERS.contains(&w.as_str())) {
+            // A comma usually separates clauses ("thank you, you"), unless the
+            // phrase opens one: "I, I think".
+            let clause_start = out.iter().rfind(|t| t.kind != Kind::Space).is_none_or(|t| {
+                t.kind == Kind::Break || matches!(t.text.as_str(), "," | "." | "!" | "?")
+            });
+            for n in (1..=3).rev() {
+                let (mut words, mut end) = (vec![ts[i].text.as_str()], i + 1);
+                while words.len() < n
+                    && let Some(j) = next_word(&ts, end)
+                {
+                    words.push(&ts[j].text);
+                    end = j + 1;
+                }
+                if words.len() < n {
+                    continue;
+                }
+                let words = words.join(" ");
+                let again = match ts.get(end) {
+                    Some(t) if t.kind == Kind::Space => end + 1,
+                    Some(t)
+                        if clause_start
+                            && t.text == ","
+                            && !t.generated
+                            && ts.get(end + 1).is_some_and(|t| t.kind == Kind::Space) =>
+                    {
+                        end + 2
+                    }
+                    _ => continue,
+                };
+                if phrase(&ts, again, &words).is_some() {
+                    // Drop the first copy, keep its capital, and rescan for "I I I".
+                    ts[again].text = ts[i].text.clone();
+                    i = again;
+                    continue 'scan;
+                }
+            }
+        }
+        out.push(ts[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// Tech terms that recognition often lowercases. Every entry starts with a
+/// capital, so sentence capitalization leaves it unchanged.
+const TERMS: &str = "AI API APIs AWS CI CLI CPU CPUs CSS CSV CUDA DNS GitHub GitLab GPU GPUs GraphQL HTML \
+    HTTP HTTPS IDE IDEs JavaScript JSON JWT Kubernetes Linux LLM LLMs MySQL NVIDIA OAuth \
+    OpenAI PDF PDFs PostgreSQL PR PRs PyTorch SDK SDKs SQL SQLite SSH TOML TypeScript Ubuntu \
+    UI URL URLs USB UX VPN Wayland WebSocket YAML YouTube";
+/// The built-in spelling of `word`, or the user's vocabulary spelling of it.
+fn term(word: &str, vocabulary: &[String]) -> Option<String> {
+    let found = TERMS
+        .split_whitespace()
+        .find(|t| t.eq_ignore_ascii_case(word))?;
+    Some(
+        vocabulary
+            .iter()
+            .map(|v| v.trim())
+            .find(|v| v.eq_ignore_ascii_case(found))
+            .unwrap_or(found)
+            .to_owned(),
+    )
+}
+fn single_letter(t: &Token) -> bool {
+    t.kind == Kind::Word && t.text.chars().count() == 1 && t.text.chars().all(char::is_alphabetic)
+}
+/// "github" -> "GitHub", "prs" -> "PRs", "a p i" and "A-P-I" -> "API".
+fn terms(ts: Vec<Token>, vocabulary: &[String]) -> Vec<Token> {
+    let mut out: Vec<Token> = Vec::new();
+    let mut i = 0;
+    'scan: while i < ts.len() {
+        // Spelled letters, at least three so "a I" stays prose.
+        let mut letters = vec![i];
+        while single_letter(&ts[i])
+            && let Some(j) = next_word(&ts, *letters.last().unwrap() + 1)
+            && single_letter(&ts[j])
+        {
+            letters.push(j);
+        }
+        for n in (3..=letters.len()).rev() {
+            let spelled: String = letters[..n].iter().map(|&j| ts[j].text.as_str()).collect();
+            if let Some(text) = term(&spelled, vocabulary) {
+                out.push(token(text, Kind::Word));
+                i = letters[n - 1] + 1;
+                continue 'scan;
+            }
+        }
+        let mut t = ts[i].clone();
+        if t.kind == Kind::Word {
+            let (stem, suffix) = t
+                .text
+                .strip_suffix("'s")
+                .map(|s| (s, "'s"))
+                .or_else(|| t.text.strip_suffix("’s").map(|s| (s, "’s")))
+                .unwrap_or((&t.text, ""));
+            let spelled = stem.split('-').collect::<Vec<_>>();
+            let stem = if spelled.len() > 1 && spelled.iter().all(|p| p.chars().count() == 1) {
+                spelled.concat()
+            } else {
+                stem.to_owned()
+            };
+            if let Some(text) = term(&stem, vocabulary) {
+                t.text = text + suffix;
+            }
+        }
+        out.push(t);
+        i += 1;
+    }
+    out
+}
 
 /// Apply the default cleanup options.
 pub fn clean_text(input: &str, replacements: &[Replacement]) -> String {
@@ -570,7 +775,7 @@ fn clean_tokens(
             ts = commands(ts);
         }
         if options.remove_fillers {
-            ts = fillers(ts);
+            ts = repeats(fillers(ts));
         }
         if options.self_corrections {
             ts = corrections(ts);
@@ -581,6 +786,9 @@ fn clean_tokens(
         if options.normalize_numbers_dates {
             ts = normalize(ts, options.numbers_as_digits);
         }
+    }
+    if options.smart_punctuation {
+        ts = terms(ts, &options.vocabulary);
     }
     let substantive = ts
         .iter()
@@ -673,11 +881,17 @@ fn format_tokens(ts: &[Token], smart: bool) -> String {
             }
             _ => {}
         }
+        // A spoken closing quote is joined to the word before it; an opening one isn't.
+        let closing_quote = t.generated
+            && t.text == "\""
+            && i.checked_sub(1)
+                .is_some_and(|j| !matches!(ts[j].kind, Kind::Space | Kind::Break));
         let closing = t.kind == Kind::Mark
-            && matches!(
-                t.text.as_str(),
-                "," | "." | "!" | "?" | ";" | ":" | ")" | "]" | "}"
-            );
+            && (closing_quote
+                || matches!(
+                    t.text.as_str(),
+                    "," | "." | "!" | "?" | ";" | ":" | ")" | "]" | "}"
+                ));
         let prior = out.chars().next_back();
         let separated = prior.is_some_and(|c| matches!(c, ',' | ';' | '!' | '?' | ':'))
             || after_sentence_period;
@@ -1961,6 +2175,9 @@ mod tests {
             "first buy milk",
             "I mean Wednesday",
             "scratch that",
+            "open quote hi close quote",
+            "I I think",
+            "github api",
         ];
         for first in fragments {
             for second in fragments {
@@ -1970,6 +2187,79 @@ mod tests {
                 assert_eq!(twice, once, "{input}");
             }
         }
+    }
+    #[test]
+    fn quotes_symbols_repeats_and_terms() {
+        let options = TextCleanupOptions::default();
+        for (input, expected) in [
+            (
+                "she said open quote hello world close quote and left",
+                "She said \"hello world\" and left.",
+            ),
+            (
+                "she said, open quote, hello, close quote. Then she left.",
+                "She said, \"hello\". Then she left.",
+            ),
+            ("he said open quote stop! close quote", "He said \"stop!\""),
+            ("literal open quote", "open quote."),
+            (
+                "post it with hashtag launch day",
+                "Post it with #launch day.",
+            ),
+            ("add a hashtag to the post", "Add a hashtag to the post."),
+            ("the hashtag is trending", "The hashtag is trending."),
+            ("rename user underscore id", "Rename user_id."),
+            (
+                "this will underscore the point",
+                "This will underscore the point.",
+            ),
+            ("press the underscore key", "Press the underscore key."),
+            ("I I I think so", "I think so."),
+            ("I, I think so", "I think so."),
+            ("we should, we should go", "We should go."),
+            ("the the cat", "The cat."),
+            ("thank you, you were great", "Thank you, you were great."),
+            ("do it, it will work", "Do it, it will work."),
+            ("I know that that is true", "I know that that is true."),
+            ("log in in the corner", "Log in in the corner."),
+            (
+                "open a pr on github for the api",
+                "Open a PR on GitHub for the API.",
+            ),
+            ("github's prs use the a p i", "GitHub's PRs use the API."),
+            ("check the a-p-i docs", "Check the API docs."),
+            ("say a i to me", "Say a i to me."),
+            ("call five five five one two one two", "Call 5551212."),
+        ] {
+            assert_eq!(
+                clean_text_with_options(input, &[], &options),
+                expected,
+                "{input}"
+            );
+        }
+        let mut options = TextCleanupOptions {
+            vocabulary: vec![" Github ".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            clean_text_with_options("github api", &[], &options),
+            "Github API."
+        );
+        options.smart_punctuation = false;
+        assert_eq!(
+            clean_text_with_options("github api", &[], &options),
+            "github api"
+        );
+        options.remove_fillers = false;
+        assert_eq!(
+            clean_text_with_options("I I think", &[], &options),
+            "I I think"
+        );
+        assert!(
+            TERMS
+                .split_whitespace()
+                .all(|t| t.starts_with(char::is_uppercase))
+        );
     }
     #[test]
     fn options_are_independent() {
