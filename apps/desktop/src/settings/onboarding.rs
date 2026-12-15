@@ -926,8 +926,8 @@ impl MumblApp {
             ui.label(egui::RichText::new(status).size(13.).color(color));
             ui.add_space(6.);
             self.onboarding_microphone(ui, ob);
-            if heard && primary_button(ui, "Let's go", true).clicked()
-                || !heard && waited && quiet_button(ui, "Start anyway").clicked()
+            if heard && pill_button(ui, "Let's go", true, true).clicked()
+                || !heard && waited && pill_button(ui, "Start anyway", false, true).clicked()
             {
                 ob.go(Act::Job(0), now);
             }
@@ -993,7 +993,14 @@ impl MumblApp {
                 for word in words {
                     if ob.added.contains(&word) {
                         chip(ui, &word, theme::ACCENT_TEXT);
-                    } else if quiet_button(ui, &format!("Teach \u{201c}{word}\u{201d}")).clicked() {
+                    } else if pill_button(
+                        ui,
+                        &format!("Teach \u{201c}{word}\u{201d}"),
+                        false,
+                        false,
+                    )
+                    .clicked()
+                    {
                         let known = lock(&self.shared.config)
                             .vocabulary
                             .iter()
@@ -1007,7 +1014,7 @@ impl MumblApp {
                 }
                 ui.label(muted("or say it again.").size(13.));
                 ui.add_space(6.);
-                if primary_button(ui, "Next", true).clicked() {
+                if pill_button(ui, "Next", true, true).clicked() {
                     ob.done_at = Some(now);
                 }
             });
@@ -1048,10 +1055,10 @@ impl MumblApp {
     fn onboarding_done(&mut self, ui: &mut Ui, ob: &mut Onboarding, row: Rect, now: f64) {
         centered_row(ui, row, "done", |ui| {
             ui.spacing_mut().item_spacing.x = 12.;
-            if quiet_button(ui, "Run it again").clicked() {
+            if pill_button(ui, "Run it again", false, false).clicked() {
                 ob.restart(now);
             }
-            if primary_button(ui, "Next", true).clicked() {
+            if pill_button(ui, "Next", true, true).clicked() {
                 ob.go(Act::Polish, now);
             }
         });
@@ -1089,12 +1096,12 @@ impl MumblApp {
         let ready = !lock(&self.shared.config).transforms.model.is_empty();
         centered_row(ui, row, "polish", |ui| {
             ui.spacing_mut().item_spacing.x = 12.;
-            if !ready && quiet_button(ui, "Set up Polish").clicked() {
+            if !ready && pill_button(ui, "Set up Polish", false, false).clicked() {
                 self.edit_config(|c| c.setup_done = true);
                 self.navigate(SettingsPage::Transforms);
                 return true;
             }
-            let start = primary_button(ui, "Start dictating", true).clicked();
+            let start = pill_button(ui, "Start dictating", true, true).clicked();
             if start {
                 self.start_dictating();
             }
@@ -1122,6 +1129,85 @@ fn how_to_say(ui: &mut Ui, hold: bool, then: &str) {
         ui.label(egui::RichText::new("the dash at the bottom of your screen").size(14.));
     }
     ui.label(egui::RichText::new(then).size(14.));
+}
+
+/// The onboarding's buttons: tall pills that ease on hover and press in to
+/// 97%. The primary one is filled with the accent, glows a little, and shows
+/// a return key when Enter does the same thing.
+fn pill_button(ui: &mut Ui, text: &str, primary: bool, enter: bool) -> egui::Response {
+    const HEIGHT: f32 = 40.;
+    const KEY: f32 = 20.;
+    let color = if primary {
+        theme::ACCENT_INK
+    } else {
+        theme::TEXT
+    };
+    let label = galley(ui.ctx(), text, 14., color, true);
+    let key_width = if enter { KEY + 10. } else { 0. };
+    let size = vec2(label.size().x + key_width + 40., HEIGHT);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), text));
+    let ctx = ui.ctx();
+    let hover = ctx.animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.15);
+    let press = ctx.animate_bool_with_time(
+        response.id.with("press"),
+        response.is_pointer_button_down_on(),
+        0.1,
+    );
+    let rect = Rect::from_center_size(rect.center(), rect.size() * (1. - 0.03 * press));
+    let radius = rect.height() / 2.;
+    let painter = ui.painter();
+    if primary {
+        let glow = egui::epaint::Shadow {
+            offset: [0, 4],
+            blur: 18,
+            spread: 0,
+            color: theme::ACCENT.gamma_multiply(0.25 + 0.2 * hover),
+        };
+        painter.add(glow.as_shape(rect, radius));
+        let fill = theme::ACCENT.lerp_to_gamma(theme::ACCENT_TEXT, 0.14 * hover);
+        painter.rect_filled(rect, radius, fill);
+        // A hairline of light along the top edge gives the pill some depth.
+        painter.rect_stroke(
+            rect.shrink(0.5),
+            radius,
+            Stroke::new(1., Color32::WHITE.gamma_multiply(0.1)),
+            egui::StrokeKind::Inside,
+        );
+    } else {
+        painter.rect(
+            rect,
+            radius,
+            theme::FIELD.gamma_multiply(0.5 + 0.5 * hover),
+            Stroke::new(
+                1.,
+                theme::CARD_STROKE.lerp_to_gamma(theme::FIELD_HOVER, hover),
+            ),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let left = rect.center().x - (label.size().x + key_width) / 2.;
+    let text_at = pos2(left, rect.center().y - label.size().y / 2.).round();
+    painter.galley(text_at, label.clone(), color);
+    if enter {
+        // A small return key: a rounded cap with a painted ↵.
+        let cap = Rect::from_center_size(
+            pos2(left + label.size().x + 10. + KEY / 2., rect.center().y),
+            vec2(KEY, KEY),
+        );
+        painter.rect_filled(cap, 5., Color32::WHITE.gamma_multiply(0.16));
+        let stroke = Stroke::new(1.4, color.gamma_multiply(0.9));
+        let c = cap.center();
+        let (top, corner, tip) = (c + vec2(4., -4.), c + vec2(4., 2.), c + vec2(-4., 2.));
+        painter.line_segment([top, corner], stroke);
+        painter.line_segment([corner, tip], stroke);
+        painter.line_segment([tip, tip + vec2(2.6, -2.6)], stroke);
+        painter.line_segment([tip, tip + vec2(2.6, 2.6)], stroke);
+    }
+    focus_ring(ui, &response, 20);
+    response
 }
 
 /// Keys go straight into the terminal; there is no text field to focus.
