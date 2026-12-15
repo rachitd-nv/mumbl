@@ -323,8 +323,30 @@ impl OverlayMode {
     }
 }
 
+/// Caps back-to-back frames at about 60 a second. Vsync is off (see
+/// `main`), so without this a running animation would redraw as fast as the
+/// GPU allows; idle frames are never delayed.
+// shortcut: assumes a 60 Hz display; read the monitor's refresh rate if
+// faster displays need more.
+fn pace_frame() {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+    const FRAME: Duration = Duration::from_micros(16_667);
+    thread_local!(static LAST: Cell<Option<Instant>> = const { Cell::new(None) });
+    LAST.with(|last| {
+        if let Some(previous) = last.get() {
+            let elapsed = previous.elapsed();
+            if elapsed < FRAME {
+                std::thread::sleep(FRAME - elapsed);
+            }
+        }
+        last.set(Some(Instant::now()));
+    });
+}
+
 impl eframe::App for MumblApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        pace_frame();
         let ctx = ui.ctx().clone();
         if self
             .shared

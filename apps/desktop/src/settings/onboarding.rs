@@ -26,8 +26,12 @@ const WORD_STAGGER: f64 = 0.06;
 const CLOCK_START: f64 = 17. * 60. + 52.;
 /// The mock windows' size.
 const WINDOW: Vec2 = vec2(720., 260.);
-/// Seconds the window stack takes to bring the next window forward.
-const SHUFFLE: f32 = 0.7;
+/// A finished window leaves this fast: exits are quick and travel little.
+const EXIT: f32 = 0.25;
+/// The next window settles forward over this long, a beat after the exit
+/// starts.
+const SETTLE: f32 = 0.4;
+const SETTLE_DELAY: f32 = 0.06;
 /// A finished job holds this long before the next window comes forward.
 const DONE_BEAT: f64 = 1.2;
 
@@ -190,8 +194,14 @@ impl Onboarding {
     /// the windows trade places.
     fn focus(&self, now: f64) -> f32 {
         let to = self.act.window();
-        let t = ease_in_out((now - self.act_since) as f32 / SHUFFLE);
+        let age = (now - self.act_since) as f32;
+        let t = ease_out((age - SETTLE_DELAY) / SETTLE);
         self.focus_from + (to - self.focus_from) * t
+    }
+
+    /// How far finished windows have left, 0 to 1.
+    fn exit(&self, now: f64) -> f32 {
+        ease_out((now - self.act_since) as f32 / EXIT)
     }
 
     fn go(&mut self, act: Act, now: f64) {
@@ -967,9 +977,9 @@ fn captions(ctx: &egui::Context, ob: &Onboarding, center: Pos2, now: f64) {
     let mid = Align2::CENTER_CENTER;
     let (title_at, line_at) = (center - vec2(0., 236.), center - vec2(0., 200.));
     if let Some((title, line)) = leaving
-        && age < 0.2
+        && age < 0.15
     {
-        let t = 1. - ease_out(age / 0.18);
+        let t = 1. - ease_out(age / 0.15);
         arriving(
             ctx,
             "caption-out",
@@ -994,8 +1004,8 @@ fn captions(ctx: &egui::Context, ob: &Onboarding, center: Pos2, now: f64) {
         );
     }
     let (title, line) = ob.act.captions(heard.is_some());
-    let delay = if leaving.is_some() { 0.14 } else { 0. };
-    let t = enter(age, delay, 0.5);
+    let delay = if leaving.is_some() { 0.1 } else { 0. };
+    let t = enter(age, delay, 0.35);
     arriving(
         ctx,
         "caption",
@@ -1007,7 +1017,7 @@ fn captions(ctx: &egui::Context, ob: &Onboarding, center: Pos2, now: f64) {
         true,
         t,
     );
-    let t = enter(age, delay + 0.06, 0.5);
+    let t = enter(age, delay + 0.05, 0.35);
     arriving(
         ctx,
         "caption-line",
@@ -1026,7 +1036,16 @@ fn captions(ctx: &egui::Context, ob: &Onboarding, center: Pos2, now: f64) {
 /// finished ones slide away to the left.
 fn deck(ui: &Ui, ob: &mut Onboarding, center: Pos2, now: f64, dt: f32) {
     let focus = ob.focus(now);
-    let mut order: Vec<(usize, f32)> = (0..=JOBS.len()).map(|i| (i, i as f32 - focus)).collect();
+    let (from, to) = (ob.focus_from, ob.act.window());
+    let exit = from + (to - from) * ob.exit(now);
+    let mut order: Vec<(usize, f32)> = (0..=JOBS.len())
+        .map(|i| {
+            let i = i as f32;
+            // Windows finished by this act leave on the quicker exit clock.
+            let leaving = to > from && (from..to).contains(&i);
+            (i as usize, i - if leaving { exit } else { focus })
+        })
+        .collect();
     // Back to front; windows on their way out pass over the next one.
     order.sort_by(|a, b| b.1.total_cmp(&a.1));
     let home = center - vec2(0., 10.);
@@ -1041,7 +1060,8 @@ fn deck(ui: &Ui, ob: &mut Onboarding, center: Pos2, now: f64, dt: f32) {
                 (0.4 * d).min(1.),
             )
         } else {
-            (vec2(d * 520., 0.), 1. + 0.03 * d, 1. + 1.4 * d, 0.)
+            // A short slide and fade, not a fling across the screen.
+            (vec2(d * 48., 0.), 1. + 0.04 * d, 1. + d, 0.)
         };
         if opacity <= 0.01 {
             continue;
