@@ -328,6 +328,13 @@ impl eframe::App for MumblApp {
             .swap(false, Ordering::SeqCst)
         {
             self.open_settings(&ctx);
+            if self
+                .shared
+                .show_setup_requested
+                .swap(false, Ordering::SeqCst)
+            {
+                self.navigate(SettingsPage::Setup);
+            }
         }
         if self.mouse_recording
             && ctx.input(|input| input.pointer.button_released(egui::PointerButton::Primary))
@@ -751,131 +758,16 @@ impl MumblApp {
         // A recording started from hover fades in over its microphone instead
         // of immediately placing the opaque idle dash across the icon.
         let opacity = 1.0 - self.recording_hover_origin(t) * (1.0 - t);
-        // The ribbon is the only recording indicator: no record dot, so red
-        // never competes with the ribbon and the pill can hug the content.
-        let margin = 12.0;
-        // Full-size band spans the pill between the margins; it grows out of
-        // the 36-point idle dash, staying centred throughout.
-        let full_width = (pill.width() - 2.0 * margin).max(36.0);
-        let band_width = emath::lerp(36.0..=full_width, t);
-        let left = rect.center().x - band_width / 2.0;
-        let center_y = rect.center().y;
-        // Maximum half-thickness: loud speech reaches a little under half the
-        // pill's height. Any more and the ribbon stops being a ribbon and
-        // becomes a slab with wavy edges.
-        let amplitude = (pill.height() * 0.22).max(2.5) * t;
-        // Both ends taper to a point over this distance; before that the
-        // ribbon holds at least its minimum thickness, so it reads as an
-        // envelope with two matching ends rather than a comet. The taper
-        // lengthens as the ribbon thickens so loud frames end in a lens, not
-        // a blunt cut.
-        let taper_length = 5.0 + 10.0 * energy;
-        let steps = (band_width / 0.75).ceil().max(8.0) as usize;
-        let phase = self.meter.phase();
-        // Builds the ribbon outline. `phase_offset` shifts the drift so a
-        // second layer moves out of step; `scale` thickens the whole shape.
-        let outline = |phase_offset: f32, scale: f32| {
-            let mut top = Vec::with_capacity(steps + 1);
-            let mut bottom = Vec::with_capacity(steps + 1);
-            for step in 0..=steps {
-                let u = step as f32 / steps as f32;
-                let x = left + u * band_width;
-                // Taper the entire cross-section to a point, but only over the last
-                // `taper_length` points at each end, measured in points rather than
-                // as a fraction so both ends are the same shape at any band width.
-                let end_distance = u.min(1.0 - u) * band_width;
-                let taper_progress = (end_distance / taper_length).clamp(0.0, 1.0);
-                let taper = taper_progress * taper_progress * (3.0 - 2.0 * taper_progress);
-                // Stationary organic profile: two slow waves of different pitch
-                // drifting in opposite directions, normalised to 0.15..=1. The
-                // deep range gives the ribbon real waists between two or three
-                // lobes, so a loud frame still has a silhouette instead of
-                // filling the pill edge to edge.
-                let tau = std::f32::consts::TAU;
-                let drift = phase + phase_offset;
-                let profile = 0.575
-                    + 0.283 * (u * tau * 1.5 + drift).sin()
-                    + 0.142 * (u * tau * 3.1 - drift * 1.5).sin();
-                // At silence the ribbon is a uniform 2.5 to 3.5 points thick and
-                // breathes as a whole; during the opening morph it starts at the
-                // idle dash's 5 points.
-                let breath = ((elapsed * 1.6).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
-                let silence_half = emath::lerp(1.25..=1.75, breath);
-                let base_half = emath::lerp(2.5..=silence_half, t);
-                let swell = energy * profile;
-                let half = (base_half + swell * amplitude) * taper * scale;
-                top.push(egui::pos2(x, center_y - half));
-                bottom.push(egui::pos2(x, center_y + half));
-            }
-            (top, bottom)
-        };
-
-        // A single solid ribbon, no outline or glow: at the real 40-60 px size a
-        // stroked edge and a bloom merge into a fuzzy blob, while a plain fill
-        // keeps its silhouette. The colour lerps from the idle dash grey to blue-violet.
-        let idle_color = egui::Color32::from_rgba_unmultiplied(196, 201, 210, 210);
-        // The ribbon brightens toward a pale periwinkle as you speak, so loudness
-        // shows as light as well as size.
-        let lit = crate::palette::BRAND.lerp_to_gamma(
-            crate::palette::BRAND_HIGHLIGHT,
-            (energy * 1.2).clamp(0.0, 1.0) * 0.6,
+        paint_ribbon(
+            painter,
+            rect,
+            pill,
+            energy,
+            elapsed,
+            t,
+            &self.meter,
+            opacity,
         );
-        let fill_color = idle_color.lerp_to_gamma(lit, t);
-        // While the input clips, the tips of the ribbon warm to amber. The tint
-        // is strongest at the ends and fades to nothing at the centre, so the
-        // ribbon itself carries the warning instead of a second shape.
-        let clip_color = egui::Color32::from_rgb(255, 176, 46);
-        let clipping = self.meter.clipping();
-
-        let feather = 1.0 / painter.pixels_per_point();
-        let fill = |top: &[egui::Pos2], bottom: &[egui::Pos2], base_color: egui::Color32| {
-            let colors: Vec<egui::Color32> = (0..top.len())
-                .map(|index| {
-                    let color = if clipping {
-                        let u = index as f32 / steps as f32;
-                        let toward_tip = ((u - 0.5).abs() * 2.0).powi(2);
-                        base_color.lerp_to_gamma(clip_color, toward_tip * t)
-                    } else {
-                        base_color
-                    };
-                    color.gamma_multiply(opacity)
-                })
-                .collect();
-            egui::Shape::mesh(feathered_ribbon(top, bottom, &colors, feather))
-        };
-
-        // A translucent echo behind the ribbon, thicker and drifting out of
-        // step, only while there is voice. It gives the motion depth without a
-        // glow, and it vanishes at silence so the idle lens stays crisp.
-        let echo_alpha = (energy * 1.5).clamp(0.0, 1.0) * 0.3 * t;
-        if echo_alpha > 0.01 {
-            let (echo_top, echo_bottom) = outline(1.9, 1.45);
-            painter.add(fill(
-                &echo_top,
-                &echo_bottom,
-                fill_color.gamma_multiply(echo_alpha),
-            ));
-        }
-        let (top, bottom) = outline(0.0, 1.0);
-        painter.add(fill(&top, &bottom, fill_color));
-
-        // A 1 px inner highlight just below the top edge gives the ribbon a hint
-        // of depth without an outer bloom. Only once the pill is mostly open, so
-        // the idle dash stays flat.
-        let highlight_alpha = ((t - 0.6) * 2.5).clamp(0.0, 1.0) * 0.35;
-        if highlight_alpha > 0.0 {
-            let highlight: Vec<egui::Pos2> = top
-                .iter()
-                .map(|point| egui::pos2(point.x, point.y + 1.0))
-                .collect();
-            painter.add(egui::Shape::line(
-                highlight,
-                egui::Stroke::new(
-                    1.0,
-                    egui::Color32::WHITE.gamma_multiply(highlight_alpha * opacity),
-                ),
-            ));
-        }
     }
 
     /// Hairline inside the pill edge so the capsule reads on both dark
@@ -992,6 +884,146 @@ pub(crate) fn processing_dot_lift(time: f32, index: usize) -> f32 {
 pub(crate) fn alert_shake(age: f32) -> f32 {
     let t = ((age - 0.08) / 0.42).clamp(0.0, 1.0);
     3.5 * (t * std::f32::consts::TAU * 3.0).sin() * (1.0 - t).powi(2)
+}
+
+/// The recording ribbon, at any size: the overlay pill and the onboarding's
+/// hero dash draw the same shape from their own meters.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_ribbon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    pill: egui::Rect,
+    energy: f32,
+    elapsed: f32,
+    t: f32,
+    meter: &LevelMeter,
+    opacity: f32,
+) {
+    // The ribbon is the only recording indicator: no record dot, so red
+    // never competes with the ribbon and the pill can hug the content.
+    let margin = 12.0;
+    // Full-size band spans the pill between the margins; it grows out of
+    // the 36-point idle dash, staying centred throughout.
+    let full_width = (pill.width() - 2.0 * margin).max(36.0);
+    let band_width = emath::lerp(36.0..=full_width, t);
+    let left = rect.center().x - band_width / 2.0;
+    let center_y = rect.center().y;
+    // Maximum half-thickness: loud speech reaches a little under half the
+    // pill's height. Any more and the ribbon stops being a ribbon and
+    // becomes a slab with wavy edges.
+    let amplitude = (pill.height() * 0.22).max(2.5) * t;
+    // Both ends taper to a point over this distance; before that the
+    // ribbon holds at least its minimum thickness, so it reads as an
+    // envelope with two matching ends rather than a comet. The taper
+    // lengthens as the ribbon thickens so loud frames end in a lens, not
+    // a blunt cut.
+    let taper_length = 5.0 + 10.0 * energy;
+    let steps = (band_width / 0.75).ceil().max(8.0) as usize;
+    let phase = meter.phase();
+    // Builds the ribbon outline. `phase_offset` shifts the drift so a
+    // second layer moves out of step; `scale` thickens the whole shape.
+    let outline = |phase_offset: f32, scale: f32| {
+        let mut top = Vec::with_capacity(steps + 1);
+        let mut bottom = Vec::with_capacity(steps + 1);
+        for step in 0..=steps {
+            let u = step as f32 / steps as f32;
+            let x = left + u * band_width;
+            // Taper the entire cross-section to a point, but only over the last
+            // `taper_length` points at each end, measured in points rather than
+            // as a fraction so both ends are the same shape at any band width.
+            let end_distance = u.min(1.0 - u) * band_width;
+            let taper_progress = (end_distance / taper_length).clamp(0.0, 1.0);
+            let taper = taper_progress * taper_progress * (3.0 - 2.0 * taper_progress);
+            // Stationary organic profile: two slow waves of different pitch
+            // drifting in opposite directions, normalised to 0.15..=1. The
+            // deep range gives the ribbon real waists between two or three
+            // lobes, so a loud frame still has a silhouette instead of
+            // filling the pill edge to edge.
+            let tau = std::f32::consts::TAU;
+            let drift = phase + phase_offset;
+            let profile = 0.575
+                + 0.283 * (u * tau * 1.5 + drift).sin()
+                + 0.142 * (u * tau * 3.1 - drift * 1.5).sin();
+            // At silence the ribbon is a uniform 2.5 to 3.5 points thick and
+            // breathes as a whole; during the opening morph it starts at the
+            // idle dash's 5 points.
+            let breath = ((elapsed * 1.6).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+            let silence_half = emath::lerp(1.25..=1.75, breath);
+            let base_half = emath::lerp(2.5..=silence_half, t);
+            let swell = energy * profile;
+            let half = (base_half + swell * amplitude) * taper * scale;
+            top.push(egui::pos2(x, center_y - half));
+            bottom.push(egui::pos2(x, center_y + half));
+        }
+        (top, bottom)
+    };
+
+    // A single solid ribbon, no outline or glow: at the real 40-60 px size a
+    // stroked edge and a bloom merge into a fuzzy blob, while a plain fill
+    // keeps its silhouette. The colour lerps from the idle dash grey to blue-violet.
+    let idle_color = egui::Color32::from_rgba_unmultiplied(196, 201, 210, 210);
+    // The ribbon brightens toward a pale periwinkle as you speak, so loudness
+    // shows as light as well as size.
+    let lit = crate::palette::BRAND.lerp_to_gamma(
+        crate::palette::BRAND_HIGHLIGHT,
+        (energy * 1.2).clamp(0.0, 1.0) * 0.6,
+    );
+    let fill_color = idle_color.lerp_to_gamma(lit, t);
+    // While the input clips, the tips of the ribbon warm to amber. The tint
+    // is strongest at the ends and fades to nothing at the centre, so the
+    // ribbon itself carries the warning instead of a second shape.
+    let clip_color = egui::Color32::from_rgb(255, 176, 46);
+    let clipping = meter.clipping();
+
+    let feather = 1.0 / painter.pixels_per_point();
+    let fill = |top: &[egui::Pos2], bottom: &[egui::Pos2], base_color: egui::Color32| {
+        let colors: Vec<egui::Color32> = (0..top.len())
+            .map(|index| {
+                let color = if clipping {
+                    let u = index as f32 / steps as f32;
+                    let toward_tip = ((u - 0.5).abs() * 2.0).powi(2);
+                    base_color.lerp_to_gamma(clip_color, toward_tip * t)
+                } else {
+                    base_color
+                };
+                color.gamma_multiply(opacity)
+            })
+            .collect();
+        egui::Shape::mesh(feathered_ribbon(top, bottom, &colors, feather))
+    };
+
+    // A translucent echo behind the ribbon, thicker and drifting out of
+    // step, only while there is voice. It gives the motion depth without a
+    // glow, and it vanishes at silence so the idle lens stays crisp.
+    let echo_alpha = (energy * 1.5).clamp(0.0, 1.0) * 0.3 * t;
+    if echo_alpha > 0.01 {
+        let (echo_top, echo_bottom) = outline(1.9, 1.45);
+        painter.add(fill(
+            &echo_top,
+            &echo_bottom,
+            fill_color.gamma_multiply(echo_alpha),
+        ));
+    }
+    let (top, bottom) = outline(0.0, 1.0);
+    painter.add(fill(&top, &bottom, fill_color));
+
+    // A 1 px inner highlight just below the top edge gives the ribbon a hint
+    // of depth without an outer bloom. Only once the pill is mostly open, so
+    // the idle dash stays flat.
+    let highlight_alpha = ((t - 0.6) * 2.5).clamp(0.0, 1.0) * 0.35;
+    if highlight_alpha > 0.0 {
+        let highlight: Vec<egui::Pos2> = top
+            .iter()
+            .map(|point| egui::pos2(point.x, point.y + 1.0))
+            .collect();
+        painter.add(egui::Shape::line(
+            highlight,
+            egui::Stroke::new(
+                1.0,
+                egui::Color32::WHITE.gamma_multiply(highlight_alpha * opacity),
+            ),
+        ));
+    }
 }
 
 /// A filled ribbon between `top` and `bottom` (same length, left to right)

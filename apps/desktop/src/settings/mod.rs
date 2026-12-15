@@ -7,6 +7,7 @@ mod feedback;
 mod history;
 mod icons;
 mod model;
+mod onboarding;
 mod output;
 mod shell;
 #[cfg(test)]
@@ -52,6 +53,8 @@ pub(crate) enum SettingsPage {
     History,
     Diagnostics,
     AllModels,
+    /// First-run setup; reached on first launch, from Diagnostics, or `mumblctl setup`.
+    Setup,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,6 +83,7 @@ impl SettingsPage {
             Self::History => "History",
             Self::Diagnostics => "Diagnostics",
             Self::AllModels => "All models",
+            Self::Setup => "Get started",
         }
     }
 }

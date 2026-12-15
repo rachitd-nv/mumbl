@@ -17,11 +17,22 @@ use crate::session::Shared;
 use crate::settings::{SettingsCache, SettingsPage};
 use anyhow::Result;
 use eframe::egui;
-use std::{fs, sync::Arc, thread};
+use std::{
+    fs,
+    sync::{Arc, atomic::Ordering},
+    thread,
+};
 
 fn main() -> Result<()> {
     let socket = mumbl_platform::socket_path()?;
     let shared = Arc::new(Shared::new());
+    {
+        let config = session::lock(&shared.config);
+        if !config.setup_done && !config.has_dictated {
+            shared.show_setup_requested.store(true, Ordering::SeqCst);
+            shared.show_settings_requested.store(true, Ordering::SeqCst);
+        }
+    }
     start_control_server(shared.clone(), &socket)?;
     let monitor = mumbl_platform::active_monitor();
     // On Wayland the compositor decides where a top-level window goes and

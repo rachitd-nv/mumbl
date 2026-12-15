@@ -125,6 +125,8 @@ pub(crate) struct Shared {
     /// replaces a highlight; 0 when the X11 input thread is not running.
     pub(crate) last_deselect_input: AtomicU32,
     pub(crate) show_settings_requested: AtomicBool,
+    /// Open Settings on the first-run setup rather than Dictation.
+    pub(crate) show_setup_requested: AtomicBool,
     /// The selected transform is rewriting highlighted text.
     pub(crate) selection_busy: AtomicBool,
     /// The last take ended without speech-level audio, so the overlay skips
@@ -219,6 +221,7 @@ impl Shared {
             escape_cancelled_at: Mutex::new(None),
             last_deselect_input: AtomicU32::new(0),
             show_settings_requested: AtomicBool::new(false),
+            show_setup_requested: AtomicBool::new(false),
             selection_busy: AtomicBool::new(false),
             silent_take: AtomicBool::new(false),
             selection_note: Mutex::new(None),
