@@ -146,6 +146,42 @@ pub struct UserConfig {
     /// Optional short signature appended to dictated text (never in terminals).
     #[serde(default)]
     pub dictation_signature: String,
+    /// Short tones when recording starts, stops, is cancelled or fails.
+    #[serde(default)]
+    pub sound_effects: bool,
+    /// Linear cue volume from 0.0 (silent) to 1.0.
+    #[serde(default = "default_sound_volume")]
+    pub sound_effect_volume: f32,
+    #[serde(default)]
+    pub sound_theme: SoundTheme,
+}
+
+fn default_sound_volume() -> f32 {
+    0.5
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SoundTheme {
+    /// Two-note chimes.
+    #[default]
+    Classic,
+    /// Lower, gentler chimes.
+    Soft,
+    /// Brief clicks.
+    Click,
+}
+
+impl SoundTheme {
+    pub const ALL: [Self; 3] = [Self::Classic, Self::Soft, Self::Click];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic",
+            Self::Soft => "Soft",
+            Self::Click => "Click",
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -171,6 +207,9 @@ impl Default for UserConfig {
             setup_done: false,
             tap_to_toggle: false,
             dictation_signature: String::new(),
+            sound_effects: false,
+            sound_effect_volume: default_sound_volume(),
+            sound_theme: SoundTheme::default(),
         }
     }
 }
@@ -750,6 +789,23 @@ pub struct ControlResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sound_cues_default_off_and_load_from_older_configs() {
+        let old: UserConfig = serde_json::from_str(r#"{"model":"tiny.en"}"#).unwrap();
+        assert!(!old.sound_effects);
+        assert_eq!(old.sound_effect_volume, 0.5);
+        assert_eq!(old.sound_theme, SoundTheme::Classic);
+        let new: UserConfig = serde_json::from_str(
+            r#"{"model":"tiny.en","sound_effects":true,"sound_effect_volume":0.2,"sound_theme":"click"}"#,
+        )
+        .unwrap();
+        assert!(new.sound_effects);
+        assert_eq!(new.sound_effect_volume, 0.2);
+        assert_eq!(new.sound_theme, SoundTheme::Click);
+        let saved = serde_json::to_string(&new).unwrap();
+        assert!(saved.contains(r#""sound_theme":"click""#));
+    }
 
     #[test]
     fn transforms_preserve_raw_and_reject_cancelled_results() {

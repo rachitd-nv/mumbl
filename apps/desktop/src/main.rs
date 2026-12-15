@@ -1,4 +1,5 @@
 mod control;
+mod cues;
 mod diff;
 mod fonts;
 mod history;

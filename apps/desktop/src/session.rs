@@ -253,6 +253,13 @@ impl Shared {
         self.repaint();
     }
 
+    pub(crate) fn cue(&self, cue: crate::cues::Cue) {
+        let config = lock(&self.config);
+        if config.sound_effects {
+            crate::cues::play(cue, config.sound_theme, config.sound_effect_volume);
+        }
+    }
+
     pub(crate) fn start_recording(self: &Arc<Self>) -> Result<()> {
         self.start_recording_with_id().map(|_| ())
     }
@@ -289,11 +296,13 @@ impl Shared {
                 *lock(&self.pump) = Some(pump);
                 *lock(&self.recorder) = Some(recorder);
                 self.set_status(format!("Recording (session {id})…"));
+                self.cue(crate::cues::Cue::Start);
                 Ok(id)
             }
             Err(error) => {
                 *lock(&self.focus_target) = None;
                 let _ = lock(&self.machine).fail(id);
+                self.cue(crate::cues::Cue::Error);
                 Err(error)
             }
         }
@@ -439,6 +448,7 @@ impl Shared {
         let id = lock(&self.machine).id();
         lock(&self.machine).transition(id, SessionPhase::Finalizing)?;
         self.set_status("Finalizing audio…");
+        self.cue(crate::cues::Cue::Stop);
         let shared = self.clone();
         thread::spawn(move || {
             // No duration check here: the overlay's auto-stop fires at the cap, so
@@ -457,6 +467,7 @@ impl Shared {
                     shared.set_status("Nothing to transcribe; no text was inserted.");
                 } else {
                     let _ = lock(&shared.machine).fail(id);
+                    shared.cue(crate::cues::Cue::Error);
                     shared.set_error(format!("{error:#}"));
                     shared.set_status("Dictation failed; no text was inserted.");
                 }
@@ -708,6 +719,7 @@ impl Shared {
             active.then_some(id)
         };
         if let Some(id) = cancelled_id {
+            self.cue(crate::cues::Cue::Cancel);
             let mut snippet = lock(&self.last_snippet);
             if snippet
                 .as_ref()

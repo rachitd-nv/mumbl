@@ -233,6 +233,10 @@ On X11, Mumbl identifies the focused window when recording starts and tries to r
 
 For recognised X11 terminals such as GNOME Terminal, Konsole and kitty, Mumbl uses `Ctrl+Shift+V`, removes trailing line breaks and leaves multiline text on the clipboard for review. Each dictation starts a new command without a leading space. For xterm, urxvt and Wayland terminals, dictate into Scratchpad first and copy the reviewed text into the terminal.
 
+## Sound cues
+
+Turn on **Settings → Audio → Play sound cues** to hear a short tone when recording starts, stops, is cancelled or fails, so you don't have to look at the dash. Choose **Classic**, **Soft** or **Click** under **Sound**, and set **Volume**. Each change plays a preview. Cues are off by default, and they play through `paplay` (in the `pulseaudio-utils` package that also provides `parec`). If `paplay` is missing or the sound server is busy, dictation carries on silently. The start tone is under a fifth of a second, but on speakers the microphone may pick it up at the very beginning of a recording. Use **Click** or a lower volume if that matters.
+
 ## Save an audio snippet
 
 Enable **Settings → Audio → Save audio snippets**, then dictate normally. Each completed recording is saved as a playable WAV containing the original microphone audio, before trimming or text cleanup. This also saves recordings whose transcription fails. Cancelled recordings and taps too short to capture usable audio are discarded.

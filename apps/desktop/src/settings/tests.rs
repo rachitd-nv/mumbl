@@ -321,6 +321,11 @@ fn render_settings() {
                 app.settings_cache.last_copy = Some((target, Instant::now()));
                 capture(&mut app, "Copied", size, SessionPhase::Idle);
             }
+            if page == SettingsPage::Audio && size == DEFAULT {
+                lock(&app.shared.config).sound_effects = true;
+                capture(&mut app, "Sound cues", size, SessionPhase::Idle);
+                lock(&app.shared.config).sound_effects = false;
+            }
             if page == SettingsPage::Audio && size == MIN {
                 app.settings_cache.fixture_models().vad = Some(false);
                 capture(&mut app, "Install Silero", size, SessionPhase::Idle);
