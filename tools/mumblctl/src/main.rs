@@ -41,12 +41,15 @@ fn main() -> Result<()> {
         Some("stop") => send(ControlCommand::Stop)?,
         Some("cancel") => send(ControlCommand::Cancel)?,
         Some("show") => send(ControlCommand::Show)?,
+        Some("setup") => send(ControlCommand::Setup)?,
         Some("status") => send(ControlCommand::Status)?,
         Some("copy-last") => send(ControlCommand::CopyLast)?,
+        Some("paste-last") => send(ControlCommand::PasteLast)?,
         Some("transform") => send(ControlCommand::TransformSelection)?,
+        Some("transform-field") => send(ControlCommand::TransformField)?,
         _ => {
             println!(
-                "mumblctl <doctor [--json]|install-model [NAME|parakeet|silero-vad]|bind-gnome|test-insert TEXT|toggle|start|stop|cancel|show|status|copy-last|transform>"
+                "mumblctl <doctor [--json]|install-model [NAME|parakeet|silero-vad]|bind-gnome|test-insert TEXT|toggle|start|stop|cancel|show|setup|status|copy-last|paste-last|transform|transform-field>"
             );
         }
     }
@@ -55,7 +58,7 @@ fn main() -> Result<()> {
 
 fn send(command: ControlCommand) -> Result<()> {
     let socket = mumbl_platform::socket_path()?;
-    if matches!(command, ControlCommand::Show) {
+    if matches!(command, ControlCommand::Show | ControlCommand::Setup) {
         // A desktop relaunch briefly leaves either a stale socket or a server
         // that accepts a connection just before exiting. Wait for an existing
         // replacement first, then launch once and require a complete response.
@@ -181,7 +184,15 @@ fn bind_gnome() -> Result<()> {
     // That listing leaves out custom shortcuts, so read those one by one.
     let paths = gsettings_output(&["get", MEDIA_KEYS, "custom-keybindings"])?;
     for path in custom_shortcut_paths(&paths) {
-        if path.ends_with("/mumbl/") || path.ends_with("/mumbl-transform/") {
+        if [
+            "/mumbl/",
+            "/mumbl-transform/",
+            "/mumbl-transform-field/",
+            "/mumbl-paste-last/",
+        ]
+        .iter()
+        .any(|ours| path.ends_with(ours))
+        {
             continue;
         }
         let key = format!("{MEDIA_KEYS}.custom-keybinding:{path}");
@@ -193,7 +204,7 @@ fn bind_gnome() -> Result<()> {
             binding.trim()
         ));
     }
-    for binding in ["<Super>t", "<Super>r"] {
+    for binding in ["<Super>t", "<Super>r", "<Shift><Super>r"] {
         if let Some(owner) = binding_owner(&settings, binding) {
             bail!(
                 "{binding} is already used by {owner}. Free it in GNOME Settings → Keyboard, or add a Mumbl shortcut by hand."
@@ -212,8 +223,36 @@ fn bind_gnome() -> Result<()> {
         &format!("{} transform", shell_quote(&mumblctl)),
         "<Super>r",
     )?;
+    bind_gnome_shortcut(
+        "mumbl-transform-field",
+        "Mumbl: transform whole field",
+        &format!("{} transform-field", shell_quote(&mumblctl)),
+        "<Shift><Super>r",
+    )?;
+    // Optional: a taken Ctrl+Alt+V must not cost the three main shortcuts.
+    // GNOME may spell Ctrl as <Primary> or <Ctrl>, in either order.
+    let owner = ["<Control>", "<Primary>", "<Ctrl>"]
+        .iter()
+        .find_map(|ctrl| {
+            binding_owner(&settings, &format!("{ctrl}<Alt>v"))
+                .or_else(|| binding_owner(&settings, &format!("<Alt>{ctrl}v")))
+        });
+    let paste_last = match owner {
+        Some(owner) => {
+            format!("  Paste last dictation was not added: Ctrl+Alt+V is used by {owner}.\n")
+        }
+        None => {
+            bind_gnome_shortcut(
+                "mumbl-paste-last",
+                "Mumbl: paste last dictation",
+                &format!("{} paste-last", shell_quote(&mumblctl)),
+                "<Control><Alt>v",
+            )?;
+            "  Ctrl+Alt+V           paste the last dictation again\n".to_owned()
+        }
+    };
     println!(
-        "Shortcuts added:\n  Windows key+T  start/stop dictation\n  Windows key+R  transform highlighted text (selected Polish/Prompt Engineer mode)\nChange them in GNOME Settings → Keyboard → Custom Shortcuts."
+        "Shortcuts added:\n  Windows key+T        start/stop dictation\n  Windows key+R        transform highlighted text (selected Polish/Prompt Engineer mode)\n  Windows key+Shift+R  clean and transform the entire focused field\n{paste_last}Change them in GNOME Settings → Keyboard → Custom Shortcuts."
     );
     Ok(())
 }

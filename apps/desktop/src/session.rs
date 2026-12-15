@@ -114,6 +114,9 @@ pub(crate) struct Shared {
     pub(crate) history: Mutex<Vec<crate::history::HistoryEntry>>,
     history_path: PathBuf,
     pub(crate) history_revision: AtomicU64,
+    /// Incremented whenever History is cleared so queued async History copies
+    /// cannot publish cleared entries to the clipboard.
+    pub(crate) history_clear_epoch: AtomicU64,
     pub(crate) model_installing: AtomicBool,
     pub(crate) push_to_talk_ready: AtomicBool,
     /// A recording was started by holding the dash; the X11 input thread stops
@@ -125,6 +128,14 @@ pub(crate) struct Shared {
     /// replaces a highlight; 0 when the X11 input thread is not running.
     pub(crate) last_deselect_input: AtomicU32,
     pub(crate) show_settings_requested: AtomicBool,
+    /// Open Settings on the first-run setup rather than Dictation.
+    pub(crate) show_setup_requested: AtomicBool,
+    /// The first-run onboarding is open; its practice dictation skips local
+    /// transforms.
+    pub(crate) onboarding_active: AtomicBool,
+    /// The transform shortcut, pressed while the onboarding is open: it
+    /// polishes the onboarding's selected example instead of a real selection.
+    pub(crate) onboarding_transform: AtomicBool,
     /// The selected transform is rewriting highlighted text.
     pub(crate) selection_busy: AtomicBool,
     /// The last take ended without speech-level audio, so the overlay skips
@@ -213,12 +224,16 @@ impl Shared {
             history: Mutex::new(history),
             history_path,
             history_revision: AtomicU64::new(0),
+            history_clear_epoch: AtomicU64::new(0),
             model_installing: AtomicBool::new(false),
             push_to_talk_ready: AtomicBool::new(false),
             mouse_release_pending: AtomicBool::new(false),
             escape_cancelled_at: Mutex::new(None),
             last_deselect_input: AtomicU32::new(0),
             show_settings_requested: AtomicBool::new(false),
+            show_setup_requested: AtomicBool::new(false),
+            onboarding_active: AtomicBool::new(false),
+            onboarding_transform: AtomicBool::new(false),
             selection_busy: AtomicBool::new(false),
             silent_take: AtomicBool::new(false),
             selection_note: Mutex::new(None),
@@ -502,30 +517,86 @@ impl Shared {
         if raw.trim().is_empty() {
             return Err(NoSpeechDetected.into());
         }
-        let (app, window, terminal) =
+        let (app, window, terminal, any_terminal) =
             lock(&self.focus_target)
                 .as_ref()
-                .map_or((None, None, false), |t| {
+                .map_or((None, None, false, false), |t| {
                     (
                         t.app_name.clone(),
                         Some(t.window_id.clone()),
                         mumbl_platform::is_terminal(Some(t)),
+                        mumbl_platform::is_any_terminal(Some(t)),
                     )
                 });
         let style = mumbl_core::style_for(&config.app_profiles, app.as_deref());
+        let mut cleanup_options = style.options(&config.text_cleanup);
+        cleanup_options.vocabulary = config.vocabulary.clone();
+        // Require clipboard-splice permission at recording start, before the
+        // read, AND after the read completes so revocation mid-read takes effect.
+        let mut splice_allowed = cleanup_options.english
+            && cleanup_options.spoken_commands
+            && cleanup_options.spoken_clipboard_splice
+            && lock(&self.config).text_cleanup.spoken_clipboard_splice;
+        let mut clipboard_splice = (splice_allowed
+            && mumbl_core::has_clipboard_splice_trigger(&raw))
+        .then(mumbl_platform::clipboard_text)
+        .flatten();
+        if splice_allowed && !lock(&self.config).text_cleanup.spoken_clipboard_splice {
+            splice_allowed = false;
+            clipboard_splice = None;
+        }
+        cleanup_options.spoken_clipboard_splice = splice_allowed;
         let previous = continuation(lock(&self.last_delivery).as_ref(), &window, terminal);
-        let mut transcript = lock(&self.machine).finish_after(
+        let mut transcript = lock(&self.machine).finish_after_with_clipboard(
             id,
             raw,
             &config.replacements,
-            &style.options(&config.text_cleanup),
+            &cleanup_options,
             previous.as_deref(),
+            clipboard_splice.as_deref(),
         )?;
         transcript.cleaned = style.finish(transcript.cleaned);
         if transcript.cleaned.is_empty() {
             return Err(NoSpeechDetected.into());
         }
-        if config.transforms.enabled
+        let mut voice_prompt = None;
+        let transforms =
+            config.transforms.enabled && !self.onboarding_active.load(Ordering::SeqCst);
+        if transforms && config.transforms.voice_prompt {
+            match mumbl_core::extract_voice_prompt(&transcript.cleaned) {
+                mumbl_core::VoicePromptMatch::Prompt(vp) => voice_prompt = Some(vp),
+                mumbl_core::VoicePromptMatch::Escaped(unescaped) => {
+                    transcript.cleaned = crate::transforms::preserve_delivery_boundaries(
+                        &transcript.cleaned,
+                        &unescaped,
+                    );
+                }
+                mumbl_core::VoicePromptMatch::None => {}
+            }
+        }
+        if let Some(vp) = voice_prompt {
+            lock(&self.machine).transition(id, SessionPhase::Transforming)?;
+            self.set_status("Applying voice prompt locally…");
+            match crate::transforms::transform_with_instruction(
+                &config.transforms,
+                &vp.instruction,
+                &vp.body,
+                || lock(&self.machine).id() == id,
+            ) {
+                Ok(text) => {
+                    let text =
+                        crate::transforms::preserve_delivery_boundaries(&transcript.cleaned, &text);
+                    lock(&self.machine).finish_transform(id)?;
+                    transcript.cleaned = text;
+                }
+                Err(error) => {
+                    if lock(&self.machine).id() == id {
+                        self.remember(&transcript, app, config.keep_history);
+                    }
+                    return Err(error);
+                }
+            }
+        } else if transforms
             && config.transforms.auto_apply
             && !transcript.cleaned.trim().is_empty()
         {
@@ -540,7 +611,7 @@ impl Shared {
                 Ok(text) => {
                     let text =
                         crate::transforms::preserve_delivery_boundaries(&transcript.cleaned, &text);
-                    lock(&self.machine).finish_transform(id, text.clone())?;
+                    lock(&self.machine).finish_transform(id)?;
                     transcript.cleaned = text;
                 }
                 Err(error) => {
@@ -551,6 +622,11 @@ impl Shared {
                 }
             }
         }
+        transcript.cleaned = mumbl_core::apply_dictation_signature(
+            &transcript.cleaned,
+            &config.dictation_signature,
+            any_terminal || style == mumbl_core::AppStyle::Raw,
+        );
         self.remember(&transcript, app, config.keep_history);
         self.set_status("Transcript ready");
         let _delivery = self.begin_delivery();
@@ -590,6 +666,16 @@ impl Shared {
                         "Automatic paste is unavailable here. The transcript is on the clipboard.",
                     );
                     self.notify("Paste unavailable. Your transcript is on the clipboard.");
+                    self.mark_dictated();
+                }
+                mumbl_platform::DeliveryOutcome::ClipboardChanged => {
+                    lock(&self.machine).transition(id, SessionPhase::Idle)?;
+                    self.set_status(
+                        "Paste skipped: the clipboard changed or could not be checked. Copy the transcript from History.",
+                    );
+                    self.notify(
+                        "Paste skipped: the clipboard changed. Copy your transcript from History.",
+                    );
                     self.mark_dictated();
                 }
                 mumbl_platform::DeliveryOutcome::Cancelled => {}
@@ -705,12 +791,13 @@ impl Shared {
         {
             bail!("History changed. Review the new entries before clearing.")
         }
-        crate::history::delete_at(&self.history_path)?;
+        // Forget the in-memory copy even if deletion fails; Settings offers a retry.
+        let deleted = crate::history::delete_at(&self.history_path);
         history.clear();
-        lock(&self.machine).forget_transcript();
         *lock(&self.last_delivery) = None;
+        self.history_clear_epoch.fetch_add(1, Ordering::SeqCst);
         self.history_revision.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+        deleted
     }
 
     /// An unreadable profile starts in recovery mode. Never send keystrokes
@@ -753,23 +840,77 @@ impl Shared {
 
     // Match the History and Scratchpad actions. An in-flight transform is
     // eligible only once remember publishes it, even if History was cleared.
-    fn last_text(&self) -> Result<String> {
+    pub(crate) fn last_text(&self) -> Result<String> {
         let history = lock(&self.history);
         // Preserve the CLI contract: a fresh process has no last dictation,
         // even if it restored older entries for the History page.
         if self.history_revision.load(Ordering::SeqCst) == 0 {
-            bail!("there is no transcript to copy");
+            bail!("there is no transcript yet");
         }
         history
             .last()
             .map(|entry| entry.text.clone())
-            .context("there is no transcript to copy")
+            .context("there is no transcript yet")
     }
 
     pub(crate) fn copy_last(&self) -> Result<()> {
         let text = self.last_text()?;
         self.copy_manually(&text)?;
         self.set_status("Last transcript copied.");
+        Ok(())
+    }
+
+    /// Recover a missed paste: deliver the last transcript into whichever
+    /// window has focus now, with the same terminal and clipboard checks.
+    pub(crate) fn paste_last(&self) -> Result<()> {
+        // Ready is a take still being delivered; pasting it too would double it.
+        let (session, revision) = {
+            let machine = lock(&self.machine);
+            if phase_busy(machine.phase()) || machine.phase() == SessionPhase::Ready {
+                bail!("Finish dictating first.");
+            }
+            (machine.id(), self.history_revision.load(Ordering::SeqCst))
+        };
+        let text = self.last_text()?;
+        // The window focused when asked, not one switched to during the wait.
+        let target = mumbl_platform::focused_window();
+        // shortcut: a fixed wait for the Ctrl+Alt+V chord to be released, so the
+        // paste key is not swallowed or modifiers left held; poll the keymap if it misses.
+        thread::sleep(Duration::from_millis(400));
+        // A new take or Clear History meanwhile cancels this paste.
+        let idle = || {
+            lock(&self.machine).id() == session
+                && self.history_revision.load(Ordering::SeqCst) == revision
+        };
+        let _delivery = self.begin_delivery();
+        if !idle() {
+            bail!("Dictation started or History was cleared.");
+        }
+        let outcome = if self.automatic_paste_allowed() {
+            mumbl_platform::deliver_text_to_checked(&text, target.as_ref(), idle)?
+        } else {
+            mumbl_platform::copy_text(&text)?;
+            mumbl_platform::DeliveryOutcome::ManualRequired
+        };
+        self.set_status(match outcome {
+            mumbl_platform::DeliveryOutcome::Attempted => {
+                *lock(&self.last_delivery) = Some(Delivered {
+                    window: target.map(|t| t.window_id),
+                    at: Instant::now(),
+                    text,
+                });
+                "Paste attempted. Check the field."
+            }
+            mumbl_platform::DeliveryOutcome::ManualRequired => {
+                "Automatic paste is unavailable here. The last transcript is on the clipboard."
+            }
+            mumbl_platform::DeliveryOutcome::ClipboardChanged => {
+                bail!("Paste skipped: the clipboard changed. Try again.")
+            }
+            mumbl_platform::DeliveryOutcome::Cancelled => {
+                bail!("Dictation started or History was cleared.")
+            }
+        });
         Ok(())
     }
 
@@ -800,10 +941,14 @@ impl Shared {
             let mut current = lock(&self.config);
             let revoked = (current.keep_history && !next.keep_history)
                 || (current.screen_context && !next.screen_context)
-                || (current.save_audio_snippets && !next.save_audio_snippets);
+                || (current.save_audio_snippets && !next.save_audio_snippets)
+                || (current.text_cleanup.spoken_clipboard_splice
+                    && !next.text_cleanup.spoken_clipboard_splice);
             current.keep_history &= next.keep_history;
             current.screen_context &= next.screen_context;
             current.save_audio_snippets &= next.save_audio_snippets;
+            current.text_cleanup.spoken_clipboard_splice &=
+                next.text_cleanup.spoken_clipboard_splice;
             revoked
         };
         if let Err(error) = save_config(&self.config_path, &next) {
@@ -952,9 +1097,8 @@ mod tests {
             .unwrap();
         drop(machine);
         shared.remember(&result, None, false);
-        assert!(lock(&shared.machine).last().is_some());
+        assert_eq!(shared.last_text().unwrap(), "Test phrase.");
         shared.clear_history(None).unwrap();
-        assert!(lock(&shared.machine).last().is_none());
         assert!(
             shared
                 .copy_last()
@@ -981,9 +1125,7 @@ mod tests {
         shared.clear_history(None).unwrap();
         assert!(shared.last_text().is_err());
         result.cleaned = "Transformed.".to_owned();
-        lock(&shared.machine)
-            .finish_transform(id, result.cleaned.clone())
-            .unwrap();
+        lock(&shared.machine).finish_transform(id).unwrap();
         shared.remember(&result, None, false);
         assert_eq!(shared.last_text().unwrap(), result.cleaned);
     }
@@ -1372,6 +1514,234 @@ mod tests {
         let (_, snippet) = lock(&shared.last_snippet).clone().unwrap();
         shared.cancel(); // The desktop calls cancel on exit.
         assert!(snippet.is_file());
+    }
+
+    #[test]
+    fn copy_last_recovers_only_the_delivered_result_until_cleared() {
+        const CHILD_HOME: &str = "MUMBL_COPY_LAST_TEST_HOME";
+        if std::env::var_os(CHILD_HOME).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let clip = dir.path().join("xclip");
+            fs::write(
+                &clip,
+                format!(
+                    "#!/bin/sh\nIFS= read -r line\nprintf '%s' \"$line\" > '{}'\n",
+                    dir.path().join("clipboard").display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&clip, fs::Permissions::from_mode(0o700)).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "session::tests::copy_last_recovers_only_the_delivered_result_until_cleared",
+                ])
+                .env(CHILD_HOME, dir.path())
+                .env("PATH", dir.path())
+                .env_remove("XDG_SESSION_TYPE")
+                .env("XDG_DATA_HOME", dir.path())
+                .env("XDG_CONFIG_HOME", dir.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        fn dictate(shared: &Arc<Shared>, home: &Path, text: &str, app: Option<&str>) -> Result<()> {
+            let id = lock(&shared.machine).start().unwrap();
+            lock(&shared.machine)
+                .transition(id, SessionPhase::Finalizing)
+                .unwrap();
+            *lock(&shared.focus_target) = app.map(|app| mumbl_platform::FocusTarget {
+                window_id: "not-x11".into(),
+                app_name: Some(app.into()),
+            });
+            let buffer = Arc::new(mumbl_audio::CaptureBuffer::new_in(home).unwrap());
+            fs::write(buffer.path(), vec![0_u8; 6400]).unwrap();
+            let recording = mumbl_audio::Recording {
+                buffer,
+                duration: Duration::from_secs(1),
+                bytes: 6400,
+            };
+            let (text, config) = (text.to_owned(), lock(&shared.config).clone());
+            let pump = thread::spawn(move || {
+                let piece = SpokenPiece {
+                    text,
+                    start_ms: 0,
+                    end_ms: 1000,
+                };
+                (Ok(vec![piece]), config)
+            });
+            let result = shared.finish_recording(id, Ok(recording), Some(pump));
+            if result.is_err() {
+                let _ = lock(&shared.machine).discard(id);
+            }
+            result
+        }
+
+        let home = PathBuf::from(std::env::var(CHILD_HOME).unwrap());
+        let clipboard = home.join("clipboard");
+        let path = home.join("history.jsonl");
+        let shared = isolated_shared(path.clone());
+        lock(&shared.config).app_profiles = vec![mumbl_core::AppProfile {
+            app: "Chat".into(),
+            style: mumbl_core::AppStyle::Chat,
+        }];
+        let copied = || fs::read_to_string(&clipboard).unwrap();
+
+        // Persistence off: copy-last recovers the Chat-styled text from memory.
+        dictate(&shared, &home, "sounds good", Some("Chat")).unwrap();
+        assert_eq!(copied(), "Sounds good");
+        assert!(!path.exists());
+        fs::write(&clipboard, "unrelated").unwrap();
+        shared.copy_last().unwrap();
+        assert_eq!(copied(), "Sounds good");
+
+        // A rejected filler-only take does not replace the last result.
+        assert!(is_soft_failure(
+            &dictate(&shared, &home, "um uh", None).unwrap_err()
+        ));
+        fs::write(&clipboard, "unrelated").unwrap();
+        shared.copy_last().unwrap();
+        assert_eq!(copied(), "Sounds good");
+
+        // A failed deletion still forgets the in-memory copy.
+        fs::create_dir(&path).unwrap();
+        assert!(shared.clear_history(None).is_err());
+        fs::write(&clipboard, "unrelated").unwrap();
+        assert!(shared.copy_last().is_err());
+        assert_eq!(copied(), "unrelated");
+    }
+
+    #[test]
+    fn spoken_clipboard_splice_and_dictation_signature_apply_during_delivery() {
+        const CHILD_HOME: &str = "MUMBL_SPLICE_SIG_TEST_HOME";
+        if std::env::var_os(CHILD_HOME).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let clip = dir.path().join("xclip");
+            fs::write(
+                &clip,
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = -o ]; then\n  /bin/cat '{}'\n  exit\nfi\n/bin/cat > '{}'\n",
+                    dir.path().join("clipboard").display(),
+                    dir.path().join("clipboard").display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&clip, fs::Permissions::from_mode(0o700)).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "session::tests::spoken_clipboard_splice_and_dictation_signature_apply_during_delivery",
+                ])
+                .env(CHILD_HOME, dir.path())
+                .env("PATH", dir.path())
+                .env("XDG_SESSION_TYPE", "x11")
+                .env("XDG_DATA_HOME", dir.path())
+                .env("XDG_CONFIG_HOME", dir.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let home = PathBuf::from(std::env::var(CHILD_HOME).unwrap());
+        let clipboard = home.join("clipboard");
+        let shared = isolated_shared(home.join("history.jsonl"));
+        {
+            let mut config = lock(&shared.config);
+            config.text_cleanup.spoken_clipboard_splice = true;
+            config.dictation_signature = "— Voice".into();
+        }
+        let run = |speech: &str, app_name: Option<&str>| {
+            let id = lock(&shared.machine).start().unwrap();
+            lock(&shared.machine)
+                .transition(id, SessionPhase::Finalizing)
+                .unwrap();
+            *lock(&shared.focus_target) = app_name.map(|name| mumbl_platform::FocusTarget {
+                window_id: "not-x11".into(),
+                app_name: Some(name.into()),
+            });
+            let buffer = Arc::new(mumbl_audio::CaptureBuffer::new_in(&home).unwrap());
+            fs::write(buffer.path(), vec![0_u8; 6400]).unwrap();
+            let recording = mumbl_audio::Recording {
+                buffer,
+                duration: Duration::from_secs(1),
+                bytes: 6400,
+            };
+            let (text, config) = (speech.to_owned(), lock(&shared.config).clone());
+            let pump = thread::spawn(move || {
+                (
+                    Ok(vec![SpokenPiece {
+                        text,
+                        start_ms: 0,
+                        end_ms: 1000,
+                    }]),
+                    config,
+                )
+            });
+            shared
+                .finish_recording(id, Ok(recording), Some(pump))
+                .unwrap();
+            fs::read_to_string(&clipboard).unwrap()
+        };
+
+        fs::write(&clipboard, "error E0425").unwrap();
+        let delivered = run("please inspect my clipboard today", Some("Firefox"));
+        assert_eq!(delivered, "Please inspect \"error E0425\" today. — Voice");
+
+        // Revoking spoken_clipboard_splice mid-recording prevents reading the clipboard at completion.
+        fs::write(&clipboard, "secret-token").unwrap();
+        let id = lock(&shared.machine).start().unwrap();
+        lock(&shared.machine)
+            .transition(id, SessionPhase::Finalizing)
+            .unwrap();
+        *lock(&shared.focus_target) = Some(mumbl_platform::FocusTarget {
+            window_id: "not-x11".into(),
+            app_name: Some("Firefox".into()),
+        });
+        let buffer = Arc::new(mumbl_audio::CaptureBuffer::new_in(&home).unwrap());
+        fs::write(buffer.path(), vec![0_u8; 6400]).unwrap();
+        let recording = mumbl_audio::Recording {
+            buffer,
+            duration: Duration::from_secs(1),
+            bytes: 6400,
+        };
+        let captured_config = lock(&shared.config).clone();
+        // User turns off spoken_clipboard_splice before transcription finishes.
+        lock(&shared.config).text_cleanup.spoken_clipboard_splice = false;
+        let pump = thread::spawn(move || {
+            (
+                Ok(vec![SpokenPiece {
+                    text: "please inspect my clipboard now".into(),
+                    start_ms: 0,
+                    end_ms: 1000,
+                }]),
+                captured_config,
+            )
+        });
+        shared
+            .finish_recording(id, Ok(recording), Some(pump))
+            .unwrap();
+        let revoked = fs::read_to_string(&clipboard).unwrap();
+        assert!(!revoked.contains("secret-token"), "{revoked}");
+        assert!(revoked.contains("my clipboard"), "{revoked}");
+
+        // All recognised terminals (including xterm-family) never receive the dictation signature.
+        for terminal in ["Gnome Terminal", "XTerm", "UXTerm", "URxvt", "Rxvt"] {
+            let term = run("git status", Some(terminal));
+            assert_eq!(term, "Git status.", "{terminal}");
+        }
     }
 }
 

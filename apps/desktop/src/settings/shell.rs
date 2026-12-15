@@ -40,10 +40,15 @@ impl MumblApp {
         }
         if self.settings_page == SettingsPage::History {
             self.history_clear_armed = None;
+            self.history_rewrite_job = None;
+            self.pending_history_rewrite = None;
             self.settings_cache.history_epoch += 1;
         }
         self.settings_cache.focus = None;
         self.settings_cache.more_models = false;
+        // Leaving the onboarding closes its microphone.
+        self.settings_cache.onboarding = None;
+        self.shared.onboarding_active.store(false, Ordering::SeqCst);
         self.settings_page = page;
     }
 
@@ -55,12 +60,17 @@ impl MumblApp {
     pub(crate) fn close_settings(&mut self) {
         self.flush_vocabulary();
         self.history_clear_armed = None;
+        self.history_rewrite_job = None;
+        self.pending_history_rewrite = None;
+        self.ollama_model_query.clear();
         self.settings_cache.pending_copy = None;
         self.settings_cache.last_copy = None;
         self.history_query.clear();
         self.history_limit = crate::overlay::HISTORY_PAGE;
         self.settings_cache.history_epoch += 1;
         self.settings_cache.focus = None;
+        self.settings_cache.onboarding = None;
+        self.shared.onboarding_active.store(false, Ordering::SeqCst);
         self.settings_cache.refresh();
         self.settings_open = false;
     }
@@ -82,6 +92,7 @@ impl MumblApp {
             });
         });
         self.poll_copy(ctx);
+        self.poll_history_rewrite(ctx);
         let style = ui.style_mut();
         apply_settings_style(style);
         style
@@ -100,6 +111,11 @@ impl MumblApp {
         ui.painter().rect_filled(ui.max_rect(), 0., theme::WINDOW);
         self.settings_cache
             .update(ctx, &self.shared, self.settings_page);
+        if self.settings_page == SettingsPage::Setup {
+            // The onboarding takes the whole window: no sidebar or header.
+            self.settings_onboarding(ui, phase);
+            return;
+        }
         let page = self.settings_page;
         let comparing = page == SettingsPage::AllModels;
         if comparing {
@@ -212,6 +228,7 @@ impl MumblApp {
                         SettingsPage::Transforms => self.settings_transforms(ui),
                         SettingsPage::History => self.settings_history(ui),
                         SettingsPage::Diagnostics => self.settings_diagnostics(ui, phase),
+                        SettingsPage::Setup => {}
                     }
                     ui.add_space(20.);
                 });
@@ -255,7 +272,7 @@ impl MumblApp {
                 SettingsPage::Output => Icon::Text,
                 SettingsPage::Transforms => Icon::Sparkle,
                 SettingsPage::History => Icon::History,
-                SettingsPage::Diagnostics => Icon::Pulse,
+                SettingsPage::Diagnostics | SettingsPage::Setup => Icon::Pulse,
             };
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::hover());
             let id = ui.make_persistent_id(("nav", page));

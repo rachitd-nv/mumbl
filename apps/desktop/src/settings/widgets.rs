@@ -215,14 +215,7 @@ pub(crate) fn text_field(
 
 /// A text-only secondary action such as Remove; quiet until hovered.
 pub(crate) fn subtle_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let response = ui.add(
-        egui::Button::new(muted(text).size(13.5))
-            .fill(egui::Color32::TRANSPARENT)
-            .stroke(egui::Stroke::NONE)
-            .min_size(egui::vec2(0.0, 30.0)),
-    );
-    focus_ring(ui, &response, 6);
-    response
+    button(ui, text, ButtonKind::Subtle, ui.is_enabled(), false)
 }
 
 /// A small tinted pill with fixed size; safe inside any layout.
@@ -415,7 +408,7 @@ pub(super) fn icon_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::R
         .on_hover_text(egui::RichText::new(tooltip).size(12.).color(theme::TEXT))
 }
 
-pub(super) fn value_button(
+pub(crate) fn value_button(
     ui: &mut egui::Ui,
     label: &str,
     text: &str,
@@ -460,36 +453,146 @@ pub(super) fn value_button(
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-pub(crate) fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
-    let fill = if enabled {
-        theme::ACCENT
-    } else {
-        theme::ACCENT.gamma_multiply(0.35)
+#[derive(Clone, Copy, PartialEq)]
+enum ButtonKind {
+    /// Accent-filled; the page's main action.
+    Primary,
+    /// A filled secondary action.
+    Quiet,
+    /// Text only until hovered, such as Remove.
+    Subtle,
+}
+
+/// Every Settings button: eases its colours on hover over 0.15 s and presses
+/// in to 97% while held. egui lays the button out and draws its text, so
+/// sizes match its own buttons; the frame is painted underneath. `enter`
+/// adds a return key, for buttons Enter also triggers.
+fn button(
+    ui: &mut egui::Ui,
+    text: &str,
+    kind: ButtonKind,
+    enabled: bool,
+    enter: bool,
+) -> egui::Response {
+    const KEY: f32 = 18.0;
+    let enabled = enabled && ui.is_enabled();
+    let visuals = ui.visuals().widgets.clone();
+    let ctx = ui.ctx().clone();
+    // The hover and press from last frame drive this frame's colours.
+    let id = ui.next_auto_id();
+    let last = ctx.read_response(id);
+    let hovered = enabled && last.as_ref().is_some_and(|r| r.hovered());
+    let held = enabled && last.as_ref().is_some_and(|r| r.is_pointer_button_down_on());
+    let hover = ctx.animate_bool_with_time(id.with("hover"), hovered, 0.15);
+    let press = ctx.animate_bool_with_time(id.with("press"), held, 0.1);
+    let (height, radius, color) = match kind {
+        ButtonKind::Primary => (34.0, 8.0, theme::ACCENT_INK),
+        ButtonKind::Quiet => (34.0, 8.0, visuals.inactive.fg_stroke.color),
+        ButtonKind::Subtle => (30.0, 6.0, theme::MUTED.lerp_to_gamma(theme::TEXT, hover)),
     };
-    let response = ui.add_enabled(
-        enabled,
-        egui::Button::new(
-            egui::RichText::new(text)
-                .color(theme::ACCENT_INK)
-                .family(crate::fonts::semibold()),
-        )
-        .fill(fill)
-        .stroke(egui::Stroke::NONE)
-        .corner_radius(egui::CornerRadius::same(8))
-        .min_size(egui::vec2(0.0, 34.0)),
+    let mut label = egui::RichText::new(text).color(color);
+    match kind {
+        ButtonKind::Primary => label = label.family(crate::fonts::semibold()),
+        ButtonKind::Subtle => label = label.size(13.5),
+        ButtonKind::Quiet => {}
+    }
+    let key = id.with("enter");
+    let atoms: egui::Atoms = if enter {
+        egui::IntoAtoms::into_atoms((label, egui::Atom::custom(key, egui::vec2(KEY, KEY))))
+    } else {
+        egui::IntoAtoms::into_atoms(label)
+    };
+    let frame = ui.painter().add(egui::Shape::Noop);
+    // egui's padding allows for the frame's stroke width; quiet buttons keep
+    // theirs, invisibly, so they stay as wide as before.
+    let width = match kind {
+        ButtonKind::Quiet => visuals.inactive.bg_stroke.width,
+        _ => 0.0,
+    };
+    let button = egui::Button::new(atoms)
+        .fill(egui::Color32::TRANSPARENT)
+        .stroke(egui::Stroke::new(width, egui::Color32::TRANSPARENT))
+        .min_size(egui::vec2(0.0, height));
+    // `atom_ui` reports where the return key goes; enter buttons are never
+    // disabled, and `add_enabled` keeps `id` for enabled buttons.
+    let (response, cap) = if enter {
+        let laid_out = button.atom_ui(ui);
+        let cap = laid_out.rect(key);
+        (laid_out.response, cap)
+    } else {
+        (ui.add_enabled(enabled, button), None)
+    };
+    let rect = egui::Rect::from_center_size(
+        response.rect.center(),
+        response.rect.size() * (1.0 - 0.03 * press),
     );
-    focus_ring(ui, &response, 6);
-    response
+    let (fill, stroke) = match kind {
+        ButtonKind::Primary if !enabled => (theme::ACCENT.gamma_multiply(0.35), egui::Stroke::NONE),
+        ButtonKind::Primary => (
+            theme::ACCENT.lerp_to_gamma(theme::ACCENT_TEXT, 0.14 * hover),
+            egui::Stroke::NONE,
+        ),
+        ButtonKind::Quiet => (
+            visuals
+                .inactive
+                .weak_bg_fill
+                .lerp_to_gamma(visuals.hovered.weak_bg_fill, hover),
+            egui::Stroke::new(
+                1.0,
+                visuals
+                    .inactive
+                    .bg_stroke
+                    .color
+                    .lerp_to_gamma(visuals.hovered.bg_stroke.color, hover),
+            ),
+        ),
+        ButtonKind::Subtle => (
+            visuals.hovered.weak_bg_fill.gamma_multiply(hover),
+            egui::Stroke::NONE,
+        ),
+    };
+    let mut shape =
+        egui::epaint::RectShape::new(rect, radius, fill, stroke, egui::StrokeKind::Inside);
+    if !enabled && ui.is_enabled() {
+        // Fade like the disabled text egui draws over it.
+        let alpha = ui.visuals().disabled_alpha();
+        shape.fill = shape.fill.gamma_multiply(alpha);
+        shape.stroke.color = shape.stroke.color.gamma_multiply(alpha);
+    }
+    ui.painter().set(frame, shape);
+    if let Some(cap) = cap {
+        // A small return key: a rounded cap with a painted ↵.
+        let painter = ui.painter();
+        painter.rect_filled(cap, 5.0, egui::Color32::WHITE.gamma_multiply(0.16));
+        let line = egui::Stroke::new(1.3, color.gamma_multiply(0.9));
+        let c = cap.center();
+        let top = c + egui::vec2(3.5, -3.5);
+        let corner = c + egui::vec2(3.5, 2.0);
+        let tip = c + egui::vec2(-3.5, 2.0);
+        painter.line_segment([top, corner], line);
+        painter.line_segment([corner, tip], line);
+        painter.line_segment([tip, tip + egui::vec2(2.4, -2.4)], line);
+        painter.line_segment([tip, tip + egui::vec2(2.4, 2.4)], line);
+    }
+    focus_ring(ui, &response, radius as u8);
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+pub(crate) fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
+    button(ui, text, ButtonKind::Primary, enabled, false)
+}
+
+/// A primary button that Enter also triggers; it shows a return key.
+pub(crate) fn enter_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    button(ui, text, ButtonKind::Primary, true, true)
 }
 
 pub(crate) fn quiet_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let response = ui.add(
-        egui::Button::new(text)
-            .min_size(egui::vec2(0.0, 34.0))
-            .corner_radius(egui::CornerRadius::same(8)),
-    );
-    focus_ring(ui, &response, 6);
-    response
+    button(ui, text, ButtonKind::Quiet, true, false)
 }
 
 /// A painted check mark or exclamation mark; the default font has neither glyph.

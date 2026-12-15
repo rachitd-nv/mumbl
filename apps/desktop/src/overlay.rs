@@ -49,11 +49,18 @@ pub(crate) struct MumblApp {
     pub(crate) replacement_whole_word: bool,
     pub(crate) profile_app: String,
     pub(crate) profile_style: mumbl_core::AppStyle,
+    /// Sample text and style for the Output page's cleanup preview.
+    pub(crate) try_input: String,
+    pub(crate) try_style: mumbl_core::AppStyle,
     pub(crate) history_query: String,
     /// Entries shown before "Show older".
     pub(crate) history_limit: usize,
     /// Clear asks for a second click within a few seconds.
     pub(crate) history_clear_armed: Option<(Instant, u64)>,
+    pub(crate) history_rewrite_job: Option<crate::transforms::HistoryRewriteJob>,
+    /// Completed History rewrite waiting for an active Settings copy slot to finish.
+    pub(crate) pending_history_rewrite: Option<(i64, u64, String)>,
+    pub(crate) ollama_model_query: String,
     pub(crate) settings_open: bool,
     pub(crate) hover_left_at: Option<Instant>,
     pub(crate) hover_expanded: bool,
@@ -319,8 +326,30 @@ impl OverlayMode {
     }
 }
 
+/// Caps back-to-back frames at about 60 a second. Vsync is off (see
+/// `main`), so without this a running animation would redraw as fast as the
+/// GPU allows; idle frames are never delayed.
+// shortcut: assumes a 60 Hz display; read the monitor's refresh rate if
+// faster displays need more.
+fn pace_frame() {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+    const FRAME: Duration = Duration::from_micros(16_667);
+    thread_local!(static LAST: Cell<Option<Instant>> = const { Cell::new(None) });
+    LAST.with(|last| {
+        if let Some(previous) = last.get() {
+            let elapsed = previous.elapsed();
+            if elapsed < FRAME {
+                std::thread::sleep(FRAME - elapsed);
+            }
+        }
+        last.set(Some(Instant::now()));
+    });
+}
+
 impl eframe::App for MumblApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        pace_frame();
         let ctx = ui.ctx().clone();
         if self
             .shared
@@ -328,6 +357,15 @@ impl eframe::App for MumblApp {
             .swap(false, Ordering::SeqCst)
         {
             self.open_settings(&ctx);
+            if self
+                .shared
+                .show_setup_requested
+                .swap(false, Ordering::SeqCst)
+            {
+                self.navigate(SettingsPage::Setup);
+                // `mumblctl setup` always starts the onboarding from the top.
+                self.settings_cache.onboarding = None;
+            }
         }
         if self.mouse_recording
             && ctx.input(|input| input.pointer.button_released(egui::PointerButton::Primary))
@@ -431,8 +469,16 @@ impl eframe::App for MumblApp {
             self.set_overlay_mode(&ctx, mode);
         }
         self.enforce_window_size(ui);
-        self.overlay_ui(ui, wave_progress);
-        self.transform_menu_ui(&ctx);
+        if self.shared.onboarding_active.load(Ordering::SeqCst) {
+            // The onboarding draws its own dash; the real one appears once it
+            // is done. Leave only a 1-pixel input region so clicks pass through.
+            if let Some(shape) = &mut self.input_shape {
+                shape.apply(egui::Rect::ZERO, ctx.pixels_per_point());
+            }
+        } else {
+            self.overlay_ui(ui, wave_progress);
+            self.transform_menu_ui(&ctx);
+        }
         self.scratchpad_ui(&ctx);
         if !self.settings_open {
             return;
@@ -460,6 +506,7 @@ impl eframe::App for MumblApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.scratchpad_job = None;
+        self.history_rewrite_job = None;
         self.shared.cancel();
     }
 
@@ -495,13 +542,12 @@ impl MumblApp {
             self.open_settings(ui.ctx());
         }
         if response.hovered()
-            && ui.input(|input| input.pointer.button_pressed(egui::PointerButton::Primary))
             && !matches!(
                 self.overlay_mode,
                 OverlayMode::Processing | OverlayMode::Notice
             )
         {
-            self.start_mouse_recording();
+            self.handle_mic_press(ui);
         }
         let painter = ui.painter();
         match self.overlay_mode {
@@ -752,131 +798,17 @@ impl MumblApp {
         // A recording started from hover fades in over its microphone instead
         // of immediately placing the opaque idle dash across the icon.
         let opacity = 1.0 - self.recording_hover_origin(t) * (1.0 - t);
-        // The ribbon is the only recording indicator: no record dot, so red
-        // never competes with the ribbon and the pill can hug the content.
-        let margin = 12.0;
-        // Full-size band spans the pill between the margins; it grows out of
-        // the 36-point idle dash, staying centred throughout.
-        let full_width = (pill.width() - 2.0 * margin).max(36.0);
-        let band_width = emath::lerp(36.0..=full_width, t);
-        let left = rect.center().x - band_width / 2.0;
-        let center_y = rect.center().y;
-        // Maximum half-thickness: loud speech reaches a little under half the
-        // pill's height. Any more and the ribbon stops being a ribbon and
-        // becomes a slab with wavy edges.
-        let amplitude = (pill.height() * 0.22).max(2.5) * t;
-        // Both ends taper to a point over this distance; before that the
-        // ribbon holds at least its minimum thickness, so it reads as an
-        // envelope with two matching ends rather than a comet. The taper
-        // lengthens as the ribbon thickens so loud frames end in a lens, not
-        // a blunt cut.
-        let taper_length = 5.0 + 10.0 * energy;
-        let steps = (band_width / 0.75).ceil().max(8.0) as usize;
-        let phase = self.meter.phase();
-        // Builds the ribbon outline. `phase_offset` shifts the drift so a
-        // second layer moves out of step; `scale` thickens the whole shape.
-        let outline = |phase_offset: f32, scale: f32| {
-            let mut top = Vec::with_capacity(steps + 1);
-            let mut bottom = Vec::with_capacity(steps + 1);
-            for step in 0..=steps {
-                let u = step as f32 / steps as f32;
-                let x = left + u * band_width;
-                // Taper the entire cross-section to a point, but only over the last
-                // `taper_length` points at each end, measured in points rather than
-                // as a fraction so both ends are the same shape at any band width.
-                let end_distance = u.min(1.0 - u) * band_width;
-                let taper_progress = (end_distance / taper_length).clamp(0.0, 1.0);
-                let taper = taper_progress * taper_progress * (3.0 - 2.0 * taper_progress);
-                // Stationary organic profile: two slow waves of different pitch
-                // drifting in opposite directions, normalised to 0.15..=1. The
-                // deep range gives the ribbon real waists between two or three
-                // lobes, so a loud frame still has a silhouette instead of
-                // filling the pill edge to edge.
-                let tau = std::f32::consts::TAU;
-                let drift = phase + phase_offset;
-                let profile = 0.575
-                    + 0.283 * (u * tau * 1.5 + drift).sin()
-                    + 0.142 * (u * tau * 3.1 - drift * 1.5).sin();
-                // At silence the ribbon is a uniform 2.5 to 3.5 points thick and
-                // breathes as a whole; during the opening morph it starts at the
-                // idle dash's 5 points.
-                let breath = ((elapsed * 1.6).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
-                let silence_half = emath::lerp(1.25..=1.75, breath);
-                let base_half = emath::lerp(2.5..=silence_half, t);
-                let swell = energy * profile;
-                let half = (base_half + swell * amplitude) * taper * scale;
-                top.push(egui::pos2(x, center_y - half));
-                bottom.push(egui::pos2(x, center_y + half));
-            }
-            (top, bottom)
-        };
-
-        // A single solid ribbon, no outline or glow: at the real 40-60 px size a
-        // stroked edge and a bloom merge into a fuzzy blob, while a plain fill
-        // keeps its silhouette. The colour lerps from the idle dash grey to blue-violet.
-        let idle_color = egui::Color32::from_rgba_unmultiplied(196, 201, 210, 210);
-        // The ribbon brightens toward a pale periwinkle as you speak, so loudness
-        // shows as light as well as size.
-        let lit = crate::palette::BRAND.lerp_to_gamma(
-            crate::palette::BRAND_HIGHLIGHT,
-            (energy * 1.2).clamp(0.0, 1.0) * 0.6,
+        paint_ribbon(
+            painter,
+            rect,
+            pill,
+            energy,
+            elapsed,
+            t,
+            &self.meter,
+            opacity,
+            1.0,
         );
-        let fill_color = idle_color.lerp_to_gamma(lit, t);
-        // While the input clips, the tips of the ribbon warm to amber. The tint
-        // is strongest at the ends and fades to nothing at the centre, so the
-        // ribbon itself carries the warning instead of a second shape.
-        let clip_color = egui::Color32::from_rgb(255, 176, 46);
-        let clipping = self.meter.clipping();
-
-        let feather = 1.0 / painter.pixels_per_point();
-        let fill = |top: &[egui::Pos2], bottom: &[egui::Pos2], base_color: egui::Color32| {
-            let colors: Vec<egui::Color32> = (0..top.len())
-                .map(|index| {
-                    let color = if clipping {
-                        let u = index as f32 / steps as f32;
-                        let toward_tip = ((u - 0.5).abs() * 2.0).powi(2);
-                        base_color.lerp_to_gamma(clip_color, toward_tip * t)
-                    } else {
-                        base_color
-                    };
-                    color.gamma_multiply(opacity)
-                })
-                .collect();
-            egui::Shape::mesh(feathered_ribbon(top, bottom, &colors, feather))
-        };
-
-        // A translucent echo behind the ribbon, thicker and drifting out of
-        // step, only while there is voice. It gives the motion depth without a
-        // glow, and it vanishes at silence so the idle lens stays crisp.
-        let echo_alpha = (energy * 1.5).clamp(0.0, 1.0) * 0.3 * t;
-        if echo_alpha > 0.01 {
-            let (echo_top, echo_bottom) = outline(1.9, 1.45);
-            painter.add(fill(
-                &echo_top,
-                &echo_bottom,
-                fill_color.gamma_multiply(echo_alpha),
-            ));
-        }
-        let (top, bottom) = outline(0.0, 1.0);
-        painter.add(fill(&top, &bottom, fill_color));
-
-        // A 1 px inner highlight just below the top edge gives the ribbon a hint
-        // of depth without an outer bloom. Only once the pill is mostly open, so
-        // the idle dash stays flat.
-        let highlight_alpha = ((t - 0.6) * 2.5).clamp(0.0, 1.0) * 0.35;
-        if highlight_alpha > 0.0 {
-            let highlight: Vec<egui::Pos2> = top
-                .iter()
-                .map(|point| egui::pos2(point.x, point.y + 1.0))
-                .collect();
-            painter.add(egui::Shape::line(
-                highlight,
-                egui::Stroke::new(
-                    1.0,
-                    egui::Color32::WHITE.gamma_multiply(highlight_alpha * opacity),
-                ),
-            ));
-        }
     }
 
     /// Hairline inside the pill edge so the capsule reads on both dark
@@ -995,6 +927,150 @@ pub(crate) fn alert_shake(age: f32) -> f32 {
     3.5 * (t * std::f32::consts::TAU * 3.0).sin() * (1.0 - t).powi(2)
 }
 
+/// The recording ribbon, at any size: the overlay pill and the onboarding's
+/// hero dash draw the same shape from their own meters.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_ribbon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    pill: egui::Rect,
+    energy: f32,
+    elapsed: f32,
+    t: f32,
+    meter: &LevelMeter,
+    opacity: f32,
+    // How much a layer transform enlarges the ribbon. Its mesh is built by
+    // hand, so the edge feather and point spacing shrink to match and stay
+    // one device pixel when enlarged.
+    zoom: f32,
+) {
+    // The ribbon is the only recording indicator: no record dot, so red
+    // never competes with the ribbon and the pill can hug the content.
+    let margin = 12.0;
+    // Full-size band spans the pill between the margins; it grows out of
+    // the 36-point idle dash, staying centred throughout.
+    let full_width = (pill.width() - 2.0 * margin).max(36.0);
+    let band_width = emath::lerp(36.0..=full_width, t);
+    let left = rect.center().x - band_width / 2.0;
+    let center_y = rect.center().y;
+    // Maximum half-thickness: loud speech reaches a little under half the
+    // pill's height. Any more and the ribbon stops being a ribbon and
+    // becomes a slab with wavy edges.
+    let amplitude = (pill.height() * 0.22).max(2.5) * t;
+    // Both ends taper to a point over this distance; before that the
+    // ribbon holds at least its minimum thickness, so it reads as an
+    // envelope with two matching ends rather than a comet. The taper
+    // lengthens as the ribbon thickens so loud frames end in a lens, not
+    // a blunt cut.
+    let taper_length = 5.0 + 10.0 * energy;
+    let steps = (band_width * zoom / 0.75).ceil().max(8.0) as usize;
+    let phase = meter.phase();
+    // Builds the ribbon outline. `phase_offset` shifts the drift so a
+    // second layer moves out of step; `scale` thickens the whole shape.
+    let outline = |phase_offset: f32, scale: f32| {
+        let mut top = Vec::with_capacity(steps + 1);
+        let mut bottom = Vec::with_capacity(steps + 1);
+        for step in 0..=steps {
+            let u = step as f32 / steps as f32;
+            let x = left + u * band_width;
+            // Taper the entire cross-section to a point, but only over the last
+            // `taper_length` points at each end, measured in points rather than
+            // as a fraction so both ends are the same shape at any band width.
+            let end_distance = u.min(1.0 - u) * band_width;
+            let taper_progress = (end_distance / taper_length).clamp(0.0, 1.0);
+            let taper = taper_progress * taper_progress * (3.0 - 2.0 * taper_progress);
+            // Stationary organic profile: two slow waves of different pitch
+            // drifting in opposite directions, normalised to 0.15..=1. The
+            // deep range gives the ribbon real waists between two or three
+            // lobes, so a loud frame still has a silhouette instead of
+            // filling the pill edge to edge.
+            let tau = std::f32::consts::TAU;
+            let drift = phase + phase_offset;
+            let profile = 0.575
+                + 0.283 * (u * tau * 1.5 + drift).sin()
+                + 0.142 * (u * tau * 3.1 - drift * 1.5).sin();
+            // At silence the ribbon is a uniform 2.5 to 3.5 points thick and
+            // breathes as a whole; during the opening morph it starts at the
+            // idle dash's 5 points.
+            let breath = ((elapsed * 1.6).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+            let silence_half = emath::lerp(1.25..=1.75, breath);
+            let base_half = emath::lerp(2.5..=silence_half, t);
+            let swell = energy * profile;
+            let half = (base_half + swell * amplitude) * taper * scale;
+            top.push(egui::pos2(x, center_y - half));
+            bottom.push(egui::pos2(x, center_y + half));
+        }
+        (top, bottom)
+    };
+
+    // A single solid ribbon, no outline or glow: at the real 40-60 px size a
+    // stroked edge and a bloom merge into a fuzzy blob, while a plain fill
+    // keeps its silhouette. The colour lerps from the idle dash grey to blue-violet.
+    let idle_color = egui::Color32::from_rgba_unmultiplied(196, 201, 210, 210);
+    // The ribbon brightens toward a pale periwinkle as you speak, so loudness
+    // shows as light as well as size.
+    let lit = crate::palette::BRAND.lerp_to_gamma(
+        crate::palette::BRAND_HIGHLIGHT,
+        (energy * 1.2).clamp(0.0, 1.0) * 0.6,
+    );
+    let fill_color = idle_color.lerp_to_gamma(lit, t);
+    // While the input clips, the tips of the ribbon warm to amber. The tint
+    // is strongest at the ends and fades to nothing at the centre, so the
+    // ribbon itself carries the warning instead of a second shape.
+    let clip_color = egui::Color32::from_rgb(255, 176, 46);
+    let clipping = meter.clipping();
+
+    let feather = 1.0 / (painter.pixels_per_point() * zoom);
+    let fill = |top: &[egui::Pos2], bottom: &[egui::Pos2], base_color: egui::Color32| {
+        let colors: Vec<egui::Color32> = (0..top.len())
+            .map(|index| {
+                let color = if clipping {
+                    let u = index as f32 / steps as f32;
+                    let toward_tip = ((u - 0.5).abs() * 2.0).powi(2);
+                    base_color.lerp_to_gamma(clip_color, toward_tip * t)
+                } else {
+                    base_color
+                };
+                color.gamma_multiply(opacity)
+            })
+            .collect();
+        egui::Shape::mesh(feathered_ribbon(top, bottom, &colors, feather))
+    };
+
+    // A translucent echo behind the ribbon, thicker and drifting out of
+    // step, only while there is voice. It gives the motion depth without a
+    // glow, and it vanishes at silence so the idle lens stays crisp.
+    let echo_alpha = (energy * 1.5).clamp(0.0, 1.0) * 0.3 * t;
+    if echo_alpha > 0.01 {
+        let (echo_top, echo_bottom) = outline(1.9, 1.45);
+        painter.add(fill(
+            &echo_top,
+            &echo_bottom,
+            fill_color.gamma_multiply(echo_alpha),
+        ));
+    }
+    let (top, bottom) = outline(0.0, 1.0);
+    painter.add(fill(&top, &bottom, fill_color));
+
+    // A 1 px inner highlight just below the top edge gives the ribbon a hint
+    // of depth without an outer bloom. Only once the pill is mostly open, so
+    // the idle dash stays flat.
+    let highlight_alpha = ((t - 0.6) * 2.5).clamp(0.0, 1.0) * 0.35;
+    if highlight_alpha > 0.0 {
+        let highlight: Vec<egui::Pos2> = top
+            .iter()
+            .map(|point| egui::pos2(point.x, point.y + 1.0 / zoom))
+            .collect();
+        painter.add(egui::Shape::line(
+            highlight,
+            egui::Stroke::new(
+                1.0 / zoom,
+                egui::Color32::WHITE.gamma_multiply(highlight_alpha * opacity),
+            ),
+        ));
+    }
+}
+
 /// A filled ribbon between `top` and `bottom` (same length, left to right)
 /// whose edges fade to transparent over `feather` points. egui anti-aliases
 /// the shapes it tessellates, but not a raw mesh, which otherwise shows
@@ -1049,6 +1125,115 @@ pub(crate) fn feathered_ribbon(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::App;
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+    #[test]
+    fn dash_click_and_hold_with_ui_release() {
+        const LISTENER_READY: &str = "MUMBL_TEST_DASH_LISTENER_READY";
+        if let Ok(ready) = std::env::var(LISTENER_READY) {
+            exercise_dash(ready.parse().unwrap());
+            return;
+        }
+
+        // Isolate session detection and the fake recorder from other tests.
+        let dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let capture = dir.path().join("parec");
+        fs::write(&capture, "#!/bin/sh\nexec /bin/sleep 5\n").unwrap();
+        fs::set_permissions(&capture, fs::Permissions::from_mode(0o700)).unwrap();
+        // On Wayland a working keyboard listener still leaves mouse release
+        // to the UI. X11 falls back to the UI when its listener is unavailable.
+        for (session, ready) in [("wayland", false), ("wayland", true), ("x11", false)] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "overlay::tests::dash_click_and_hold_with_ui_release",
+                ])
+                .env_clear()
+                .env("HOME", dir.path())
+                .env("PATH", dir.path())
+                .env("XDG_RUNTIME_DIR", dir.path())
+                .env("XDG_SESSION_TYPE", session)
+                .env(LISTENER_READY, ready.to_string())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{session} (listener ready = {ready})\n{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+    }
+
+    fn exercise_dash(listener_ready: bool) {
+        let shared = Arc::new(Shared::new());
+        shared
+            .push_to_talk_ready
+            .store(listener_ready, Ordering::SeqCst);
+        let mut app = MumblApp::new(shared.clone(), None, None);
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut draw = |app: &mut MumblApp, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    OVERLAY_WINDOW_SIZE.into(),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| app.ui(ui, &mut frame))
+                .drop_without_applying_deltas();
+        };
+        let pos = egui::pos2(98.0, 67.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(&mut app, vec![egui::Event::PointerMoved(pos)]);
+        let before_click = lock(&shared.machine).id();
+        draw(&mut app, vec![button(true), button(false)]);
+        assert_eq!(
+            lock(&shared.machine).id(),
+            before_click,
+            "quick click started a session"
+        );
+        for _ in 0..2 {
+            draw(&mut app, vec![]);
+        }
+        assert_eq!(lock(&shared.machine).phase(), SessionPhase::Idle);
+        assert!(!app.mouse_recording);
+        assert!(!shared.mouse_release_pending.load(Ordering::SeqCst));
+        assert!(lock(&shared.recorder).is_none());
+
+        draw(&mut app, vec![button(true)]);
+        assert!(app.mouse_recording);
+        assert!(!shared.mouse_release_pending.load(Ordering::SeqCst));
+        draw(&mut app, vec![]);
+        assert_eq!(lock(&shared.machine).phase(), SessionPhase::Recording);
+        assert!(lock(&shared.recorder).is_some());
+        assert!(
+            lock(&shared.error).is_none(),
+            "held button retriggered recording"
+        );
+        draw(&mut app, vec![button(false)]);
+        assert!(!app.mouse_recording);
+        assert!(lock(&shared.recorder).is_none());
+        // The silent fake recording is discarded asynchronously after stop.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while lock(&shared.machine).phase() == SessionPhase::Finalizing {
+            assert!(Instant::now() < deadline, "recorder did not stop");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(lock(&shared.machine).phase(), SessionPhase::Idle);
+    }
 
     #[test]
     fn processing_dots_rise_in_turn_then_rest() {

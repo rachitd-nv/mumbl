@@ -1,4 +1,5 @@
 mod control;
+mod diff;
 mod fonts;
 mod history;
 mod hover;
@@ -17,11 +18,22 @@ use crate::session::Shared;
 use crate::settings::{SettingsCache, SettingsPage};
 use anyhow::Result;
 use eframe::egui;
-use std::{fs, sync::Arc, thread};
+use std::{
+    fs,
+    sync::{Arc, atomic::Ordering},
+    thread,
+};
 
 fn main() -> Result<()> {
     let socket = mumbl_platform::socket_path()?;
     let shared = Arc::new(Shared::new());
+    {
+        let config = session::lock(&shared.config);
+        if !config.setup_done && !config.has_dictated {
+            shared.show_setup_requested.store(true, Ordering::SeqCst);
+            shared.show_settings_requested.store(true, Ordering::SeqCst);
+        }
+    }
     start_control_server(shared.clone(), &socket)?;
     let monitor = mumbl_platform::active_monitor();
     // On Wayland the compositor decides where a top-level window goes and
@@ -54,6 +66,13 @@ fn main() -> Result<()> {
             .with_active(false)
             .with_window_type(egui::X11WindowType::Dock)
             .with_always_on_top(),
+        // Settings draws inside the overlay's frame, so with vsync each of the
+        // two windows waits for its own vblank and both drop to half the
+        // refresh rate. Frames are paced in `overlay::pace_frame` instead.
+        glow_options: eframe::egui_glow::GlowConfiguration {
+            vsync: false,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let result = eframe::run_native(
@@ -96,9 +115,14 @@ impl MumblApp {
             replacement_whole_word: true,
             profile_app: String::new(),
             profile_style: mumbl_core::AppStyle::Chat,
+            try_input: String::new(),
+            try_style: mumbl_core::AppStyle::Prose,
             history_query: String::new(),
             history_limit: overlay::HISTORY_PAGE,
             history_clear_armed: None,
+            history_rewrite_job: None,
+            pending_history_rewrite: None,
+            ollama_model_query: String::new(),
             settings_open: false,
             hover_left_at: None,
             hover_expanded: false,

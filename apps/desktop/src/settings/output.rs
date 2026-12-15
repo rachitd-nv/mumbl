@@ -62,6 +62,15 @@ impl MumblApp {
                     &mut options.spoken_commands,
                 );
                 rule(ui);
+                ui.add_enabled_ui(options.spoken_commands, |ui| {
+                    changed |= switch_row(
+                        ui,
+                        "Spoken clipboard splice",
+                        "Say “my clipboard” to insert clipboard text in quotes (saved to History if enabled and sent to local Ollama if transforms run). Say “literal my clipboard” to keep the words. Off by default.",
+                        &mut options.spoken_clipboard_splice,
+                    );
+                });
+                rule(ui);
                 changed |= switch_row(
                     ui,
                     "Self-corrections",
@@ -141,8 +150,81 @@ impl MumblApp {
         section(ui, "App styles");
         card(ui, |ui| self.app_styles(ui));
         ui.add_space(24.);
+        section(ui, "Dictation signature");
+        card(ui, |ui| {
+            ui.label(
+                muted(
+                    "Optional short note appended to dictated text. Leave blank for none. Skipped in terminals and Raw apps.",
+                )
+                .size(12.),
+            );
+            let mut signature = lock(&self.shared.config).dictation_signature.clone();
+            let before = signature.clone();
+            text_field(
+                ui,
+                &mut signature,
+                "e.g. — Dictated with Mumbl",
+                ui.available_width(),
+            );
+            if signature != before {
+                self.edit_config(|c| c.dictation_signature = signature);
+            }
+        });
+        ui.add_space(24.);
         section(ui, "Phrase replacements");
         card(ui, |ui| self.phrase_rules(ui));
+        ui.add_space(24.);
+        section(ui, "Try it");
+        card(ui, |ui| self.try_cleanup(ui));
+    }
+
+    /// Previews cleanup and replacements locally; never transforms, saves or copies.
+    fn try_cleanup(&mut self, ui: &mut Ui) {
+        ui.label(
+            muted("Type a sentence the way you would say it, such as “um see you tuesday I mean wednesday”, to preview a new dictation.")
+                .size(12.),
+        );
+        let compact = ui.available_width() < 390.;
+        let hint = "Sample sentence";
+        if compact {
+            text_field(ui, &mut self.try_input, hint, ui.available_width());
+        }
+        ui.horizontal(|ui| {
+            if !compact {
+                text_field(ui, &mut self.try_input, hint, ui.available_width() - 96.);
+            }
+            let response = value_button(ui, "Preview style", self.try_style.label(), Icon::Down);
+            dictation::picker(
+                &response,
+                150.,
+                &mut self.try_style,
+                mumbl_core::AppStyle::ALL.map(|style| (style, style.label())),
+            );
+        });
+        if self.try_input.trim().is_empty() {
+            return;
+        }
+        let (preview, transforms) = {
+            let config = lock(&self.shared.config);
+            (
+                cleanup_preview(&config, self.try_style, &self.try_input),
+                config.transforms.enabled && config.transforms.auto_apply,
+            )
+        };
+        rule(ui);
+        let text = preview.trim_end_matches(['\n', '\r']);
+        if preview.is_empty() {
+            ui.label(muted("Nothing would be inserted.").size(13.));
+        } else if !text.is_empty() {
+            ui.label(egui::RichText::new(text).size(13.));
+        }
+        // A spoken "new line" is invisible as a trailing label line.
+        if text.len() != preview.len() {
+            ui.label(muted("Then a line break.").size(12.));
+        }
+        if transforms {
+            ui.label(muted("Transforms then rewrite this before it is inserted.").size(12.));
+        }
     }
 
     fn app_styles(&mut self, ui: &mut Ui) {
@@ -279,4 +361,17 @@ impl MumblApp {
             }
         }
     }
+}
+
+/// The text a dictation of `input` would insert into an app with `style`.
+pub(super) fn cleanup_preview(
+    config: &mumbl_core::UserConfig,
+    style: mumbl_core::AppStyle,
+    input: &str,
+) -> String {
+    style.finish(mumbl_core::clean_text_with_options(
+        input,
+        &config.replacements,
+        &style.options(&config.text_cleanup),
+    ))
 }

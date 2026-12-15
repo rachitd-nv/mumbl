@@ -1,3 +1,4 @@
+use super::onboarding::{Act, JOBS, Onboarding, SMOOTH, Score};
 use super::*;
 use crate::session::Shared;
 use std::sync::Arc;
@@ -326,6 +327,19 @@ fn render_settings() {
             }
         }
     }
+    for (name, prepare) in onboarding_frames() {
+        let mut app = fixture(SettingsPage::Setup, "Studio microphone");
+        prepare(&mut app);
+        capture(&mut app, name, WINDOW, SessionPhase::Idle);
+    }
+    let mut app = fixture(SettingsPage::Setup, "Studio microphone");
+    replying(&mut app);
+    capture(
+        &mut app,
+        "Onboarding recording",
+        WINDOW,
+        SessionPhase::Recording,
+    );
     let mut models = fixture(SettingsPage::AllModels, "Studio microphone");
     for (name, bytes) in [
         ("tiny.en", 77_704_715),
@@ -404,6 +418,7 @@ fn render_settings() {
 
     for size in [MIN, DEFAULT] {
         let mut app = fixture(SettingsPage::Output, "Studio");
+        app.try_input = "um see you tuesday I mean wednesday comma new line thanks".into();
         let (ctx, mut rendered) = render_frame(&mut app, size, SessionPhase::Idle);
         rendered.append(draw(
             &mut app,
@@ -781,6 +796,14 @@ fn failed_opt_out_still_clears_history_and_stops_saving() {
     assert!(!lock(&app.shared.config).keep_history);
     assert!(lock(&app.shared.error).is_some());
     assert!(lock(&app.shared.history).is_empty());
+    // Turning off Keep transcripts also drops the in-memory copy-last source.
+    assert!(
+        app.shared
+            .last_text()
+            .unwrap_err()
+            .to_string()
+            .contains("no transcript")
+    );
     app.shared.remember(&transcript, None, true);
     assert!(lock(&app.shared.history)[0].memory_only);
     assert!(!path.exists() && !path.with_extension("jsonl.tmp").exists());
@@ -1145,6 +1168,164 @@ fn arrow_keys_stay_in_the_picker_and_end_reaches_the_last_language() {
 }
 
 #[test]
+fn ollama_model_picker_filters_discovered_models_and_supports_manual_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let mut app = fixture(SettingsPage::Transforms, "Studio");
+    Arc::get_mut(&mut app.shared).unwrap().config_path = path.clone();
+    app.settings_cache
+        .seed_ollama(crate::transforms::OllamaDiscovery::Available(vec![
+            crate::transforms::LocalOllamaModel {
+                name: "llama3.2:latest".into(),
+                size_bytes: Some(2_000_000_000),
+            },
+            crate::transforms::LocalOllamaModel {
+                name: "qwen2.5:7b".into(),
+                size_bytes: Some(4_700_000_000),
+            },
+        ]));
+
+    let (ctx, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
+    label(&out, "2 local models available on 127.0.0.1:11434.");
+    let opened = click(&mut app, &ctx, label(&out, "Choose model").center());
+    label(&opened, "qwen2.5:7b  ·  4.7 GB");
+    label(&opened, "llama3.2:latest  ·  2.0 GB");
+
+    // Filtering hides non-matching entries and clicking selects the match.
+    let filtered = input(&mut app, &ctx, vec![egui::Event::Text("qwen".into())]);
+    label(&filtered, "qwen2.5:7b  ·  4.7 GB");
+    assert!(!labels(&filtered).any(|(s, _)| s.contains("llama3.2")));
+    click(
+        &mut app,
+        &ctx,
+        label(&filtered, "qwen2.5:7b  ·  4.7 GB").center(),
+    );
+    assert_eq!(lock(&app.shared.config).transforms.model, "qwen2.5:7b");
+
+    // Typing an unlisted name offers a manual fallback.
+    let after = input(&mut app, &ctx, vec![]);
+    click(&mut app, &ctx, label(&after, "qwen2.5:7b").center());
+    let custom = input(&mut app, &ctx, vec![egui::Event::Text("mistral:7b".into())]);
+    click(
+        &mut app,
+        &ctx,
+        label(&custom, "Use \"mistral:7b\"").center(),
+    );
+    assert_eq!(lock(&app.shared.config).transforms.model, "mistral:7b");
+
+    // Configurable timeout picker saves the chosen timeout.
+    let after_model = input(&mut app, &ctx, vec![]);
+    let timeouts = click(&mut app, &ctx, label(&after_model, "90 s").center());
+    click(&mut app, &ctx, label(&timeouts, "30 s").center());
+    assert_eq!(lock(&app.shared.config).transforms.timeout_secs, 30);
+    let saved: UserConfig = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(saved.transforms.model, "mistral:7b");
+    assert_eq!(saved.transforms.timeout_secs, 30);
+}
+
+#[test]
+fn history_diff_expands_side_by_side_and_copy_rewritten_never_mutates_history() {
+    let mut app = fixture(SettingsPage::History, "Studio");
+    populate(&app, 2);
+    let before_entries = lock(&app.shared.history).clone();
+    let before_rev = app.shared.history_revision.load(Ordering::SeqCst);
+
+    // Wide/default window shows Raw and Final side by side.
+    let (ctx, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
+    let expanded = click(&mut app, &ctx, label(&out, "Compare raw & final").center());
+    let raw_head = label(&expanded, "Raw");
+    let final_head = label(&expanded, "Final");
+    assert!(raw_head.right() < final_head.left());
+    assert!((raw_head.top() - final_head.top()).abs() < 2.0);
+    for (text, r) in labels(&expanded) {
+        assert!(
+            r.right() <= DEFAULT[0] as f32 + 0.5 && r.left() >= 0.,
+            "History diff overflow {text:?}: {r:?}"
+        );
+    }
+
+    // Narrow width stacks Raw above Final without overflow.
+    let narrow_size = [MIN[0], 640];
+    let mut narrow = draw(&mut app, &ctx, narrow_size, SessionPhase::Idle, vec![]);
+    narrow.textures_delta.clear();
+    let raw_narrow = label(&narrow, "Raw");
+    let final_narrow = label(&narrow, "Final");
+    assert!(raw_narrow.bottom() < final_narrow.top());
+    for (text, r) in labels(&narrow) {
+        assert!(
+            r.right() <= narrow_size[0] as f32 + 0.5 && r.left() >= 0.,
+            "Narrow History diff overflow {text:?}: {r:?}"
+        );
+    }
+
+    // Rewriting an entry by style produces styled output without mutating History.
+    let mut config = lock(&app.shared.config).clone();
+    config.replacements.push(mumbl_core::Replacement {
+        from: "microphone".into(),
+        to: "mic".into(),
+        whole_word: true,
+    });
+    let entry = before_entries.last().unwrap();
+    let chat = history::rewrite_history_by_style(entry, &config, mumbl_core::AppStyle::Chat);
+    assert!(chat.contains("mic"), "{chat}");
+    assert!(!chat.ends_with('.'), "{chat}");
+    let raw_style = history::rewrite_history_by_style(entry, &config, mumbl_core::AppStyle::Raw);
+    assert!(raw_style.starts_with("the "), "{raw_style}");
+    assert_eq!(*lock(&app.shared.history), before_entries);
+    assert_eq!(
+        app.shared.history_revision.load(Ordering::SeqCst),
+        before_rev
+    );
+
+    // A stale History rewrite that completes after epoch changes is discarded without copying.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stale_epoch = app.settings_cache.history_epoch;
+    app.history_rewrite_job = Some(crate::transforms::HistoryRewriteJob {
+        at: entry.at,
+        epoch: stale_epoch,
+        receiver: rx,
+        cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+    app.settings_cache.history_epoch += 1;
+    tx.send(Ok("stale secret".into())).unwrap();
+    app.poll_history_rewrite(&ctx);
+    assert!(app.history_rewrite_job.is_none());
+    assert!(app.settings_cache.pending_copy.is_none());
+    assert!(app.settings_cache.last_copy.is_none());
+}
+
+#[test]
+fn clipboard_splice_revokes_on_unwritable_config_and_signature_persists() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let mut app = fixture(SettingsPage::Output, "Studio");
+    Arc::get_mut(&mut app.shared).unwrap().config_path = path.clone();
+
+    app.shared
+        .update_config(|c| {
+            c.text_cleanup.spoken_clipboard_splice = true;
+            c.dictation_signature = "— Dictated".into();
+        })
+        .unwrap();
+    let saved: UserConfig = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(saved.text_cleanup.spoken_clipboard_splice);
+    assert_eq!(saved.dictation_signature, "— Dictated");
+
+    // Revoking spoken_clipboard_splice still takes effect in memory if saving fails.
+    Arc::get_mut(&mut app.shared).unwrap().config_path = dir.path().to_owned();
+    assert!(
+        app.shared
+            .update_config(|c| c.text_cleanup.spoken_clipboard_splice = false)
+            .is_err()
+    );
+    assert!(
+        !lock(&app.shared.config)
+            .text_cleanup
+            .spoken_clipboard_splice
+    );
+}
+
+#[test]
 fn a_competing_native_cut_preserves_the_editor_and_clipboard() {
     let mut app = fixture(SettingsPage::History, "Studio");
     populate(&app, 3);
@@ -1190,4 +1371,314 @@ fn a_keyboard_unavailable_wayland_session_keeps_manual_recovery_visible() {
     label(&out, "Install wl-copy and wtype, or copy from History.");
     label(&out, "Open History");
     label(&out, "Keyboard unavailable");
+}
+
+const WINDOW: [u32; 2] = [1280, 800];
+
+/// An onboarding that never opens the microphone or starts a download.
+fn onboarding(app: &mut MumblApp) -> &mut Onboarding {
+    let mut ob = Onboarding::new();
+    ob.listen = false;
+    // Snapshots use a fixed clock: 5:52 pm.
+    ob.clock_start = 17. * 60. + 52.;
+    app.settings_cache.onboarding.insert(ob)
+}
+
+fn take(app: &MumblApp, text: &str) {
+    lock(&app.shared.history).push(crate::history::HistoryEntry {
+        at: 1_735_732_800_000,
+        text: text.into(),
+        raw: String::new(),
+        app: None,
+        memory_only: true,
+    });
+    app.shared.history_revision.fetch_add(1, Ordering::SeqCst);
+}
+
+fn score(secs: f32, wpm: f32, errors: usize) -> Option<Score> {
+    Some(Score { secs, wpm, errors })
+}
+
+/// The onboarding settled on job `index`, the jobs before it done.
+fn at_job(app: &mut MumblApp, index: usize) -> &mut Onboarding {
+    let ob = onboarding(app);
+    ob.act = Act::Job(index);
+    ob.act_since = -5.;
+    ob.started = -60.;
+    for (done, job) in JOBS.iter().enumerate().take(index) {
+        ob.scores[done] = score(11.2, 49., 2);
+        ob.texts[done] = Some(job.line.into());
+    }
+    ob
+}
+
+fn replying(app: &mut MumblApp) {
+    at_job(app, 1);
+}
+
+type Prepare = fn(&mut MumblApp);
+
+fn onboarding_frames() -> [(&'static str, Prepare); 14] {
+    [
+        ("Onboarding wake", |app| {
+            app.settings_cache
+                .fixture_models()
+                .sizes
+                .insert(mumbl_asr::DEFAULT_MODEL.into(), None);
+            // A pending target keeps the onboarding from starting a real download.
+            app.settings_cache.target = Some(mumbl_asr::DEFAULT_MODEL);
+            onboarding(app);
+        }),
+        ("Onboarding heard", |app| {
+            let ob = onboarding(app);
+            ob.heard = 2.;
+            ob.heard_at = Some(-0.3);
+            ob.morph = 1.;
+        }),
+        ("Onboarding commit", |app| {
+            let ob = at_job(app, 0);
+            ob.typed = "Fix the crash whne the mic".into();
+            ob.typing_started = Some(-4.);
+        }),
+        ("Onboarding reply", replying),
+        ("Onboarding committed", |app| {
+            let ob = at_job(app, 0);
+            ob.typed = JOBS[0].line.into();
+            ob.texts[0] = Some(JOBS[0].line.into());
+            ob.scores[0] = score(11.2, 49., 0);
+            ob.done_at = Some(-0.6);
+        }),
+        // Half a second into submitting: the check is drawing.
+        ("Onboarding replied", |app| {
+            let ob = at_job(app, 1);
+            ob.take = Some((JOBS[1].line.into(), -3.));
+            ob.texts[1] = Some(JOBS[1].line.into());
+            ob.scores[1] = score(3.1, 168., 0);
+            ob.done_at = Some(0.);
+        }),
+        ("Onboarding missed", |app| {
+            let ob = at_job(app, 2);
+            ob.take = Some((
+                "The crash fix is merged and the build is grain. See you tomorrow.".into(),
+                -5.,
+            ));
+        }),
+        ("Onboarding mail", |app| {
+            at_job(app, 2);
+        }),
+        // The page drags a selection across its draft.
+        ("Onboarding polish selecting", |app| {
+            let ob = at_job(app, 3);
+            ob.act = Act::Polish;
+            ob.act_since = -0.65;
+        }),
+        // The draft selected, waiting for the shortcut.
+        ("Onboarding polish", |app| {
+            let ob = at_job(app, 3);
+            ob.act = Act::Polish;
+            ob.act_since = -10.;
+        }),
+        // Without a model, the example's fillers fade while the sentence
+        // closes up.
+        ("Onboarding polishing", |app| {
+            let ob = at_job(app, 3);
+            ob.act = Act::Polish;
+            ob.act_since = -10.;
+            ob.polished = Some((SMOOTH.into(), -0.15));
+        }),
+        ("Onboarding polished", |app| {
+            let ob = at_job(app, 3);
+            ob.act = Act::Polish;
+            ob.act_since = -10.;
+            ob.polished = Some((SMOOTH.into(), -10.));
+        }),
+        // Your own words, back from the local model.
+        // What a local model made of the draft.
+        ("Onboarding polished by a model", |app| {
+            let ob = at_job(app, 3);
+            ob.act = Act::Polish;
+            ob.act_since = -10.;
+            ob.polished = Some((
+                "I think we should merge the crash fix tonight and let the team know.".into(),
+                -10.,
+            ));
+        }),
+        ("Onboarding done", |app| {
+            let ob = at_job(app, 3);
+            ob.act = Act::Done;
+            ob.act_since = -10.;
+            ob.started = -130.;
+            ob.scores = [
+                score(11.2, 49., 2),
+                score(3.1, 168., 0),
+                score(2.8, 176., 0),
+            ];
+        }),
+    ]
+}
+
+#[test]
+fn onboarding_clears_the_desk() {
+    let mut app = fixture(SettingsPage::Setup, "Studio microphone");
+    onboarding(&mut app);
+    let ctx = egui::Context::default();
+    crate::fonts::install(&ctx);
+    let step = |app: &mut MumblApp, events| {
+        let mut out = draw(app, &ctx, WINDOW, SessionPhase::Idle, events);
+        out.textures_delta.clear();
+        out
+    };
+    let ob = |app: &MumblApp| app.settings_cache.onboarding.as_ref().unwrap().act;
+    // Text arrives over a couple of frames.
+    for _ in 0..3 {
+        step(&mut app, vec![]);
+    }
+    let out = step(&mut app, vec![]);
+    label(&out, "Three things left before you head out.");
+    // No sidebar during the onboarding.
+    assert!(!labels(&out).any(|(s, _)| s == "Diagnostics"));
+    app.settings_cache.onboarding.as_mut().unwrap().act = Act::Job(0);
+    step(&mut app, vec![]);
+    step(&mut app, vec![egui::Event::Text(JOBS[0].line.into())]);
+    let typed = app.settings_cache.onboarding.as_ref().unwrap().scores[0];
+    assert_eq!(typed.unwrap().errors, 0);
+    // The finished job holds a beat, then the next window comes forward.
+    for _ in 0..5 {
+        step(&mut app, vec![]);
+    }
+    assert_eq!(ob(&app), Act::Job(1));
+    take(&app, JOBS[1].line);
+    for _ in 0..14 {
+        step(&mut app, vec![]);
+    }
+    assert_eq!(ob(&app), Act::Job(2));
+    // A misheard word waits to be taught.
+    step(&mut app, vec![]);
+    take(
+        &app,
+        "The crash fix is merged and the build is grain. See you tomorrow.",
+    );
+    for _ in 0..12 {
+        step(&mut app, vec![]);
+    }
+    let out = step(&mut app, vec![]);
+    assert_eq!(ob(&app), Act::Job(2));
+    let teach = label(&out, "Teach \u{201c}green\u{201d}").center();
+    for pressed in [true, false] {
+        step(&mut app, pointer(teach, pressed));
+    }
+    // The fixture cannot save settings, so check what the onboarding taught.
+    let added = &app.settings_cache.onboarding.as_ref().unwrap().added;
+    assert_eq!(added, &["green"]);
+    let out = step(&mut app, vec![]);
+    label(&out, "Next");
+    // Practice dictation skips local transforms while the onboarding is open.
+    assert!(app.shared.onboarding_active.load(Ordering::SeqCst));
+    // Enter accepts the take, as Next does.
+    step(&mut app, enter());
+    for _ in 0..8 {
+        step(&mut app, vec![]);
+    }
+    assert_eq!(ob(&app), Act::Done);
+    step(&mut app, enter());
+    assert_eq!(ob(&app), Act::Polish);
+    // The page selects its draft, then asks for the transform shortcut.
+    for _ in 0..7 {
+        step(&mut app, vec![]);
+    }
+    let out = step(&mut app, vec![]);
+    label(&out, "to polish the selection");
+    // The shortcut reaches the onboarding instead of a real selection; with
+    // no local model, it polishes the example.
+    app.shared
+        .onboarding_transform
+        .store(true, Ordering::SeqCst);
+    step(&mut app, vec![]);
+    let out = step(&mut app, vec![]);
+    assert!(
+        app.settings_cache
+            .onboarding
+            .as_ref()
+            .unwrap()
+            .polished
+            .is_some()
+    );
+    label(&out, "Start dictating");
+    step(&mut app, enter());
+    assert!(app.settings_cache.onboarding.is_none());
+    assert!(!app.shared.onboarding_active.load(Ordering::SeqCst));
+}
+
+fn enter() -> Vec<egui::Event> {
+    [true, false]
+        .map(|pressed| egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        })
+        .to_vec()
+}
+
+#[test]
+fn try_box_previews_cleanup_and_replacements_without_saving() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = fixture(SettingsPage::Output, "Studio");
+    let path = dir.path().join("config.json");
+    Arc::get_mut(&mut app.shared).unwrap().config_path = path.clone();
+    lock(&app.shared.config)
+        .replacements
+        .push(mumbl_core::Replacement {
+            from: "mumble".into(),
+            to: "Mumbl".into(),
+            whole_word: true,
+        });
+    let tall = [780, 2400];
+    let (ctx, out) = frame(&mut app, tall, SessionPhase::Idle);
+    let step = |app: &mut MumblApp, events| {
+        let mut out = draw(app, &ctx, tall, SessionPhase::Idle, events);
+        out.textures_delta.clear();
+        out
+    };
+    let field = label(&out, "Sample sentence").center();
+    for pressed in [true, false] {
+        step(&mut app, pointer(field, pressed));
+    }
+    step(
+        &mut app,
+        vec![egui::Event::Text("um I use mumble daily".into())],
+    );
+    let out = step(&mut app, vec![]);
+    label(&out, "I use Mumbl daily.");
+    // A trailing spoken line break is named, since it is invisible otherwise.
+    step(&mut app, vec![egui::Event::Text(" new line".into())]);
+    let out = step(&mut app, vec![]);
+    label(&out, "I use Mumbl daily.");
+    label(&out, "Then a line break.");
+    assert!(lock(&app.shared.history).is_empty());
+    assert!(!path.exists());
+    assert_eq!(lock(&app.shared.config).replacements.len(), 1);
+}
+
+#[test]
+fn cleanup_preview_follows_the_app_style() {
+    let config = UserConfig::default();
+    let say = "hello there";
+    assert_eq!(
+        output::cleanup_preview(&config, mumbl_core::AppStyle::Prose, say),
+        "Hello there."
+    );
+    assert_eq!(
+        output::cleanup_preview(&config, mumbl_core::AppStyle::Chat, say),
+        "Hello there"
+    );
+    assert_eq!(
+        output::cleanup_preview(&config, mumbl_core::AppStyle::Raw, say),
+        "hello there"
+    );
+    assert_eq!(
+        output::cleanup_preview(&config, mumbl_core::AppStyle::Prose, "um uh"),
+        ""
+    );
 }

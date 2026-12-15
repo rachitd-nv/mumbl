@@ -33,7 +33,7 @@ target/release/mumblctl install-model   # Parakeet Unified English and the Siler
 target/release/mumblctl show
 ```
 
-The idle dash appears near the bottom of the active monitor. Hold the left mouse button on the dash while speaking and release it to transcribe, or use **Windows-logo key + Ctrl** the same way on X11 or on Wayland after enabling keyboard access. Wayland sessions can also use the dash or a desktop-configured toggle shortcut. Right-click the dash or launch **Mumbl** from the application menu to open Settings. **Dictation** brings the microphone, speech model, language and transcription timing options together. Select the current speech model to compare models. Open the **…** menu beside an installed model to verify or repair it. The local model worker is preloaded in the background, and installed builds start automatically when you sign in. In another terminal you can also use the control commands:
+The idle dash appears near the bottom of the active monitor. Hold the left mouse button on the dash while speaking and release it to transcribe, or use **Windows-logo key + Ctrl** the same way on X11 or on Wayland after enabling keyboard access. Wayland sessions can also use the dash or a desktop-configured toggle shortcut. The first launch opens a full-window onboarding that checks the microphone, downloads the speech model and has you type one end-of-day job and say two more (`mumblctl setup` replays it). Right-click the dash or launch **Mumbl** from the application menu to open Settings. **Dictation** brings the microphone, speech model, language and transcription timing options together. Select the current speech model to compare models. Open the **…** menu beside an installed model to verify or repair it. The local model worker is preloaded in the background, and installed builds start automatically when you sign in. In another terminal you can also use the control commands:
 
 ```bash
 target/release/mumblctl toggle
@@ -41,7 +41,7 @@ target/release/mumblctl status
 target/release/mumblctl cancel
 ```
 
-To verify the desktop insertion adapter without recording, focus a disposable text field and run `mumblctl test-insert "Mumbl insertion test"`. It waits three seconds before attempting the paste.
+To test insertion without recording, run `mumblctl test-insert "Mumbl insertion test"` and focus a disposable text field during the three-second countdown. The test attempts to paste into the field focused at the end of the countdown.
 
 On GNOME, `mumblctl bind-gnome` creates a Windows-logo key + `T` dictation toggle shortcut and a Windows-logo key + `R` shortcut for `mumblctl transform`, which rewrites the highlighted text with the selected Polish or Prompt Engineer mode. It only changes GNOME settings when explicitly invoked. On KDE, add a global shortcut that runs the absolute path to `mumblctl toggle`.
 
@@ -85,4 +85,4 @@ Release builds always include both CPU workers. Each engine can also build a sep
 
 Desktop paste and shortcut certification still requires the sessions listed in [the compatibility record](docs/compatibility.md).
 
-See [the build plan](docs/build-plan.md), [architecture audit](docs/linux-dictation-audit.md), and [compatibility record](docs/compatibility.md).
+See [the build plan](docs/build-plan.md), [architecture audit](docs/linux-dictation-audit.md), [compatibility record](docs/compatibility.md), and [design system](docs/design-system.md).

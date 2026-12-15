@@ -51,7 +51,11 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
             Ok(())
         }
         ControlCommand::CopyLast => shared.copy_last(),
-        ControlCommand::Show => {
+        ControlCommand::PasteLast => shared.paste_last(),
+        ControlCommand::Show | ControlCommand::Setup => {
+            if matches!(command, ControlCommand::Setup) {
+                shared.show_setup_requested.store(true, Ordering::SeqCst);
+            }
             shared.show_settings_requested.store(true, Ordering::SeqCst);
             if let Some(ctx) = lock(&shared.context).as_ref() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -60,6 +64,15 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
             Ok(())
         }
         ControlCommand::Status => Ok(()),
+        // The onboarding teaches the shortcut on its own example text.
+        ControlCommand::TransformSelection | ControlCommand::TransformField
+            if shared.onboarding_active.load(Ordering::SeqCst) =>
+        {
+            shared.onboarding_transform.store(true, Ordering::SeqCst);
+            shared.repaint();
+            message = Some("Polishing the onboarding's example.".to_owned());
+            Ok(())
+        }
         // The overlay never takes focus, so this is the window holding the selection.
         ControlCommand::TransformSelection
             if !crate::transforms::transform_selection(
@@ -68,27 +81,18 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
                 true,
             ) =>
         {
-            Err(anyhow::anyhow!("Already transforming highlighted text."))
+            Err(anyhow::anyhow!("Already transforming text."))
         }
         ControlCommand::TransformSelection => {
-            // Report the outcome, so the CLI and the desktop's shortcut log say what happened.
-            // Two Ollama requests (model check, then the rewrite) of up to 90 s each.
-            for _ in 0..3700 {
-                if !shared.selection_busy.load(Ordering::SeqCst) {
-                    break;
-                }
-                thread::sleep(std::time::Duration::from_millis(50));
-            }
-            match lock(&shared.selection_note).clone() {
-                Some(note) if note.failed => Err(anyhow::anyhow!(note.text)),
-                Some(note) => {
-                    message = Some(note.text);
-                    Ok(())
-                }
-                None => Err(anyhow::anyhow!(
-                    "The highlighted text is still being transformed."
-                )),
-            }
+            wait_for_transform(&shared, &mut message, "highlighted text")
+        }
+        ControlCommand::TransformField
+            if !crate::transforms::transform_field(&shared, mumbl_platform::focused_window()) =>
+        {
+            Err(anyhow::anyhow!("Already transforming text."))
+        }
+        ControlCommand::TransformField => {
+            wait_for_transform(&shared, &mut message, "focused field")
         }
     };
     let phase = lock(&shared.machine).phase();
@@ -107,6 +111,27 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
     serde_json::to_writer(&mut stream, &response)?;
     stream.write_all(b"\n")?;
     Ok(())
+}
+
+fn wait_for_transform(shared: &Shared, message: &mut Option<String>, subject: &str) -> Result<()> {
+    // Wait long enough for /api/show (up to 10 s), /api/chat (timeout_secs),
+    // and clipboard/focus steps before giving up on a response.
+    let timeout_secs = lock(&shared.config).transforms.clamped_timeout_secs();
+    let max_polls = (timeout_secs + 20) * 20;
+    for _ in 0..max_polls {
+        if !shared.selection_busy.load(Ordering::SeqCst) {
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(50));
+    }
+    match lock(&shared.selection_note).clone() {
+        Some(note) if note.failed => Err(anyhow::anyhow!(note.text)),
+        Some(note) => {
+            *message = Some(note.text);
+            Ok(())
+        }
+        None => Err(anyhow::anyhow!("The {subject} is still being transformed.")),
+    }
 }
 
 #[cfg(test)]
@@ -137,6 +162,16 @@ mod tests {
     }
 
     #[test]
+    fn transform_shortcut_during_the_onboarding_polishes_its_example() {
+        let shared = Arc::new(Shared::new());
+        shared.onboarding_active.store(true, Ordering::SeqCst);
+        let response = exchange(shared.clone(), ControlCommand::TransformSelection);
+        assert!(response.ok);
+        assert!(shared.onboarding_transform.load(Ordering::SeqCst));
+        assert!(!shared.selection_busy.load(Ordering::SeqCst));
+    }
+
+    #[test]
     fn transform_selection_over_control_socket_refuses_during_dictation() {
         let shared = Arc::new(Shared::new());
         lock(&shared.machine).start().unwrap();
@@ -150,7 +185,121 @@ mod tests {
         );
         shared.selection_busy.store(true, Ordering::SeqCst);
         let response = exchange(shared.clone(), ControlCommand::TransformSelection);
-        assert_eq!(response.message, "Already transforming highlighted text.");
+        assert_eq!(response.message, "Already transforming text.");
+        let field_response = exchange(shared.clone(), ControlCommand::TransformField);
+        assert!(!field_response.ok);
+        assert_eq!(field_response.message, "Already transforming text.");
+        shared.selection_busy.store(false, Ordering::SeqCst);
+        let field_during_dictation = exchange(shared, ControlCommand::TransformField);
+        assert!(!field_during_dictation.ok);
+        assert_eq!(field_during_dictation.message, "Finish dictating first.");
+    }
+
+    #[test]
+    fn paste_last_over_control_socket_delivers_only_an_idle_last_transcript() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD_HOME: &str = "MUMBL_PASTE_LAST_TEST_HOME";
+        let Some(home) = std::env::var_os(CHILD_HOME) else {
+            // Fake wl-copy and wtype, so no test touches the real clipboard.
+            let dir = tempfile::tempdir().unwrap();
+            for (tool, body) in [
+                ("wl-copy", "cat > \"$(dirname \"$0\")/clipboard\""),
+                ("wtype", "echo \"$@\" > \"$(dirname \"$0\")/pasted\""),
+            ] {
+                let path = dir.path().join(tool);
+                fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "control::tests::paste_last_over_control_socket_delivers_only_an_idle_last_transcript",
+                ])
+                .env(CHILD_HOME, dir.path())
+                .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+                .env("XDG_SESSION_TYPE", "wayland")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        let home = Path::new(&home);
+        let mut shared = Shared::from_parts(
+            Default::default(),
+            home.join("history.jsonl"),
+            Vec::new(),
+            None,
+            "Idle",
+        );
+        shared.config_path = home.join("config.json");
+        let shared = Arc::new(shared);
+
+        // A fresh session has nothing to paste.
+        let response = exchange(shared.clone(), ControlCommand::PasteLast);
+        assert!(!response.ok);
+        assert!(response.message.contains("no transcript"));
+
+        let mut machine = lock(&shared.machine);
+        let id = machine.start().unwrap();
+        machine
+            .transition(id, mumbl_core::SessionPhase::Finalizing)
+            .unwrap();
+        machine
+            .transition(id, mumbl_core::SessionPhase::Transcribing)
+            .unwrap();
+        let result = machine
+            .finish(id, "test phrase".into(), &[], &Default::default())
+            .unwrap();
+        drop(machine);
+        shared.remember(&result, None, false);
+
+        // Ready: normal delivery of this take has not finished yet.
+        let response = exchange(shared.clone(), ControlCommand::PasteLast);
+        assert_eq!(response.message, "Finish dictating first.");
+        lock(&shared.machine)
+            .transition(id, mumbl_core::SessionPhase::Idle)
+            .unwrap();
+
+        let response = exchange(shared.clone(), ControlCommand::PasteLast);
+        assert!(response.ok, "{}", response.message);
+        assert_eq!(
+            fs::read_to_string(home.join("clipboard")).unwrap(),
+            "Test phrase."
+        );
+        assert!(home.join("pasted").is_file());
+
+        // Never paste over a dictation in progress.
+        fs::remove_file(home.join("pasted")).unwrap();
+        lock(&shared.machine).start().unwrap();
+        let response = exchange(shared.clone(), ControlCommand::PasteLast);
+        assert!(!response.ok);
+        assert_eq!(response.message, "Finish dictating first.");
+        shared.cancel();
+
+        // Clearing History while a paste waits for delivery cancels it.
+        let delivery = shared.begin_delivery();
+        let pending = {
+            let shared = shared.clone();
+            thread::spawn(move || exchange(shared, ControlCommand::PasteLast))
+        };
+        thread::sleep(std::time::Duration::from_millis(700));
+        shared.clear_history(None).unwrap();
+        drop(delivery);
+        let response = pending.join().unwrap();
+        assert!(!response.ok);
+        assert!(response.message.contains("History was cleared"));
+        assert!(!home.join("pasted").exists());
+
+        // Afterwards there is nothing left to paste.
+        let response = exchange(shared.clone(), ControlCommand::PasteLast);
+        assert!(!response.ok);
+        assert!(response.message.contains("no transcript"));
+        assert!(!home.join("pasted").exists());
     }
 
     #[test]

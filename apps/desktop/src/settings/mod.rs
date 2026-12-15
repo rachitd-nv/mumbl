@@ -7,20 +7,22 @@ mod feedback;
 mod history;
 mod icons;
 mod model;
+mod onboarding;
 mod output;
 mod shell;
 #[cfg(test)]
 mod tests;
 mod widgets;
 
+pub(crate) use dictation::picker;
 pub(crate) use feedback::SettingsCache;
+pub(crate) use icons::Icon;
 pub(crate) use widgets::*;
 
 use crate::overlay::MumblApp;
 use crate::session::{lock, phase_busy};
 use eframe::egui;
 use feedback::Availability;
-use icons::Icon;
 use mumbl_core::{SessionPhase, UserConfig};
 use std::{
     sync::atomic::Ordering,
@@ -52,6 +54,8 @@ pub(crate) enum SettingsPage {
     History,
     Diagnostics,
     AllModels,
+    /// First-run setup; reached on first launch, from Diagnostics, or `mumblctl setup`.
+    Setup,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,6 +84,7 @@ impl SettingsPage {
             Self::History => "History",
             Self::Diagnostics => "Diagnostics",
             Self::AllModels => "All models",
+            Self::Setup => "Get started",
         }
     }
 }

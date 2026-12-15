@@ -147,6 +147,9 @@ impl MumblApp {
                 .recently_copied(feedback::Copied::Diagnostics);
             refresh = quiet_button(ui, "Refresh").clicked();
             copy = quiet_button(ui, if copied { "Copied" } else { "Copy diagnostics" }).clicked();
+            if quiet_button(ui, "Run setup again").clicked() {
+                destination = Some((SettingsPage::Setup, false));
+            }
         });
         ui.add_space(16.);
         section(ui, "Capabilities");
