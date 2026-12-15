@@ -97,24 +97,29 @@ fn play_with(player: &str, samples: &[i16]) -> std::io::Result<bool> {
         .stderr(Stdio::null())
         .spawn()?;
     let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-    // A cue is larger than a pipe buffer; killing the player unblocks this write.
-    let writer = child
-        .stdin
-        .take()
-        .map(|mut stdin| thread::spawn(move || stdin.write_all(&bytes).is_ok()));
-    let finished = loop {
+    // A cue is larger than a pipe buffer, so write on a detached thread; killing
+    // the player ends the write, and nothing here waits on it.
+    if let Some(mut stdin) = child.stdin.take()
+        && thread::Builder::new()
+            .name("mumbl-cue-writer".into())
+            .spawn(move || stdin.write_all(&bytes))
+            .is_err()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(false);
+    }
+    loop {
         if let Some(status) = child.try_wait()? {
-            break status.success();
+            return Ok(status.success());
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            break false;
+            return Ok(false);
         }
         thread::sleep(Duration::from_millis(10));
-    };
-    let written = writer.is_some_and(|writer| writer.join().unwrap_or(false));
-    Ok(finished && written)
+    }
 }
 
 #[cfg(test)]
