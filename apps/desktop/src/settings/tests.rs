@@ -1378,6 +1378,8 @@ const WINDOW: [u32; 2] = [1280, 800];
 fn onboarding(app: &mut MumblApp) -> &mut Onboarding {
     let mut ob = Onboarding::new();
     ob.listen = false;
+    // Snapshots use a fixed clock: 5:52 pm.
+    ob.clock_start = 17. * 60. + 52.;
     app.settings_cache.onboarding.insert(ob)
 }
 

@@ -1,8 +1,8 @@
 //! First-run onboarding, drawn over the whole Settings window as a small
-//! scene. It is 5:52 pm and three jobs stand between you and home: a commit
+//! scene. Three jobs stand between you and home: a commit
 //! message you type, then a review reply and an email you say. The overlay's
 //! own dash sits under the mock windows; waking it with your voice is the
-//! microphone check. The clock keeps score, and the speech model downloads in
+//! microphone check. Your own clock keeps score, and the speech model downloads in
 //! the top bar from the first frame.
 
 use super::*;
@@ -26,8 +26,6 @@ const SPEECH_MIN: f32 = 0.1;
 const HEARD_BEAT: f64 = 1.8;
 /// Each spoken word lands this long after the previous one.
 const WORD_STAGGER: f64 = 0.06;
-/// The scene's clock starts at 5:52 pm, in minutes after midnight.
-const CLOCK_START: f64 = 17. * 60. + 52.;
 /// The mock windows' size.
 const WINDOW: Vec2 = vec2(720., 260.);
 /// A finished window leaves this fast: exits are quick and travel little.
@@ -150,6 +148,8 @@ pub(crate) struct Onboarding {
     focus_from: f32,
     /// When the scene's clock started.
     pub(super) started: f64,
+    /// Local time at `started`, in minutes after midnight.
+    pub(super) clock_start: f64,
     /// The dash opens the microphone by itself. Tests turn this off.
     pub(super) listen: bool,
     microphone: Option<mumbl_audio::Recorder>,
@@ -200,6 +200,7 @@ impl Onboarding {
             leaving: None,
             focus_from: -1.,
             started: f64::NAN,
+            clock_start: crate::history::local_minutes_now(),
             listen: true,
             microphone: None,
             microphone_error: None,
@@ -284,14 +285,15 @@ impl Onboarding {
         self.scores = [None; 3];
         self.texts = [None, None, None];
         self.finished_at = None;
+        self.clock_start += (now - self.started).max(0.) / 60.;
         self.started = now;
         self.go(Act::Job(0), now);
     }
 
-    /// The scene's clock, which stops once everything is done.
+    /// Your local time, which stops once everything is done.
     fn clock(&self, now: f64) -> String {
         let end = self.finished_at.unwrap_or(now);
-        let minutes = (CLOCK_START + (end - self.started).max(0.) / 60.) as u32;
+        let minutes = (self.clock_start + (end - self.started).max(0.) / 60.) as u32;
         let hour = (minutes / 60 + 11) % 12 + 1;
         let suffix = if minutes / 60 % 24 >= 12 { "pm" } else { "am" };
         format!("{hour}:{:02} {suffix}", minutes % 60)
@@ -425,6 +427,11 @@ fn galley(
     );
     job.wrap.max_width = f32::INFINITY;
     ctx.fonts_mut(|f| f.layout_job(job))
+}
+
+/// The hour of `minutes` after midnight, 0 to 23.
+fn hour_of(minutes: f64) -> u32 {
+    (minutes / 60.) as u32 % 24
 }
 
 /// Draws `galley` centred on `at`, faded by `alpha`.
@@ -599,13 +606,18 @@ impl MumblApp {
         let painter = ui.painter();
         let x = bar.center().x;
         // A letter-spaced eyebrow over the clock; it changes once all is done.
+        let part_of_day = match hour_of(ob.clock_start) {
+            0..12 => "THIS MORNING",
+            12..17 => "THIS AFTERNOON",
+            _ => "THIS EVENING",
+        };
         let finished = match ob.act {
             Act::Done | Act::Polish => ob
                 .finished_at
                 .map_or(1., |at| enter((now - at) as f32, 0., 0.35)),
             _ => 0.,
         };
-        for (text, alpha) in [("END OF DAY", 1. - finished), ("OUT THE DOOR", finished)] {
+        for (text, alpha) in [(part_of_day, 1. - finished), ("ALL DONE", finished)] {
             if alpha <= 0. {
                 continue;
             }
@@ -1303,7 +1315,7 @@ fn window(ctx: &egui::Context, ob: &mut Onboarding, index: usize, now: f64, dt: 
     let mut s = Vec::new();
     let (app, title) = match JOBS.get(index) {
         Some(job) => (job.app, job.title.to_owned()),
-        None if index == JOBS.len() => ("Today", format!("Out the door at {}", ob.clock(now))),
+        None if index == JOBS.len() => ("Today", format!("Done at {}", ob.clock(now))),
         None => ("Notes", "Tonight".to_owned()),
     };
     let shadow = egui::epaint::Shadow {
