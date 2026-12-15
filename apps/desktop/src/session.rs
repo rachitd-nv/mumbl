@@ -888,7 +888,7 @@ impl Shared {
                     at: Instant::now(),
                     text,
                 });
-                "Last transcript pasted."
+                "Paste attempted. Check the field."
             }
             mumbl_platform::DeliveryOutcome::ManualRequired => {
                 "Automatic paste is unavailable here. The last transcript is on the clipboard."
