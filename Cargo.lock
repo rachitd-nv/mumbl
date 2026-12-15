@@ -1420,6 +1420,7 @@ dependencies = [
  "anyhow",
  "mumbl-asr",
  "mumbl-core",
+ "tempfile",
  "whisper-rs",
 ]
 
