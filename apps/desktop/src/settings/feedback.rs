@@ -153,6 +153,7 @@ pub(crate) struct SettingsCache {
     pub(super) pending_copy: Option<Receiver<Copied>>,
     pub(super) last_copy: Option<(Copied, Instant)>,
     pub(super) target: Option<&'static str>,
+    pub(super) setup: Option<super::setup::Setup>,
 }
 
 impl SettingsCache {
@@ -209,7 +210,10 @@ impl SettingsCache {
         if !egui::Popup::is_any_open(ctx)
             && matches!(
                 page,
-                SettingsPage::Dictation | SettingsPage::Audio | SettingsPage::Diagnostics
+                SettingsPage::Dictation
+                    | SettingsPage::Audio
+                    | SettingsPage::Diagnostics
+                    | SettingsPage::Setup
             )
         {
             self.desktop.update(ctx, Desktop::read);

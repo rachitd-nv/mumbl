@@ -130,6 +130,9 @@ pub struct UserConfig {
     /// tutorial by default.
     #[serde(default)]
     pub has_dictated: bool,
+    /// Set when the first-run setup is finished or skipped, so it opens only once.
+    #[serde(default)]
+    pub setup_done: bool,
     /// A quick tap of the chord keeps recording until the next press, and
     /// Escape cancels.
     #[serde(default)]
@@ -156,6 +159,7 @@ impl Default for UserConfig {
             keep_history: false,
             text_cleanup: TextCleanupOptions::default(),
             has_dictated: false,
+            setup_done: false,
             tap_to_toggle: false,
         }
     }
@@ -411,6 +415,8 @@ pub enum ControlCommand {
     Stop,
     Cancel,
     Show,
+    /// Open Settings on the first-run setup, for a replay.
+    Setup,
     Status,
     CopyLast,
     /// Apply the selected transform to the highlighted text in the focused window.

@@ -328,6 +328,13 @@ impl eframe::App for MumblApp {
             .swap(false, Ordering::SeqCst)
         {
             self.open_settings(&ctx);
+            if self
+                .shared
+                .show_setup_requested
+                .swap(false, Ordering::SeqCst)
+            {
+                self.navigate(SettingsPage::Setup);
+            }
         }
         if self.mouse_recording
             && ctx.input(|input| input.pointer.button_released(egui::PointerButton::Primary))

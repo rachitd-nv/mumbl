@@ -119,7 +119,7 @@ impl MumblApp {
         }
     }
 
-    fn microphone_row(&mut self, ui: &mut Ui) {
+    pub(super) fn microphone_row(&mut self, ui: &mut Ui) {
         let current = lock(&self.shared.config).microphone.clone();
         let mut next = current.clone();
         let desktop = self.settings_cache.desktop();
@@ -166,7 +166,7 @@ impl MumblApp {
         }
     }
 
-    fn model_summary(&mut self, ui: &mut Ui) {
+    pub(super) fn model_summary(&mut self, ui: &mut Ui) {
         let model = lock(&self.shared.config).model.clone();
         let profile = mumbl_asr::MODEL_PROFILES.iter().find(|p| p.name == model);
         let name = profile.map_or(model.as_str(), |p| p.label);
@@ -179,6 +179,18 @@ impl MumblApp {
                 "Open All models to verify or repair this model.".to_owned()
             }
             (Availability::Checking, _) => "Checking local models…".to_string(),
+            (Availability::Missing, Some(p)) if self.settings_cache.target == Some(p.name) => {
+                ui.ctx().request_repaint_after(Duration::from_millis(500));
+                let bytes = mumbl_asr::model_path(p.name)
+                    .with_added_extension("partial")
+                    .metadata()
+                    .map_or(0, |m| m.len());
+                format!(
+                    "Downloading… {} MB of {}",
+                    bytes / 1_000_000,
+                    p.approximate_size
+                )
+            }
             (Availability::Missing, Some(p)) => format!("{name} · {}", p.approximate_size),
             (Availability::Missing, None) => format!("{name} is not installed."),
             (_, None) => name.to_owned(),

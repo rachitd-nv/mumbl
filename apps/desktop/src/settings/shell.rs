@@ -44,6 +44,8 @@ impl MumblApp {
         }
         self.settings_cache.focus = None;
         self.settings_cache.more_models = false;
+        // Leaving setup stops its microphone test.
+        self.settings_cache.setup = None;
         self.settings_page = page;
     }
 
@@ -61,6 +63,7 @@ impl MumblApp {
         self.history_limit = crate::overlay::HISTORY_PAGE;
         self.settings_cache.history_epoch += 1;
         self.settings_cache.focus = None;
+        self.settings_cache.setup = None;
         self.settings_cache.refresh();
         self.settings_open = false;
     }
@@ -212,6 +215,7 @@ impl MumblApp {
                         SettingsPage::Transforms => self.settings_transforms(ui),
                         SettingsPage::History => self.settings_history(ui),
                         SettingsPage::Diagnostics => self.settings_diagnostics(ui, phase),
+                        SettingsPage::Setup => self.settings_setup(ui, phase),
                     }
                     ui.add_space(20.);
                 });
@@ -255,7 +259,7 @@ impl MumblApp {
                 SettingsPage::Output => Icon::Text,
                 SettingsPage::Transforms => Icon::Sparkle,
                 SettingsPage::History => Icon::History,
-                SettingsPage::Diagnostics => Icon::Pulse,
+                SettingsPage::Diagnostics | SettingsPage::Setup => Icon::Pulse,
             };
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::hover());
             let id = ui.make_persistent_id(("nav", page));

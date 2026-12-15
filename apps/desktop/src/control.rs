@@ -51,7 +51,10 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
             Ok(())
         }
         ControlCommand::CopyLast => shared.copy_last(),
-        ControlCommand::Show => {
+        ControlCommand::Show | ControlCommand::Setup => {
+            if matches!(command, ControlCommand::Setup) {
+                shared.show_setup_requested.store(true, Ordering::SeqCst);
+            }
             shared.show_settings_requested.store(true, Ordering::SeqCst);
             if let Some(ctx) = lock(&shared.context).as_ref() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));

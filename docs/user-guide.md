@@ -43,7 +43,12 @@ The Settings sidebar and **Diagnostics → Copy diagnostics** show the build. `v
 
 1. Start **Mumbl** from the application menu, or run `mumblctl show`.
 2. A small dash appears at the bottom of the monitor containing your focused window.
-3. Right-click the dash or open **Mumbl** from the application menu to open Settings. **Dictation** opens first. Choose a microphone. If you see **Setup needed**, click **Download** for Parakeet Unified English or open **All models** for a multilingual model.
+3. On the first launch Settings opens on **Get started**, three checks that tick themselves off:
+   - **Hear you**: choose a microphone, click **Test** and say a few words.
+   - **Speech model**: the selected model starts downloading straight away. Open **All models** for a multilingual one.
+   - **First words**: click the box, hold the shortcut and read the sentence aloud. Edit the sentence first to include names you often say. Mumbl underlines any word it missed. Click **+ word** to add it to your vocabulary.
+
+   Click **Finish**, or **Skip for now**. To run it again, choose **Diagnostics → Run setup again** or run `mumblctl setup`. Later, right-click the dash or open **Mumbl** from the application menu to open Settings on **Dictation**.
 4. Focus a text field. Hold the left mouse button on the dash while speaking, then release it. You can instead hold **Windows-logo key + Ctrl** and release either key. Linux calls the Windows-logo key `Super` internally. On Wayland, first [enable keyboard access](#enable-wayland-hold-to-talk), or use the dash or a desktop-configured toggle shortcut.
 
    To dictate hands-free, turn on **Tap to toggle** in **Dictation → Recording**. Then tap the chord to start, and press it again to finish. Escape cancels. Holding the chord still works as before.
@@ -246,6 +251,7 @@ mumblctl cancel
 mumblctl copy-last
 mumblctl transform
 mumblctl show
+mumblctl setup
 ```
 
 To test insertion without recording, run the following command and focus a disposable editor during the three-second countdown.
@@ -256,6 +262,6 @@ mumblctl test-insert "Mumbl insertion test"
 
 This test attempts to paste into whichever field has focus when the countdown ends, including on X11.
 
-`mumblctl show` launches Mumbl if it is not running and brings the existing window back when it is running. The status, recording, cancellation, and transcript commands require the app to be running.
+`mumblctl show` launches Mumbl if it is not running and brings the existing window back when it is running. `mumblctl setup` does the same and opens **Get started**. The status, recording, cancellation, and transcript commands require the app to be running.
 
 If no text appears, click the copy icon in **History**, return to the destination, and paste manually. For poor recognition, check that the waveform reacts to speech and choose the microphone closest to you. Try Parakeet Unified for English or Whisper Turbo Q5 for multilingual dictation. With a GPU, you can also try Whisper Large v3. Whisper Tiny and Base use less CPU but make more recognition errors.

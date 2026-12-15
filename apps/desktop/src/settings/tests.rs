@@ -326,6 +326,25 @@ fn render_settings() {
             }
         }
     }
+    let mut setup = fixture(SettingsPage::Setup, "Studio microphone");
+    let tall = [DEFAULT[0], 1100];
+    setup
+        .settings_cache
+        .fixture_models()
+        .sizes
+        .insert(mumbl_asr::DEFAULT_MODEL.into(), None);
+    // A pending target keeps setup from starting a real download.
+    setup.settings_cache.target = Some(mumbl_asr::DEFAULT_MODEL);
+    capture(&mut setup, "Get started", tall, SessionPhase::Idle);
+    setup.settings_cache.target = None;
+    setup
+        .settings_cache
+        .fixture_models()
+        .sizes
+        .insert(mumbl_asr::DEFAULT_MODEL.into(), Some(1));
+    practice(&setup);
+    setup.settings_cache.setup.as_mut().unwrap().heard = true;
+    capture(&mut setup, "Practiced", tall, SessionPhase::Idle);
     let mut models = fixture(SettingsPage::AllModels, "Studio microphone");
     for (name, bytes) in [
         ("tiny.en", 77_704_715),
@@ -1198,4 +1217,28 @@ fn a_keyboard_unavailable_wayland_session_keeps_manual_recovery_visible() {
     label(&out, "Install wl-copy and wtype, or copy from History.");
     label(&out, "Open History");
     label(&out, "Keyboard unavailable");
+}
+
+fn practice(app: &MumblApp) {
+    lock(&app.shared.history).push(crate::history::HistoryEntry {
+        at: 1_735_732_800_000,
+        text: "Mumble turns my voice into text right here on my desktop.".into(),
+        raw: String::new(),
+        app: None,
+        memory_only: true,
+    });
+    app.shared.history_revision.fetch_add(1, Ordering::SeqCst);
+}
+
+#[test]
+fn setup_compares_the_practice_take() {
+    let mut app = fixture(SettingsPage::Setup, "Studio microphone");
+    let (_, out) = frame(&mut app, [780, 1100], SessionPhase::Idle);
+    label(&out, "Get started");
+    label(&out, "Skip for now");
+    assert!(!labels(&out).any(|(s, _)| s.starts_with("+ ")));
+    practice(&app);
+    let (_, out) = frame(&mut app, [780, 1100], SessionPhase::Idle);
+    label(&out, "+ Mumbl");
+    assert_eq!(labels(&out).filter(|(s, _)| s.starts_with("+ ")).count(), 1);
 }

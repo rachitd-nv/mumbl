@@ -41,12 +41,13 @@ fn main() -> Result<()> {
         Some("stop") => send(ControlCommand::Stop)?,
         Some("cancel") => send(ControlCommand::Cancel)?,
         Some("show") => send(ControlCommand::Show)?,
+        Some("setup") => send(ControlCommand::Setup)?,
         Some("status") => send(ControlCommand::Status)?,
         Some("copy-last") => send(ControlCommand::CopyLast)?,
         Some("transform") => send(ControlCommand::TransformSelection)?,
         _ => {
             println!(
-                "mumblctl <doctor [--json]|install-model [NAME|parakeet|silero-vad]|bind-gnome|test-insert TEXT|toggle|start|stop|cancel|show|status|copy-last|transform>"
+                "mumblctl <doctor [--json]|install-model [NAME|parakeet|silero-vad]|bind-gnome|test-insert TEXT|toggle|start|stop|cancel|show|setup|status|copy-last|transform>"
             );
         }
     }
@@ -55,7 +56,7 @@ fn main() -> Result<()> {
 
 fn send(command: ControlCommand) -> Result<()> {
     let socket = mumbl_platform::socket_path()?;
-    if matches!(command, ControlCommand::Show) {
+    if matches!(command, ControlCommand::Show | ControlCommand::Setup) {
         // A desktop relaunch briefly leaves either a stale socket or a server
         // that accepts a connection just before exiting. Wait for an existing
         // replacement first, then launch once and require a complete response.
