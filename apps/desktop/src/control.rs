@@ -51,6 +51,7 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
             Ok(())
         }
         ControlCommand::CopyLast => shared.copy_last(),
+        ControlCommand::PasteLast => shared.paste_last(),
         ControlCommand::Show | ControlCommand::Setup => {
             if matches!(command, ControlCommand::Setup) {
                 shared.show_setup_requested.store(true, Ordering::SeqCst);
@@ -173,6 +174,93 @@ mod tests {
         let field_during_dictation = exchange(shared, ControlCommand::TransformField);
         assert!(!field_during_dictation.ok);
         assert_eq!(field_during_dictation.message, "Finish dictating first.");
+    }
+
+    #[test]
+    fn paste_last_over_control_socket_delivers_only_an_idle_last_transcript() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD_HOME: &str = "MUMBL_PASTE_LAST_TEST_HOME";
+        let Some(home) = std::env::var_os(CHILD_HOME) else {
+            // Fake wl-copy and wtype, so no test touches the real clipboard.
+            let dir = tempfile::tempdir().unwrap();
+            for (tool, body) in [
+                ("wl-copy", "cat > \"$(dirname \"$0\")/clipboard\""),
+                ("wtype", "echo \"$@\" > \"$(dirname \"$0\")/pasted\""),
+            ] {
+                let path = dir.path().join(tool);
+                fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "control::tests::paste_last_over_control_socket_delivers_only_an_idle_last_transcript",
+                ])
+                .env(CHILD_HOME, dir.path())
+                .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+                .env("XDG_SESSION_TYPE", "wayland")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        let home = Path::new(&home);
+        let mut shared = Shared::from_parts(
+            Default::default(),
+            home.join("history.jsonl"),
+            Vec::new(),
+            None,
+            "Idle",
+        );
+        shared.config_path = home.join("config.json");
+        let shared = Arc::new(shared);
+
+        // A fresh session has nothing to paste.
+        let response = exchange(shared.clone(), ControlCommand::PasteLast);
+        assert!(!response.ok);
+        assert!(response.message.contains("no transcript"));
+
+        let mut machine = lock(&shared.machine);
+        let id = machine.start().unwrap();
+        machine
+            .transition(id, mumbl_core::SessionPhase::Finalizing)
+            .unwrap();
+        machine
+            .transition(id, mumbl_core::SessionPhase::Transcribing)
+            .unwrap();
+        let result = machine
+            .finish(id, "test phrase".into(), &[], &Default::default())
+            .unwrap();
+        drop(machine);
+        shared.remember(&result, None, false);
+
+        let response = exchange(shared.clone(), ControlCommand::PasteLast);
+        assert!(response.ok, "{}", response.message);
+        assert_eq!(
+            fs::read_to_string(home.join("clipboard")).unwrap(),
+            "Test phrase."
+        );
+        assert!(home.join("pasted").is_file());
+
+        // Never paste over a dictation in progress.
+        fs::remove_file(home.join("pasted")).unwrap();
+        lock(&shared.machine).start().unwrap();
+        let response = exchange(shared.clone(), ControlCommand::PasteLast);
+        assert!(!response.ok);
+        assert_eq!(response.message, "Finish dictating first.");
+        shared.cancel();
+
+        // Clearing History forgets the last transcript too.
+        shared.clear_history(None).unwrap();
+        let response = exchange(shared.clone(), ControlCommand::PasteLast);
+        assert!(!response.ok);
+        assert!(response.message.contains("no transcript"));
+        assert!(!home.join("pasted").exists());
     }
 
     #[test]

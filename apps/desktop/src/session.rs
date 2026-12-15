@@ -850,6 +850,35 @@ impl Shared {
         Ok(())
     }
 
+    /// Recover a missed paste: deliver the last transcript into whichever
+    /// window has focus now, with the same terminal and clipboard checks.
+    pub(crate) fn paste_last(&self) -> Result<()> {
+        let idle = || !phase_busy(lock(&self.machine).phase());
+        if !idle() {
+            bail!("Finish dictating first.");
+        }
+        let text = self.last_text()?;
+        let target = mumbl_platform::focused_window();
+        let _delivery = self.begin_delivery();
+        let outcome = if self.automatic_paste_allowed() {
+            mumbl_platform::deliver_text_to_checked(&text, target.as_ref(), idle)?
+        } else {
+            mumbl_platform::copy_text(&text)?;
+            mumbl_platform::DeliveryOutcome::ManualRequired
+        };
+        self.set_status(match outcome {
+            mumbl_platform::DeliveryOutcome::Attempted => "Last transcript pasted.",
+            mumbl_platform::DeliveryOutcome::ManualRequired => {
+                "Automatic paste is unavailable here. The last transcript is on the clipboard."
+            }
+            mumbl_platform::DeliveryOutcome::ClipboardChanged => {
+                bail!("Paste skipped: the clipboard changed. Try again.")
+            }
+            mumbl_platform::DeliveryOutcome::Cancelled => bail!("Dictation started."),
+        });
+        Ok(())
+    }
+
     pub(crate) fn toggle(self: &Arc<Self>) -> Result<()> {
         let phase = lock(&self.machine).phase();
         if phase == SessionPhase::Recording {
