@@ -7,8 +7,8 @@ mod feedback;
 mod history;
 mod icons;
 mod model;
+mod onboarding;
 mod output;
-mod setup;
 mod shell;
 #[cfg(test)]
 mod tests;

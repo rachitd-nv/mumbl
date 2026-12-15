@@ -44,8 +44,8 @@ impl MumblApp {
         }
         self.settings_cache.focus = None;
         self.settings_cache.more_models = false;
-        // Leaving setup stops its microphone test.
-        self.settings_cache.setup = None;
+        // Leaving the onboarding closes its microphone.
+        self.settings_cache.onboarding = None;
         self.settings_page = page;
     }
 
@@ -63,7 +63,7 @@ impl MumblApp {
         self.history_limit = crate::overlay::HISTORY_PAGE;
         self.settings_cache.history_epoch += 1;
         self.settings_cache.focus = None;
-        self.settings_cache.setup = None;
+        self.settings_cache.onboarding = None;
         self.settings_cache.refresh();
         self.settings_open = false;
     }
@@ -103,6 +103,11 @@ impl MumblApp {
         ui.painter().rect_filled(ui.max_rect(), 0., theme::WINDOW);
         self.settings_cache
             .update(ctx, &self.shared, self.settings_page);
+        if self.settings_page == SettingsPage::Setup {
+            // The onboarding takes the whole window: no sidebar or header.
+            self.settings_onboarding(ui, phase);
+            return;
+        }
         let page = self.settings_page;
         let comparing = page == SettingsPage::AllModels;
         if comparing {
@@ -215,7 +220,7 @@ impl MumblApp {
                         SettingsPage::Transforms => self.settings_transforms(ui),
                         SettingsPage::History => self.settings_history(ui),
                         SettingsPage::Diagnostics => self.settings_diagnostics(ui, phase),
-                        SettingsPage::Setup => self.settings_setup(ui, phase),
+                        SettingsPage::Setup => {}
                     }
                     ui.add_space(20.);
                 });

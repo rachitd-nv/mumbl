@@ -1,3 +1,4 @@
+use super::onboarding::{Act, Onboarding, Score};
 use super::*;
 use crate::session::Shared;
 use std::sync::Arc;
@@ -326,25 +327,19 @@ fn render_settings() {
             }
         }
     }
-    let mut setup = fixture(SettingsPage::Setup, "Studio microphone");
-    let tall = [DEFAULT[0], 1100];
-    setup
-        .settings_cache
-        .fixture_models()
-        .sizes
-        .insert(mumbl_asr::DEFAULT_MODEL.into(), None);
-    // A pending target keeps setup from starting a real download.
-    setup.settings_cache.target = Some(mumbl_asr::DEFAULT_MODEL);
-    capture(&mut setup, "Get started", tall, SessionPhase::Idle);
-    setup.settings_cache.target = None;
-    setup
-        .settings_cache
-        .fixture_models()
-        .sizes
-        .insert(mumbl_asr::DEFAULT_MODEL.into(), Some(1));
-    practice(&setup);
-    setup.settings_cache.setup.as_mut().unwrap().heard = true;
-    capture(&mut setup, "Practiced", tall, SessionPhase::Idle);
+    for (name, prepare) in onboarding_frames() {
+        let mut app = fixture(SettingsPage::Setup, "Studio microphone");
+        prepare(&mut app);
+        capture(&mut app, name, WINDOW, SessionPhase::Idle);
+    }
+    let mut app = fixture(SettingsPage::Setup, "Studio microphone");
+    onboarding(&mut app).act = Act::Speak;
+    capture(
+        &mut app,
+        "Onboarding recording",
+        WINDOW,
+        SessionPhase::Recording,
+    );
     let mut models = fixture(SettingsPage::AllModels, "Studio microphone");
     for (name, bytes) in [
         ("tiny.en", 77_704_715),
@@ -1219,10 +1214,20 @@ fn a_keyboard_unavailable_wayland_session_keeps_manual_recovery_visible() {
     label(&out, "Keyboard unavailable");
 }
 
-fn practice(app: &MumblApp) {
+const WINDOW: [u32; 2] = [1280, 800];
+const TARGET: &str = "Ship the fix tonight and tell the team it works.";
+
+/// An onboarding that never opens the microphone or starts a download.
+fn onboarding(app: &mut MumblApp) -> &mut Onboarding {
+    let mut ob = Onboarding::new(&app.shared);
+    ob.listen = false;
+    app.settings_cache.onboarding.insert(ob)
+}
+
+fn take(app: &MumblApp, text: &str) {
     lock(&app.shared.history).push(crate::history::HistoryEntry {
         at: 1_735_732_800_000,
-        text: "Mumble turns my voice into text right here on my desktop.".into(),
+        text: text.into(),
         raw: String::new(),
         app: None,
         memory_only: true,
@@ -1230,15 +1235,109 @@ fn practice(app: &MumblApp) {
     app.shared.history_revision.fetch_add(1, Ordering::SeqCst);
 }
 
+type Prepare = fn(&mut MumblApp);
+
+fn onboarding_frames() -> [(&'static str, Prepare); 6] {
+    [
+        ("Onboarding dash", |app| {
+            app.settings_cache
+                .fixture_models()
+                .sizes
+                .insert(mumbl_asr::DEFAULT_MODEL.into(), None);
+            // A pending target keeps the onboarding from starting a real download.
+            app.settings_cache.target = Some(mumbl_asr::DEFAULT_MODEL);
+            onboarding(app);
+        }),
+        ("Onboarding heard", |app| {
+            let ob = onboarding(app);
+            ob.heard = 2.;
+            ob.heard_at = Some(-0.3);
+            ob.morph = 1.;
+        }),
+        ("Onboarding type", |app| {
+            let ob = onboarding(app);
+            ob.act = Act::Type;
+            ob.typed = "Ship the fox tonight and".into();
+            ob.typing_started = Some(-4.);
+        }),
+        ("Onboarding speak", |app| {
+            let ob = onboarding(app);
+            ob.act = Act::Speak;
+            ob.typing = Some(Score {
+                secs: 11.2,
+                wpm: 52.,
+                errors: 3,
+            });
+        }),
+        ("Onboarding words", |app| {
+            let ob = onboarding(app);
+            ob.act = Act::Speak;
+            ob.act_since = -5.;
+            ob.typing = Some(Score {
+                secs: 11.2,
+                wpm: 52.,
+                errors: 3,
+            });
+            ob.spoken = Some((TARGET.into(), 0.));
+        }),
+        ("Onboarding reveal", |app| {
+            let ob = onboarding(app);
+            ob.act = Act::Reveal;
+            ob.act_since = -10.;
+            ob.typing = Some(Score {
+                secs: 11.2,
+                wpm: 52.,
+                errors: 3,
+            });
+            ob.speaking = Some(Score {
+                secs: 2.9,
+                wpm: 196.,
+                errors: 1,
+            });
+            ob.spoken = Some((
+                "Ship the fix tonight and tell the teem it works.".into(),
+                -12.,
+            ));
+        }),
+    ]
+}
+
 #[test]
-fn setup_compares_the_practice_take() {
+fn onboarding_runs_the_race() {
     let mut app = fixture(SettingsPage::Setup, "Studio microphone");
-    let (_, out) = frame(&mut app, [780, 1100], SessionPhase::Idle);
-    label(&out, "Get started");
-    label(&out, "Skip for now");
-    assert!(!labels(&out).any(|(s, _)| s.starts_with("+ ")));
-    practice(&app);
-    let (_, out) = frame(&mut app, [780, 1100], SessionPhase::Idle);
-    label(&out, "+ Mumbl");
-    assert_eq!(labels(&out).filter(|(s, _)| s.starts_with("+ ")).count(), 1);
+    onboarding(&mut app);
+    let ctx = egui::Context::default();
+    crate::fonts::install(&ctx);
+    let step = |app: &mut MumblApp, events| {
+        let mut out = draw(app, &ctx, WINDOW, SessionPhase::Idle, events);
+        out.textures_delta.clear();
+        out
+    };
+    // Each act fades in over a couple of frames.
+    step(&mut app, vec![]);
+    step(&mut app, vec![]);
+    let out = step(&mut app, vec![]);
+    label(&out, "Meet the dash.");
+    // No sidebar during the onboarding.
+    assert!(!labels(&out).any(|(s, _)| s == "Diagnostics"));
+    app.settings_cache.onboarding.as_mut().unwrap().act = Act::Type;
+    step(&mut app, vec![]);
+    let typed = vec![egui::Event::Text(TARGET.into())];
+    step(&mut app, typed);
+    let ob = app.settings_cache.onboarding.as_ref().unwrap();
+    assert_eq!(ob.act, Act::Speak);
+    assert_eq!(ob.typing.unwrap().errors, 0);
+    take(&app, "Ship the fix tonight and tell the teem it works.");
+    for _ in 0..12 {
+        step(&mut app, vec![]);
+    }
+    let ob = app.settings_cache.onboarding.as_ref().unwrap();
+    assert_eq!(ob.act, Act::Reveal);
+    assert_eq!(ob.speaking.unwrap().errors, 1);
+    for _ in 0..12 {
+        step(&mut app, vec![]);
+    }
+    let out = step(&mut app, vec![]);
+    label(&out, "team");
+    label(&out, "Start dictating");
 }

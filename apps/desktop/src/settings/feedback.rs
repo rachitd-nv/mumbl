@@ -153,7 +153,7 @@ pub(crate) struct SettingsCache {
     pub(super) pending_copy: Option<Receiver<Copied>>,
     pub(super) last_copy: Option<(Copied, Instant)>,
     pub(super) target: Option<&'static str>,
-    pub(super) setup: Option<super::setup::Setup>,
+    pub(super) onboarding: Option<super::onboarding::Onboarding>,
 }
 
 impl SettingsCache {
