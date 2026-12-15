@@ -85,4 +85,4 @@ Release builds always include both CPU workers. Each engine can also build a sep
 
 Desktop paste and shortcut certification still requires the sessions listed in [the compatibility record](docs/compatibility.md).
 
-See [the build plan](docs/build-plan.md), [architecture audit](docs/linux-dictation-audit.md), and [compatibility record](docs/compatibility.md).
+See [the build plan](docs/build-plan.md), [architecture audit](docs/linux-dictation-audit.md), [compatibility record](docs/compatibility.md), and [design system](docs/design-system.md).
