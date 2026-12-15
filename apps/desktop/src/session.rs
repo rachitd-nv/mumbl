@@ -835,12 +835,12 @@ impl Shared {
         // Preserve the CLI contract: a fresh process has no last dictation,
         // even if it restored older entries for the History page.
         if self.history_revision.load(Ordering::SeqCst) == 0 {
-            bail!("there is no transcript to copy");
+            bail!("there is no transcript yet");
         }
         history
             .last()
             .map(|entry| entry.text.clone())
-            .context("there is no transcript to copy")
+            .context("there is no transcript yet")
     }
 
     pub(crate) fn copy_last(&self) -> Result<()> {
@@ -862,6 +862,9 @@ impl Shared {
             (machine.id(), self.history_revision.load(Ordering::SeqCst))
         };
         let text = self.last_text()?;
+        // shortcut: a fixed wait for the Ctrl+Alt+V chord to be released, so the
+        // paste key is not swallowed or modifiers left held; poll the keymap if it misses.
+        thread::sleep(Duration::from_millis(400));
         // A new take or Clear History meanwhile cancels this paste.
         let idle = || {
             lock(&self.machine).id() == session
@@ -879,7 +882,14 @@ impl Shared {
             mumbl_platform::DeliveryOutcome::ManualRequired
         };
         self.set_status(match outcome {
-            mumbl_platform::DeliveryOutcome::Attempted => "Last transcript pasted.",
+            mumbl_platform::DeliveryOutcome::Attempted => {
+                *lock(&self.last_delivery) = Some(Delivered {
+                    window: target.map(|t| t.window_id),
+                    at: Instant::now(),
+                    text,
+                });
+                "Last transcript pasted."
+            }
             mumbl_platform::DeliveryOutcome::ManualRequired => {
                 "Automatic paste is unavailable here. The last transcript is on the clipboard."
             }

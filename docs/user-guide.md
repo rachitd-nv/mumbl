@@ -229,7 +229,7 @@ must be running.
 
 Mumbl copies each completed dictation and sends a paste shortcut where supported. This also applies if you turned off automatic paste in an earlier version. Applications rarely confirm receipt, so check the target field. If the text is missing, copy it from **History** and paste it manually.
 
-If a paste missed, focus the right field and run `mumblctl paste-last` (or press `Ctrl` + `Alt` + `V` after `mumblctl bind-gnome`). It pastes the last transcript, the same text `mumblctl copy-last` copies, into the window that has focus now. It refuses while you are dictating and after History is cleared. Where automatic paste is unavailable, such as multi-line text in a terminal, it leaves the transcript on the clipboard.
+If a paste missed, focus the right field and press `Ctrl` + `Alt` + `V` (added by `mumblctl bind-gnome`), or bind your own shortcut to `mumblctl paste-last`. It pastes the last transcript, the same text `mumblctl copy-last` copies, into the window that has focus now. It refuses while you are dictating and after History is cleared. Where automatic paste is unavailable, such as multi-line text in a terminal, it leaves the transcript on the clipboard.
 
 On X11, Mumbl identifies the focused window when recording starts and tries to return to it. If it cannot identify that window or restore and verify focus, it leaves the transcript on the clipboard. If you copy something else while Mumbl returns to the window, it keeps your copy, skips the paste and you can copy the transcript from **History**. On Wayland, keep the intended field focused until the text appears.
 
