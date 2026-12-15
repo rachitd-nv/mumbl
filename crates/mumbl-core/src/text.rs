@@ -200,9 +200,35 @@ const COMMANDS: [(&str, &str); 14] = [
 const PUNCTUATION: [&str; 6] = [",", ".", "?", "!", ":", ";"];
 /// "hashtag launch" -> "#launch". After one of these, or before one of these
 /// or `CONNECTIVES`, "hashtag" is a noun: "add a hashtag", "the hashtag is".
-const DETERMINERS: [&str; 24] = [
-    "a", "an", "the", "this", "that", "these", "those", "my", "your", "our", "their", "his", "her",
-    "its", "which", "what", "whose", "each", "every", "any", "some", "no", "one", "another",
+const DETERMINERS: [&str; 28] = [
+    "a",
+    "an",
+    "the",
+    "this",
+    "that",
+    "these",
+    "those",
+    "my",
+    "your",
+    "our",
+    "their",
+    "his",
+    "her",
+    "its",
+    "which",
+    "what",
+    "whose",
+    "each",
+    "every",
+    "any",
+    "some",
+    "no",
+    "one",
+    "another",
+    "whichever",
+    "whatever",
+    "either",
+    "neither",
 ];
 const CONNECTIVES: [&str; 25] = [
     "is", "are", "was", "were", "be", "has", "have", "had", "does", "did", "should", "would",
@@ -394,10 +420,12 @@ fn scratch(out: &mut Vec<Token>) {
             out.pop();
         }
     }
+    let ends_sentence =
+        |t: &Token| t.kind == Kind::Mark && matches!(t.text.as_str(), "." | "!" | "?");
     while let Some(t) = out.last() {
-        if t.kind == Kind::Break
-            || t.kind == Kind::Mark && matches!(t.text.as_str(), "." | "!" | "?")
-        {
+        // `"stop!"` ends the sentence before the retracted one.
+        let quoted_end = closing_quote(t) && out.len() > 1 && ends_sentence(&out[out.len() - 2]);
+        if t.kind == Kind::Break || ends_sentence(t) || quoted_end {
             break;
         }
         out.pop();
@@ -494,12 +522,25 @@ fn commands(ts: Vec<Token>) -> Vec<Token> {
                         .iter()
                         .rfind(|t| t.kind == Kind::Open || closing_quote(t))
                         .is_some_and(|t| t.kind == Kind::Open);
+                let ended = out
+                    .last()
+                    .is_some_and(|t| matches!(t.text.as_str(), "." | "!" | "?"));
                 if closes {
                     let mut quote = token(symbol, if opening { Kind::Open } else { kind });
                     quote.generated = true;
                     out.push(quote);
                 }
                 i = end;
+                // `"why?".`: the quoted sentence already ended.
+                if closes
+                    && !opening
+                    && ended
+                    && ts
+                        .get(i)
+                        .is_some_and(|t| matches!(t.text.as_str(), "." | ","))
+                {
+                    i += 1;
+                }
                 if opening {
                     // The quote hugs its first word.
                     if ts
@@ -606,10 +647,9 @@ fn fillers(ts: Vec<Token>) -> Vec<Token> {
     out
 }
 /// Words a speaker stutters on. Doubles of other words are often meant:
-/// "that that", "had had", "very very", "you you'll", "log in in".
-const STUTTERS: [&str; 15] = [
-    "i", "we", "he", "she", "they", "the", "a", "an", "and", "but", "or", "of", "to", "with",
-    "this",
+/// "that that", "had had", "talk to to", "plan A a", "log in in".
+const STUTTERS: [&str; 13] = [
+    "i", "we", "he", "she", "they", "the", "an", "and", "but", "or", "of", "with", "this",
 ];
 /// "I I think" -> "I think"; "we should, we should go" -> "we should go".
 /// Phrases of two or three words must start with a subject pronoun and
@@ -653,7 +693,15 @@ fn repeats(mut ts: Vec<Token>) -> Vec<Token> {
                 if again == gap || n > 1 && !comma {
                     continue;
                 }
-                if phrase(&ts, again, &words).is_some() {
+                // "we won, we won!" and "I know, I know." repeat on purpose; a
+                // restart goes on: "I, I think".
+                let continues = |after: usize| {
+                    ts[after..]
+                        .iter()
+                        .find(|t| t.kind != Kind::Space)
+                        .is_some_and(|t| t.kind == Kind::Word)
+                };
+                if phrase(&ts, again, &words).is_some_and(|after| !comma || continues(after)) {
                     // Drop the first copy, keep its capital, and rescan for "I I I".
                     ts[again].text = ts[i].text.clone();
                     i = again;
@@ -673,8 +721,8 @@ const TERMS: &str = "AI API APIs AWS CI CLI CPU CPUs CSS CSV CUDA DNS GitHub Git
     OpenAI PDF PDFs PostgreSQL PR PRs PyTorch SDK SDKs SQL SQLite SSH TOML TypeScript Ubuntu \
     UI URL URLs USB UX VPN Wayland WebSocket YAML YouTube";
 /// The built-in spelling of `word`, or the user's vocabulary spelling of it.
-/// None when a user replacement mentions it or the `spoken` form ("a p i"):
-/// older replacements match case.
+/// None when a user replacement mentions it or its `spoken` form ("a p i"),
+/// or an older, case-sensitive replacement matches inside it ("hub").
 fn term(
     word: &str,
     spoken: &str,
@@ -684,10 +732,14 @@ fn term(
     let found = TERMS
         .split_whitespace()
         .find(|t| t.eq_ignore_ascii_case(word))?;
-    let (found_lower, spoken) = (found.to_lowercase(), spoken.to_lowercase());
+    let spoken = spoken.to_lowercase();
+    let mentions = |text: &str, word: &str| replace_whole_words(text, word, "\0") != text;
     if replacements.iter().any(|r| {
-        let from = r.from.to_lowercase();
-        from.contains(&found_lower) || from.contains(&spoken)
+        let from = r.from.trim().to_lowercase();
+        !from.is_empty()
+            && (mentions(&from, found)
+                || mentions(&from, &spoken)
+                || !r.whole_word && spoken.contains(&from))
     }) {
         return None;
     }
@@ -2294,6 +2346,25 @@ mod tests {
                 "The things we say we say for a reason.",
             ),
             ("I uh I think we should go", "I think we should go."),
+            (
+                "who do I talk to to get a refund?",
+                "Who do I talk to to get a refund?",
+            ),
+            ("give plan A a chance", "Give plan A a chance."),
+            ("we won, we won!", "We won, we won!"),
+            ("I know, I know.", "I know, I know."),
+            (
+                "she asked open quote why question mark close quote.",
+                "She asked \"why?\"",
+            ),
+            (
+                "she said open quote stop! close quote I went home. scratch that",
+                "She said \"stop!\"",
+            ),
+            (
+                "use whichever hashtag works best",
+                "Use whichever hashtag works best.",
+            ),
             ("which hashtag should I use?", "Which hashtag should I use?"),
             ("each hashtag needs a name", "Each hashtag needs a name."),
             (
@@ -2334,6 +2405,24 @@ mod tests {
         assert_eq!(
             clean_text_with_options("call the a p i", &[custom], &options),
             "Call the CUSTOM."
+        );
+        let substring = Replacement {
+            from: "hub".into(),
+            to: "lab".into(),
+            whole_word: false,
+        };
+        assert_eq!(
+            clean_text_with_options("push to github", &[substring], &options),
+            "Push to gitlab."
+        );
+        let unrelated = Replacement {
+            from: "project name".into(),
+            to: "Mumbl".into(),
+            whole_word: true,
+        };
+        assert_eq!(
+            clean_text_with_options("we need a pr", &[unrelated], &options),
+            "We need a PR."
         );
         // Spelled letters that are not a term stay fast.
         let letters = vec!["q"; 2000].join(" ");
