@@ -1559,6 +1559,7 @@ mod tests {
     use std::{
         cell::{Cell, RefCell},
         fs,
+        os::unix::fs::PermissionsExt,
     };
 
     #[test]
@@ -1777,6 +1778,79 @@ mod tests {
         )
         .unwrap();
         assert_eq!(outcome, DeliveryOutcome::ManualRequired);
+    }
+
+    #[test]
+    fn x11_paste_without_a_known_target_only_copies() {
+        const CHILD_DIR: &str = "MUMBL_X11_TARGET_TEST_DIR";
+        let Some(dir) = env::var_os(CHILD_DIR).map(PathBuf::from) else {
+            // Fake X11 helpers on an isolated PATH, in a child so the env stays local.
+            let dir = tempfile::tempdir().unwrap();
+            let fake = |name: &str, body: &str| {
+                let path = dir.path().join(name);
+                fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            };
+            // Shell builtins only: PATH holds nothing but these fakes.
+            fake(
+                "xclip",
+                &format!(
+                    "cd '{}'\n[ \"$1\" = -o ] && {{ read -r c < clip; printf %s \"$c\"; exit; }}\n\
+                     read -r c; echo \"$c\" > clip",
+                    dir.path().display()
+                ),
+            );
+            fake(
+                "xdotool",
+                &format!(
+                    "cd '{}'\necho \"$*\" >> log\n[ \"$1\" = getactivewindow ] || exit 0\n\
+                     read -r active < active\n\
+                     case $active in fail) exit 1 ;; empty) ;; *) echo \"$active\" ;; esac",
+                    dir.path().display()
+                ),
+            );
+            let output = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::x11_paste_without_a_known_target_only_copies",
+                ])
+                .env(CHILD_DIR, dir.path())
+                .env("PATH", dir.path())
+                .env("XDG_SESSION_TYPE", "x11")
+                .env_remove("DISPLAY")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        let run = |active: &str, deliver: &dyn Fn() -> Result<DeliveryOutcome>| {
+            fs::write(dir.join("active"), active).unwrap();
+            let _ = fs::remove_file(dir.join("log"));
+            let outcome = deliver().unwrap();
+            let log = fs::read_to_string(dir.join("log")).unwrap_or_default();
+            (outcome, log.lines().any(|line| line.starts_with("key ")))
+        };
+        let automatic = || deliver_text_to_checked("text", focused_window().as_ref(), || true);
+        // A failed or empty window lookup copies only.
+        assert_eq!(
+            run("fail", &automatic),
+            (DeliveryOutcome::ManualRequired, false)
+        );
+        assert_eq!(
+            run("empty", &automatic),
+            (DeliveryOutcome::ManualRequired, false)
+        );
+        assert_eq!(run("42", &automatic), (DeliveryOutcome::Attempted, true));
+        // mumblctl test-insert pastes into whatever the user focused.
+        assert_eq!(
+            run("fail", &|| deliver_text("text")),
+            (DeliveryOutcome::Attempted, true)
+        );
     }
 
     #[test]
