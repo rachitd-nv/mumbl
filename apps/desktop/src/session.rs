@@ -254,9 +254,16 @@ impl Shared {
     }
 
     pub(crate) fn cue(&self, cue: crate::cues::Cue) {
-        let config = lock(&self.config);
-        if config.sound_effects {
-            crate::cues::play(cue, config.sound_theme, config.sound_effect_volume);
+        let (on, theme, volume) = {
+            let config = lock(&self.config);
+            (
+                config.sound_effects,
+                config.sound_theme,
+                config.sound_effect_volume,
+            )
+        };
+        if on {
+            crate::cues::play(cue, theme, volume);
         }
     }
 
@@ -466,8 +473,10 @@ impl Shared {
                     let _ = lock(&shared.machine).discard(id);
                     shared.set_status("Nothing to transcribe; no text was inserted.");
                 } else {
-                    let _ = lock(&shared.machine).fail(id);
-                    shared.cue(crate::cues::Cue::Error);
+                    // A cancel that won the race already played its own cue.
+                    if lock(&shared.machine).fail(id).is_ok() {
+                        shared.cue(crate::cues::Cue::Error);
+                    }
                     shared.set_error(format!("{error:#}"));
                     shared.set_status("Dictation failed; no text was inserted.");
                 }

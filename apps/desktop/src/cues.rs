@@ -73,11 +73,10 @@ pub(crate) fn play(cue: Cue, theme: SoundTheme, volume: f32) {
         PLAYING.fetch_sub(1, Ordering::SeqCst);
         return;
     }
-    let samples = pcm(cue, theme, volume);
     let spawned = thread::Builder::new()
         .name("mumbl-cue".into())
         .spawn(move || {
-            let _ = play_with("paplay", &samples);
+            let _ = play_with("paplay", &pcm(cue, theme, volume));
             PLAYING.fetch_sub(1, Ordering::SeqCst);
         });
     if spawned.is_err() {
@@ -85,8 +84,10 @@ pub(crate) fn play(cue: Cue, theme: SoundTheme, volume: f32) {
     }
 }
 
-/// Feed raw PCM to `player`; a player stuck on a busy sound server is killed.
+/// Feed raw PCM to `player`. A player stuck on a busy sound server, or one
+/// that never reads its input, is killed at the deadline.
 fn play_with(player: &str, samples: &[i16]) -> std::io::Result<bool> {
+    let deadline = Instant::now() + Duration::from_secs(2);
     let mut child = Command::new(player)
         .args(["--raw", "--format=s16le", "--channels=1"])
         .arg(format!("--rate={RATE}"))
@@ -95,19 +96,24 @@ fn play_with(player: &str, samples: &[i16]) -> std::io::Result<bool> {
         .stderr(Stdio::null())
         .spawn()?;
     let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-    let written = child.stdin.take().map(|mut stdin| stdin.write_all(&bytes));
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
+    // A cue is larger than a pipe buffer; killing the player unblocks this write.
+    let writer = child
+        .stdin
+        .take()
+        .map(|mut stdin| thread::spawn(move || stdin.write_all(&bytes).is_ok()));
+    let finished = loop {
         if let Some(status) = child.try_wait()? {
-            return Ok(status.success() && matches!(written, Some(Ok(()))));
+            break status.success();
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return Ok(false);
+            break false;
         }
         thread::sleep(Duration::from_millis(10));
-    }
+    };
+    let written = writer.is_some_and(|writer| writer.join().unwrap_or(false));
+    Ok(finished && written)
 }
 
 #[cfg(test)]
@@ -158,5 +164,19 @@ mod tests {
         assert!(play_with("mumbl-no-such-player", &samples).is_err());
         // A player that exits without reading still finishes promptly.
         assert!(!play_with("false", &samples).unwrap());
+    }
+
+    #[test]
+    fn a_player_that_never_reads_is_killed_at_the_deadline() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let player = dir.path().join("stuck-player");
+        std::fs::write(&player, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&player, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Larger than a pipe buffer, so the write itself would block forever.
+        let samples = vec![0_i16; 200_000];
+        let started = Instant::now();
+        assert!(!play_with(player.to_str().unwrap(), &samples).unwrap());
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }
