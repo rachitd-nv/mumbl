@@ -781,6 +781,14 @@ fn failed_opt_out_still_clears_history_and_stops_saving() {
     assert!(!lock(&app.shared.config).keep_history);
     assert!(lock(&app.shared.error).is_some());
     assert!(lock(&app.shared.history).is_empty());
+    // Turning off Keep transcripts also drops the in-memory copy-last source.
+    assert!(
+        app.shared
+            .last_text()
+            .unwrap_err()
+            .to_string()
+            .contains("no transcript")
+    );
     app.shared.remember(&transcript, None, true);
     assert!(lock(&app.shared.history)[0].memory_only);
     assert!(!path.exists() && !path.with_extension("jsonl.tmp").exists());
