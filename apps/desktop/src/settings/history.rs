@@ -191,6 +191,9 @@ impl MumblApp {
 
     fn clear_transcripts(&mut self, expected: Option<u64>) {
         self.history_clear_armed = None;
+        // Cancel any in-flight History rewrite before clearing so stale output
+        // can never be copied after the user cleared History.
+        self.history_rewrite_job = None;
         if let Err(error) = self.shared.clear_history(expected) {
             self.settings_cache.retry_clear = true;
             self.shared
@@ -359,18 +362,16 @@ impl MumblApp {
         let base = rewrite_history_by_style(entry, &config, style);
         let mut transform_config = config.transforms;
         transform_config.mode = mode;
-        let shared = self.shared.clone();
         let ctx = ctx.clone();
         let (sender, receiver) = std::sync::mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = cancelled.clone();
         let at = entry.at;
         let epoch = self.settings_cache.history_epoch;
-        let worker = thread::spawn(move || {
+        thread::spawn(move || {
             let result = crate::transforms::transform(&transform_config, &base, || {
                 !worker_cancelled.load(Ordering::SeqCst)
-            })
-            .and_then(|rewritten| shared.copy_manually(&rewritten));
+            });
             ctx.request_repaint();
             let _ = sender.send(result);
         });
@@ -379,7 +380,6 @@ impl MumblApp {
             epoch,
             receiver,
             cancelled,
-            worker: Some(worker),
         });
     }
 
@@ -389,15 +389,19 @@ impl MumblApp {
         };
         match job.receiver.try_recv() {
             Ok(result) => {
+                let job_epoch = job.epoch;
                 let target = feedback::Copied::HistoryRewrite {
                     at: job.at,
-                    epoch: job.epoch,
+                    epoch: job_epoch,
                 };
                 self.history_rewrite_job = None;
+                // Discard stale completions if History was cleared or left meanwhile.
+                if job_epoch != self.settings_cache.history_epoch {
+                    return;
+                }
                 match result {
-                    Ok(()) => {
-                        self.settings_cache.last_copy = Some((target, Instant::now()));
-                        self.shared.notify("Rewritten transcript copied.");
+                    Ok(rewritten) => {
+                        self.copy_in_settings(rewritten, target);
                     }
                     Err(error) => {
                         self.shared

@@ -66,7 +66,7 @@ impl MumblApp {
                     changed |= switch_row(
                         ui,
                         "Spoken clipboard splice",
-                        "Say “my clipboard” to insert your clipboard text in quotes. Say “literal my clipboard” to keep the words. Off by default.",
+                        "Say “my clipboard” to insert clipboard text in quotes (saved to History if enabled and sent to local Ollama if transforms run). Say “literal my clipboard” to keep the words. Off by default.",
                         &mut options.spoken_clipboard_splice,
                     );
                 });
@@ -154,7 +154,7 @@ impl MumblApp {
         card(ui, |ui| {
             ui.label(
                 muted(
-                    "Optional short note appended to dictated text. Leave blank for none. Skipped in terminals.",
+                    "Optional short note appended to dictated text. Leave blank for none. Skipped in terminals and Raw apps.",
                 )
                 .size(12.),
             );

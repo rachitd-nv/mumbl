@@ -60,12 +60,15 @@ struct Token {
     text: String,
     kind: Kind,
     generated: bool,
+    /// Quoted clipboard text spliced via spoken "my clipboard"; never mutated by final punctuation.
+    spliced: bool,
 }
 fn token(text: impl Into<String>, kind: Kind) -> Token {
     Token {
         text: text.into(),
         kind,
         generated: false,
+        spliced: false,
     }
 }
 /// A word spelled exactly as given, even at a sentence start: "#launch", "iOS".
@@ -74,6 +77,7 @@ fn generated_word(text: String) -> Token {
         text,
         kind: Kind::Word,
         generated: true,
+        spliced: false,
     }
 }
 
@@ -485,6 +489,7 @@ fn commands(ts: Vec<Token>, splice_clipboard: bool, clipboard: Option<&str>) -> 
             if let Some(quoted) = clipboard.and_then(format_clipboard_splice) {
                 let mut spliced = token(quoted, Kind::Literal);
                 spliced.generated = true;
+                spliced.spliced = true;
                 out.push(spliced);
                 i = end;
                 continue;
@@ -1020,6 +1025,8 @@ fn format_tokens(ts: &[Token], smart: bool) -> String {
     let mut pending_space = false;
     let mut capitalize = true;
     let mut after_sentence_period = false;
+    let mut paragraph_has_non_spliced = false;
+    let mut last_was_spliced = false;
     for (i, t) in ts.iter().enumerate() {
         match t.kind {
             Kind::Space => {
@@ -1034,6 +1041,8 @@ fn format_tokens(ts: &[Token], smart: bool) -> String {
                 capitalize = true;
                 after_sentence_period = false;
                 pending_space = false;
+                paragraph_has_non_spliced = true;
+                last_was_spliced = false;
                 continue;
             }
             Kind::Break => {
@@ -1044,8 +1053,10 @@ fn format_tokens(ts: &[Token], smart: bool) -> String {
                 let paragraph =
                     t.text.len() > 1 || ts.get(i + 1).is_some_and(|n| n.kind == Kind::Break);
                 if smart && paragraph {
-                    finish_paragraph(&mut out);
+                    finish_paragraph(&mut out, last_was_spliced, paragraph_has_non_spliced);
                     capitalize = true;
+                    paragraph_has_non_spliced = false;
+                    last_was_spliced = false;
                 }
                 out.push_str(&t.text);
                 pending_space = false;
@@ -1089,6 +1100,12 @@ fn format_tokens(ts: &[Token], smart: bool) -> String {
                 capitalize = false;
             }
         }
+        if t.spliced {
+            last_was_spliced = true;
+        } else {
+            paragraph_has_non_spliced = true;
+            last_was_spliced = false;
+        }
         if smart && matches!(t.text.as_str(), "!" | "?") {
             capitalize = true;
         }
@@ -1099,7 +1116,7 @@ fn format_tokens(ts: &[Token], smart: bool) -> String {
         pending_space = false;
     }
     if smart {
-        finish_paragraph(&mut out);
+        finish_paragraph(&mut out, last_was_spliced, paragraph_has_non_spliced);
     }
     out
 }
@@ -1144,7 +1161,7 @@ fn sentence_period(ts: &[Token], i: usize) -> bool {
     // Adjacent periods belong to an ellipsis, not separate sentence endings.
     ts.get(i + 1).is_none_or(|t| t.text != ".")
 }
-fn finish_paragraph(out: &mut String) {
+fn finish_paragraph(out: &mut String, last_was_spliced: bool, paragraph_has_non_spliced: bool) {
     let trailing_newlines = out.len() - out.trim_end_matches('\n').len();
     let end = out.len() - trailing_newlines;
     let text = &out[..end];
@@ -1157,6 +1174,14 @@ fn finish_paragraph(out: &mut String) {
         if text.ends_with('.') && !text.ends_with("..") {
             out.remove(end - 1);
         }
+        return;
+    }
+    if last_was_spliced {
+        // Never mutate spliced clipboard text by moving a period inside its quotes.
+        if !paragraph_has_non_spliced || ends_sentence(text) {
+            return;
+        }
+        out.insert(end, '.');
         return;
     }
     if ends_sentence(text) || !last_line.chars().any(char::is_alphanumeric) {
@@ -2735,16 +2760,21 @@ mod tests {
             clean_text_after_with_clipboard("check my clipboard", &[], &options, None, Some("   ")),
             "Check my clipboard."
         );
-        // Standalone "my clipboard" delivers the quoted clipboard text.
+        // Standalone "my clipboard" delivers exact quoted clipboard text without mutating it.
+        assert_eq!(
+            clean_text_after_with_clipboard("my clipboard", &[], &options, None, Some("hello")),
+            "\"hello\""
+        );
+        // Prose ending with "my clipboard" places the final period outside the closing quote.
         assert_eq!(
             clean_text_after_with_clipboard(
-                "my clipboard",
+                "check my clipboard",
                 &[],
                 &options,
                 None,
-                Some("error E0425!")
+                Some("hello")
             ),
-            "\"error E0425!\""
+            "Check \"hello\"."
         );
     }
 }

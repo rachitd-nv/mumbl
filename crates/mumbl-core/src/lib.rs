@@ -635,10 +635,10 @@ fn extract_prefix_voice_prompt(trimmed: &str) -> Option<VoicePrompt> {
     if rest.is_empty() {
         return None;
     }
-    // Prefer an explicit separator (`:` followed by whitespace, or a newline),
-    // then fall back to the first sentence boundary (`.` / `!` / `?` + space).
+    // Select the earliest valid separator in text order (`\n`, `:` + whitespace,
+    // or `.` / `!` / `?` + whitespace) so a later colon or newline inside the
+    // dictated body never steals part of the body into the instruction.
     let mut in_quote: Option<char> = None;
-    let mut sentence_split: Option<(usize, usize)> = None;
     for (idx, ch) in rest.char_indices() {
         if let Some(close) = in_quote {
             if ch == close {
@@ -654,41 +654,27 @@ fn extract_prefix_voice_prompt(trimmed: &str) -> Option<VoicePrompt> {
             in_quote = Some(close);
             continue;
         }
-        if ch == '\n' {
+        let next_idx = idx + ch.len_utf8();
+        let after = &rest[next_idx..];
+        let is_separator = match ch {
+            '\n' => true,
+            ':' => after.chars().next().is_some_and(char::is_whitespace),
+            '.' | '!' | '?' => {
+                let abbrev = ch == '.' && ends_with_abbreviation(&rest[..idx]);
+                !abbrev && after.chars().next().is_some_and(char::is_whitespace)
+            }
+            _ => false,
+        };
+        if is_separator {
             let instruction = clean_instruction(&rest[..idx])?;
-            let body = rest[idx + 1..].trim();
+            let body = after.trim();
             return has_substantive_text(body).then(|| VoicePrompt {
                 instruction,
                 body: body.to_owned(),
             });
         }
-        if ch == ':' {
-            let after = &rest[idx + 1..];
-            if after.chars().next().is_some_and(char::is_whitespace) {
-                let instruction = clean_instruction(&rest[..idx])?;
-                let body = after.trim();
-                return has_substantive_text(body).then(|| VoicePrompt {
-                    instruction,
-                    body: body.to_owned(),
-                });
-            }
-        }
-        if sentence_split.is_none() && matches!(ch, '.' | '!' | '?') {
-            let next_idx = idx + ch.len_utf8();
-            let after = &rest[next_idx..];
-            let abbrev = ch == '.' && ends_with_abbreviation(&rest[..idx]);
-            if !abbrev && after.chars().next().is_some_and(char::is_whitespace) {
-                sentence_split = Some((idx, next_idx));
-            }
-        }
     }
-    let (end, next_start) = sentence_split?;
-    let instruction = clean_instruction(&rest[..end])?;
-    let body = rest[next_start..].trim();
-    has_substantive_text(body).then(|| VoicePrompt {
-        instruction,
-        body: body.to_owned(),
-    })
+    None
 }
 
 fn extract_suffix_voice_prompt(trimmed: &str) -> Option<VoicePrompt> {
@@ -1024,6 +1010,16 @@ mod tests {
             VoicePromptMatch::Prompt(VoicePrompt {
                 instruction: "as a polite email".into(),
                 body: "Tell Sarah I cannot make Thursday.".into(),
+            })
+        );
+        // Earliest separator wins: a colon inside the dictated body stays in the body.
+        assert_eq!(
+            extract_voice_prompt(
+                "Rewrite this as a polite email. Tell Sarah: I cannot make Thursday."
+            ),
+            VoicePromptMatch::Prompt(VoicePrompt {
+                instruction: "as a polite email".into(),
+                body: "Tell Sarah: I cannot make Thursday.".into(),
             })
         );
         assert_eq!(

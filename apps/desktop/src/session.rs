@@ -518,14 +518,18 @@ impl Shared {
         let style = mumbl_core::style_for(&config.app_profiles, app.as_deref());
         let mut cleanup_options = style.options(&config.text_cleanup);
         cleanup_options.vocabulary = config.vocabulary.clone();
-        // Read the clipboard outside the machine lock and only when the user
-        // opted in and actually spoke an unescaped "my clipboard" phrase.
-        let clipboard_splice = (cleanup_options.english
+        // Require clipboard-splice permission both at recording start and at
+        // completion, matching keep_history's two-point revocation semantics.
+        let splice_allowed = cleanup_options.english
             && cleanup_options.spoken_commands
             && cleanup_options.spoken_clipboard_splice
-            && mumbl_core::has_clipboard_splice_trigger(&raw))
-        .then(mumbl_platform::clipboard_text)
-        .flatten();
+            && lock(&self.config).text_cleanup.spoken_clipboard_splice;
+        cleanup_options.spoken_clipboard_splice = splice_allowed;
+        // Read the clipboard outside the machine lock and only when the user
+        // opted in and actually spoke an unescaped "my clipboard" phrase.
+        let clipboard_splice = (splice_allowed && mumbl_core::has_clipboard_splice_trigger(&raw))
+            .then(mumbl_platform::clipboard_text)
+            .flatten();
         let previous = continuation(lock(&self.last_delivery).as_ref(), &window, terminal);
         let mut transcript = lock(&self.machine).finish_after_with_clipboard(
             id,
@@ -603,7 +607,7 @@ impl Shared {
         transcript.cleaned = mumbl_core::apply_dictation_signature(
             &transcript.cleaned,
             &config.dictation_signature,
-            terminal,
+            terminal || style == mumbl_core::AppStyle::Raw,
         );
         self.remember(&transcript, app, config.keep_history);
         self.set_status("Transcript ready");
@@ -1622,6 +1626,43 @@ mod tests {
         fs::write(&clipboard, "error E0425").unwrap();
         let delivered = run("please inspect my clipboard today", Some("Firefox"));
         assert_eq!(delivered, "Please inspect \"error E0425\" today. — Voice");
+
+        // Revoking spoken_clipboard_splice mid-recording prevents reading the clipboard at completion.
+        fs::write(&clipboard, "secret-token").unwrap();
+        let id = lock(&shared.machine).start().unwrap();
+        lock(&shared.machine)
+            .transition(id, SessionPhase::Finalizing)
+            .unwrap();
+        *lock(&shared.focus_target) = Some(mumbl_platform::FocusTarget {
+            window_id: "not-x11".into(),
+            app_name: Some("Firefox".into()),
+        });
+        let buffer = Arc::new(mumbl_audio::CaptureBuffer::new_in(&home).unwrap());
+        fs::write(buffer.path(), vec![0_u8; 6400]).unwrap();
+        let recording = mumbl_audio::Recording {
+            buffer,
+            duration: Duration::from_secs(1),
+            bytes: 6400,
+        };
+        let captured_config = lock(&shared.config).clone();
+        // User turns off spoken_clipboard_splice before transcription finishes.
+        lock(&shared.config).text_cleanup.spoken_clipboard_splice = false;
+        let pump = thread::spawn(move || {
+            (
+                Ok(vec![SpokenPiece {
+                    text: "please inspect my clipboard now".into(),
+                    start_ms: 0,
+                    end_ms: 1000,
+                }]),
+                captured_config,
+            )
+        });
+        shared
+            .finish_recording(id, Ok(recording), Some(pump))
+            .unwrap();
+        let revoked = fs::read_to_string(&clipboard).unwrap();
+        assert!(!revoked.contains("secret-token"), "{revoked}");
+        assert!(revoked.contains("my clipboard"), "{revoked}");
 
         // Terminals never receive the dictation signature.
         let term = run("git status", Some("Gnome Terminal"));

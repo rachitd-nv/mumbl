@@ -1275,6 +1275,22 @@ fn history_diff_expands_side_by_side_and_copy_rewritten_never_mutates_history() 
         app.shared.history_revision.load(Ordering::SeqCst),
         before_rev
     );
+
+    // A stale History rewrite that completes after epoch changes is discarded without copying.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stale_epoch = app.settings_cache.history_epoch;
+    app.history_rewrite_job = Some(crate::transforms::HistoryRewriteJob {
+        at: entry.at,
+        epoch: stale_epoch,
+        receiver: rx,
+        cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+    app.settings_cache.history_epoch += 1;
+    tx.send(Ok("stale secret".into())).unwrap();
+    app.poll_history_rewrite(&ctx);
+    assert!(app.history_rewrite_job.is_none());
+    assert!(app.settings_cache.pending_copy.is_none());
+    assert!(app.settings_cache.last_copy.is_none());
 }
 
 #[test]

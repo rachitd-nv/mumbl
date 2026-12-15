@@ -146,15 +146,21 @@ model works, then briefly shows the outcome, such as “Polished” or “Highli
 some text first.” Full errors appear in Settings. `mumblctl transform` does the
 same from a terminal and prints the outcome.
 
-To run the focused app’s full Output pipeline (cleanup, phrase replacements, app
-style, and local Ollama transform when enabled with a model) on already-typed
-text in an entire field, press Windows-logo key + Shift + `R`, choose
-**Transform whole field** from the sparkle menu, or run `mumblctl transform-field`.
-Mumbl snapshots your clipboard, captures the field with `Ctrl+A` / `Ctrl+C`,
-replaces it with `Ctrl+A` / `Ctrl+V`, and restores your previous clipboard once
-pasting finishes. Whole-field transform is disabled in terminals so Mumbl never
-sends `Ctrl+C` to a running shell. If you type or click while the model works,
-Mumbl leaves your field untouched and puts the rewritten text on the clipboard.
+To run the focused app’s Output pipeline (smart punctuation, filler removal,
+phrase replacements, app style, and local Ollama transform when enabled with a
+model; dictation-only spoken commands and voice prompts stay off for typed text)
+on already-typed text in an entire field, press Windows-logo key + Shift + `R`,
+choose **Transform whole field** from the sparkle menu, or run
+`mumblctl transform-field`. Whole-field transform requires X11 with an
+identifiable non-terminal window (so terminals and unverified Wayland windows
+never receive `Ctrl+C`). Mumbl snapshots your clipboard (UTF-8 text, PNG, or
+empty; unsupported or oversized clipboards are refused rather than overwritten),
+captures the field with `Ctrl+A` / `Ctrl+C`, verifies the window and field
+contents remain unchanged after processing, replaces the field with
+`Ctrl+A` / `Ctrl+V`, and restores your previous clipboard after a brief settle
+window if nothing newer replaced it. If you edit, switch tabs, or change focus
+while the model works, Mumbl leaves the field untouched and puts the rewritten
+text on the clipboard.
 
 On X11, Mumbl returns focus to the original window before pasting. If it
 cannot identify that window, the selection changes or automatic paste is
@@ -243,10 +249,10 @@ Open **Settings → Output → Text cleanup**. Changes apply to the next recordi
 
 - **Remove fillers** is enabled within English cleanup. It removes `um`, `uh`, comma-delimited `like`, and clearly delimited uses of `you know`, `basically`, and `sort of`. It also removes stuttered words such as `I I think` and `the the`, and a phrase at the start of a sentence that begins with `I`, `we`, `he`, `she` or `they` and restarts after a comma: `we should, we should go` keeps one copy. Intended doubles such as `that that`, `talk to to`, `the dog the dog food`, `the things we say we say` and `I know, I know.` stay. It preserves `I like it`, `Do you know the answer?`, and `a sort of bird`. Filler-only recordings insert nothing and leave the clipboard unchanged.
 - **Spoken commands** is on by default. `new line`, `new paragraph`, `comma`, and `period` become their corresponding characters. For example, `hello comma world period new paragraph next thought` becomes two paragraphs: “Hello, world.” and “Next thought.” These phrases are reserved whenever the switch is enabled; say `literal period` or `literal new line` to insert the words. Quoted mentions are preserved. Command-only dictation can insert just a line break or punctuation mark. `open quote` and `close quote` (or `end quote`) wrap the words between them in straight quotes; say both in the same recording. `hashtag launch` becomes `#launch`; after `a` or `the`, or before words like `the` and `is`, it stays a word (`add a hashtag`), and `literal hashtag` always keeps it.
-- **Spoken clipboard splice** is off by default under **Spoken commands**. When enabled, saying `my clipboard` inserts your current clipboard text inline in quotes without running cleanup inside it. Say `literal my clipboard` to keep the words.
+- **Spoken clipboard splice** is off by default under **Spoken commands**. When enabled, saying `my clipboard` inserts your current clipboard text inline in quotes without running cleanup inside it or mutating it with trailing punctuation. Spliced clipboard text becomes part of the transcript (so it is stored in History when History is enabled and sent to local Ollama if transforms run). Say `literal my clipboard` to keep the words.
 - **Numbers and dates** is on by default. Examples: `three pm` → `3pm`, `three thirty pm` → `3:30pm` (dotted `p.m.` is kept: `3:30 p.m.`), `twenty three items` → `23 items`, and `September twenty second` → `September 22`. Quantities are limited to 0–99 with common units such as items, people, minutes, hours, days, pages, files, meters, and miles. Calendar days must be digits or ordinal words. Explicit numeric years are retained and invalid dates remain unchanged. Relative dates, ambiguous numeric dates, larger numbers, fractions, currencies, and spoken years are left alone.
 
-You can also set an optional **Dictation signature** under **Settings → Output** to append a short note (such as `— Dictated with Mumbl`) to dictated text. It is left blank by default and is never appended in terminals.
+You can also set an optional **Dictation signature** under **Settings → Output** to append a short note (such as `— Dictated with Mumbl`) to dictated text. It is left blank by default and is never appended in terminals or apps using the Raw style.
 
 The former experimental clean speech bias has been removed because Whisper could return its example sentence instead of the recorded speech. Old configurations still load, but the setting is ignored.
 

@@ -8,10 +8,7 @@ use crate::settings::{
 };
 use anyhow::{Context, Result, bail};
 use eframe::egui;
-use mumbl_core::{
-    SessionPhase, TransformConfig, TransformMode, UserConfig, VoicePromptMatch,
-    extract_voice_prompt,
-};
+use mumbl_core::{SessionPhase, TransformConfig, TransformMode, UserConfig};
 use mumbl_platform::{DeliveryOutcome, FocusTarget};
 use std::{
     collections::BTreeMap,
@@ -50,17 +47,15 @@ pub(crate) enum OllamaDiscovery {
 pub(crate) struct HistoryRewriteJob {
     pub(crate) at: i64,
     pub(crate) epoch: u64,
-    pub(crate) receiver: Receiver<Result<()>>,
+    pub(crate) receiver: Receiver<Result<String>>,
     pub(crate) cancelled: Arc<AtomicBool>,
-    pub(crate) worker: Option<thread::JoinHandle<()>>,
 }
 
 impl Drop for HistoryRewriteJob {
     fn drop(&mut self) {
+        // Signal cancellation without joining on the UI thread; the worker
+        // stops curl within 50 ms and exits cleanly in the background.
         self.cancelled.store(true, Ordering::SeqCst);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
     }
 }
 
@@ -665,37 +660,20 @@ fn run_output_pipeline_at(
     is_current: impl Fn() -> bool,
 ) -> Result<(String, &'static str)> {
     let style = mumbl_core::style_for(&config.app_profiles, app);
-    let mut cleaned = mumbl_core::clean_text_with_options(
-        text,
-        &config.replacements,
-        &style.options(&config.text_cleanup),
-    );
+    // Typed fields are not spoken dictation: disable voice-only commands,
+    // self-corrections, clipboard splice, and spoken-number rewriting so
+    // ordinary words like "comma", "scratch that", or "one or two" stay intact.
+    let mut options = style.options(&config.text_cleanup);
+    options.spoken_commands = false;
+    options.self_corrections = false;
+    options.spoken_clipboard_splice = false;
+    options.normalize_numbers_dates = false;
+    let mut cleaned = mumbl_core::clean_text_with_options(text, &config.replacements, &options);
     cleaned = style.finish(cleaned);
     if cleaned.trim().is_empty() {
         bail!("Nothing left after cleanup.");
     }
     if config.transforms.enabled && !config.transforms.model.trim().is_empty() {
-        if config.transforms.voice_prompt {
-            match extract_voice_prompt(&cleaned) {
-                VoicePromptMatch::Prompt(vp) => {
-                    let rewritten = transform_with_instruction_at(
-                        &config.transforms,
-                        &vp.instruction,
-                        &vp.body,
-                        url,
-                        is_current,
-                    )?;
-                    return Ok((
-                        preserve_delivery_boundaries(&cleaned, &rewritten),
-                        "Field rewritten.",
-                    ));
-                }
-                VoicePromptMatch::Escaped(unescaped) => {
-                    cleaned = unescaped;
-                }
-                VoicePromptMatch::None => {}
-            }
-        }
         let rewritten = transform_at(&config.transforms, &cleaned, url, is_current)?;
         let note = match config.transforms.mode {
             TransformMode::Polish => "Field polished.",
@@ -746,37 +724,58 @@ fn transform_whole_field(shared: &Shared, target: Option<FocusTarget>) -> Result
     if !shared.automatic_paste_allowed() {
         bail!("Fix your settings file before transforming fields.");
     }
-    if !mumbl_platform::replaces_selection(target.as_ref()) {
-        bail!("Whole-field transform is unavailable in terminals.");
-    }
+    let valid_target = mumbl_platform::verify_field_target(target.as_ref())?;
     let idle = || {
         let machine = lock(&shared.machine);
         machine.id() == session && !dictating(machine.phase())
     };
+    // Sample input before capture so edits made during capture are detected too.
+    let input_before_capture = shared.last_deselect_input.load(Ordering::SeqCst);
     // Release the delivery lock immediately after capture so a slow Ollama call
     // never blocks Cancel or manual copies.
     let captured = {
         let _delivery = shared.begin_delivery();
-        mumbl_platform::capture_focused_field(target.as_ref(), idle)?
+        mumbl_platform::capture_focused_field(Some(valid_target), idle)?
     };
-    let input_after_capture = shared.last_deselect_input.load(Ordering::SeqCst);
     if captured.chars().count() > MAX_SELECTION_CHARS {
         bail!("Field text is too long.");
     }
     let config = lock(&shared.config).clone();
-    let app = target.as_ref().and_then(|t| t.app_name.as_deref());
+    let app = valid_target.app_name.as_deref();
     let (result, success_note) = run_output_pipeline(&captured, app, &config, idle)?;
     let _delivery = shared.begin_delivery();
     if !idle() {
         bail!("Dictation started.");
     }
-    let input_changed = || shared.last_deselect_input.load(Ordering::SeqCst) != input_after_capture;
+    let input_changed =
+        || shared.last_deselect_input.load(Ordering::SeqCst) != input_before_capture;
     if input_changed() {
         mumbl_platform::copy_text(&result)?;
         return Ok("Input changed; copied.");
     }
+    if !mumbl_platform::is_window_active(valid_target) {
+        mumbl_platform::copy_text(&result)?;
+        return Ok("Focus changed; copied.");
+    }
+    // Re-read the focused field right before replacement so shortcut edits
+    // (Ctrl+V, Ctrl+Z), browser tab switches (Ctrl+Tab), or focus moves to
+    // another input inside the same window cannot be overwritten with stale output.
+    match mumbl_platform::capture_focused_field(Some(valid_target), idle) {
+        Ok(current) if current == captured => {}
+        Ok(_) => {
+            mumbl_platform::copy_text(&result)?;
+            return Ok("Field changed; copied.");
+        }
+        Err(_) => {
+            if !idle() {
+                bail!("Dictation started.");
+            }
+            mumbl_platform::copy_text(&result)?;
+            return Ok("Field changed; copied.");
+        }
+    }
     let mut changed = false;
-    let outcome = mumbl_platform::replace_focused_field(&result, target.as_ref(), idle, || {
+    let outcome = mumbl_platform::replace_focused_field(&result, Some(valid_target), idle, || {
         changed = input_changed();
         !changed
     })?;
@@ -959,7 +958,7 @@ impl MumblApp {
         section(ui, "Transform text in any app");
         card(ui, |ui| {
             ui.label(
-                "Select text and press Super + R, or press Super + Shift + R to clean and transform the entire focused field while restoring your clipboard.",
+                "Select text and press Super + R, or on X11 press Super + Shift + R to clean and transform an entire non-terminal field while restoring text/PNG clipboards.",
             );
             ui.label(
                 muted("On GNOME, run mumblctl bind-gnome to add both shortcuts, or use the sparkle menu on the dash.")
@@ -1856,12 +1855,24 @@ mod tests {
             to: "JIRA".into(),
             whole_word: true,
         });
-        // Without a configured Ollama model, runs full deterministic cleanup + replacements + app style.
+        config.transforms.voice_prompt = true;
+        // Without a configured Ollama model, runs cleanup + replacements + app style
+        // while keeping dictation-only voice commands and voice prompts off for typed text.
         let (cleaned, note) =
-            run_output_pipeline("um check jira at three pm", Some("Slack"), &config, || true)
-                .unwrap();
-        assert_eq!(cleaned, "Check JIRA at 3pm");
+            run_output_pipeline("um check jira today", Some("Slack"), &config, || true).unwrap();
+        assert_eq!(cleaned, "Check JIRA today");
         assert_eq!(note, "Field cleaned.");
+
+        // Typed prose containing dictation words ("comma", "scratch that", "I mean",
+        // "one or two", "Rewrite this ...") is never destroyed by voice-command parsing.
+        let typed = "I mean it, scratch that idea is good. Please add a comma here, then a period at the end. We have one or two options.";
+        let (kept, _) = run_output_pipeline(typed, Some("Firefox"), &config, || true).unwrap();
+        assert_eq!(kept, typed);
+
+        let prose_trigger = "Rewrite this section. The API accepts JSON.";
+        let (kept_trigger, _) =
+            run_output_pipeline(prose_trigger, Some("Firefox"), &config, || true).unwrap();
+        assert_eq!(kept_trigger, prose_trigger);
 
         // Filler-only text never wipes a field to empty.
         assert!(run_output_pipeline("um, uh.", Some("Slack"), &config, || true).is_err());

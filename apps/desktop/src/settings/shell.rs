@@ -40,6 +40,7 @@ impl MumblApp {
         }
         if self.settings_page == SettingsPage::History {
             self.history_clear_armed = None;
+            self.history_rewrite_job = None;
             self.settings_cache.history_epoch += 1;
         }
         self.settings_cache.focus = None;

@@ -175,8 +175,15 @@ fn x11_whole_field_capture_and_replace_restores_clipboard() {
         r#"#!/bin/sh
 if [ "$1" = -o ]; then
     if [ "$4" = -t ] && [ "$5" = TARGETS ]; then
+        if [ -f targets ]; then
+            /bin/cat targets
+            exit
+        fi
         printf 'UTF8_STRING\n'
         exit
+    fi
+    if [ "$4" = -t ] && [ "$5" = TIMESTAMP ]; then
+        exit 1
     fi
     /bin/cat clipboard
     exit
@@ -223,4 +230,21 @@ fi
     assert_eq!(outcome, DeliveryOutcome::Attempted);
     assert_eq!(fs::read_to_string("pasted").unwrap(), "Hello world.");
     assert_eq!(fs::read_to_string("clipboard").unwrap(), "saved clip");
+
+    // Empty original clipboard + empty field clears probe sentinel completely.
+    fs::remove_file("field").unwrap();
+    fs::write("clipboard", "").unwrap();
+    assert!(capture_focused_field(Some(&target), || true).is_err());
+    assert_eq!(fs::read_to_string("clipboard").unwrap(), "");
+
+    // Unsupported clipboard target (e.g. JPEG) aborts before overwriting clipboard.
+    fs::write("targets", "image/jpeg\n").unwrap();
+    fs::write("clipboard", "jpeg-bytes").unwrap();
+    assert!(
+        capture_focused_field(Some(&target), || true)
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported or oversized")
+    );
+    assert_eq!(fs::read_to_string("clipboard").unwrap(), "jpeg-bytes");
 }
