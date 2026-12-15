@@ -262,8 +262,21 @@ mod tests {
         assert_eq!(response.message, "Finish dictating first.");
         shared.cancel();
 
-        // Clearing History forgets the last transcript too.
+        // Clearing History while a paste waits for delivery cancels it.
+        let delivery = shared.begin_delivery();
+        let pending = {
+            let shared = shared.clone();
+            thread::spawn(move || exchange(shared, ControlCommand::PasteLast))
+        };
+        thread::sleep(std::time::Duration::from_millis(700));
         shared.clear_history(None).unwrap();
+        drop(delivery);
+        let response = pending.join().unwrap();
+        assert!(!response.ok);
+        assert!(response.message.contains("History was cleared"));
+        assert!(!home.join("pasted").exists());
+
+        // Afterwards there is nothing left to paste.
         let response = exchange(shared.clone(), ControlCommand::PasteLast);
         assert!(!response.ok);
         assert!(response.message.contains("no transcript"));

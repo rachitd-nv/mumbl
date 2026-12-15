@@ -862,6 +862,8 @@ impl Shared {
             (machine.id(), self.history_revision.load(Ordering::SeqCst))
         };
         let text = self.last_text()?;
+        // The window focused when asked, not one switched to during the wait.
+        let target = mumbl_platform::focused_window();
         // shortcut: a fixed wait for the Ctrl+Alt+V chord to be released, so the
         // paste key is not swallowed or modifiers left held; poll the keymap if it misses.
         thread::sleep(Duration::from_millis(400));
@@ -870,7 +872,6 @@ impl Shared {
             lock(&self.machine).id() == session
                 && self.history_revision.load(Ordering::SeqCst) == revision
         };
-        let target = mumbl_platform::focused_window();
         let _delivery = self.begin_delivery();
         if !idle() {
             bail!("Dictation started or History was cleared.");
