@@ -106,25 +106,26 @@ impl Act {
         }
     }
 
+    /// The act's title, its key words between asterisks, and the line under it.
     fn captions(self, heard: bool) -> (&'static str, &'static str) {
         match self {
-            Self::Wake if heard => ("There you are.", "Let's clear that list."),
+            Self::Wake if heard => ("There *you* are.", "Let's clear that list."),
             Self::Wake => (
-                "Three things left before you head out.",
+                "*Three things* left before you head out.",
                 "First, say anything so the dash at the bottom hears you.",
             ),
             Self::Job(0) => (
-                "Type the commit message.",
+                "Type the *commit message*.",
                 "The clock starts on your first key. Press Enter when you're done.",
             ),
-            Self::Job(1) => ("Now answer Sam, out loud.", "Read the grey line."),
-            Self::Job(_) => ("Last one. Say the email.", "Then you're out the door."),
+            Self::Job(1) => ("Now answer *Sam*, out loud.", "Read the grey line."),
+            Self::Job(_) => ("Last one. Say the *email*.", "Then you're out the door."),
             Self::Done => (
-                "That's everything.",
+                "That's *everything*.",
                 "Each speed is in words per minute, so different lengths compare fairly.",
             ),
             Self::Polish => (
-                "One more thing: Polish.",
+                "One more thing: *Polish*.",
                 "Highlight text in any app and Mumbl's transform shortcut tidies it.",
             ),
         }
@@ -1187,22 +1188,12 @@ fn captions(ctx: &egui::Context, ob: &Onboarding, center: Pos2, now: f64) {
         None => ob.leaving,
     };
     let mid = Align2::CENTER_CENTER;
-    let (title_at, line_at) = (center - vec2(0., 236.), center - vec2(0., 200.));
+    let (title_at, line_at) = (center - vec2(0., 242.), center - vec2(0., 200.));
     if let Some((title, line)) = leaving
         && age < 0.15
     {
         let t = 1. - ease_out(age / 0.15);
-        arriving(
-            ctx,
-            "caption-out",
-            title_at,
-            mid,
-            title,
-            30.,
-            theme::TEXT,
-            true,
-            t,
-        );
+        headline(ctx, "caption-out", title_at, title, t, 1.);
         arriving(
             ctx,
             "caption-out-line",
@@ -1218,17 +1209,9 @@ fn captions(ctx: &egui::Context, ob: &Onboarding, center: Pos2, now: f64) {
     let (title, line) = ob.act.captions(heard.is_some());
     let delay = if leaving.is_some() { 0.1 } else { 0. };
     let t = enter(age, delay, 0.35);
-    arriving(
-        ctx,
-        "caption",
-        title_at,
-        mid,
-        title,
-        30.,
-        theme::TEXT,
-        true,
-        t,
-    );
+    // The key word's underline draws in once the title has landed.
+    let mark = ease_in_out((age - delay - 0.3) / 0.45);
+    headline(ctx, "caption", title_at, title, t, mark);
     let t = enter(age, delay + 0.05, 0.35);
     arriving(
         ctx,
@@ -1241,6 +1224,70 @@ fn captions(ctx: &egui::Context, ob: &Onboarding, center: Pos2, now: f64) {
         false,
         t,
     );
+}
+
+/// A step's title: large regular-weight type with tight tracking, its key
+/// words (between asterisks) in the accent colour over a highlighter stroke
+/// that sweeps in as `mark` goes 0 to 1. Arrives like `arriving`.
+fn headline(ctx: &egui::Context, id: &str, at: Pos2, title: &str, t: f32, mark: f32) {
+    if t <= 0. {
+        return;
+    }
+    const SIZE: f32 = 34.;
+    let mut job = LayoutJob::default();
+    // Character ranges of the key words, for their underlines.
+    let mut keys = Vec::new();
+    let mut chars = 0;
+    for (index, part) in title.split('*').enumerate() {
+        let key = index % 2 == 1;
+        let count = part.chars().count();
+        if key {
+            keys.push(chars..chars + count);
+        }
+        chars += count;
+        job.append(
+            part,
+            0.,
+            egui::TextFormat {
+                font_id: font(SIZE, false),
+                color: if key { theme::ACCENT_TEXT } else { theme::TEXT },
+                extra_letter_spacing: -SIZE * 0.03,
+                ..Default::default()
+            },
+        );
+    }
+    job.wrap.max_width = f32::INFINITY;
+    let galley = ctx.fonts_mut(|f| f.layout_job(job));
+    let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new(("onboarding-title", id)));
+    let offset = vec2(0., (1. - t) * 10.);
+    let scale = 0.96 + 0.04 * t;
+    ctx.set_transform_layer(
+        layer,
+        TSTransform::new((at.round() + offset).to_vec2(), scale),
+    );
+    let mut painter = ctx.layer_painter(layer);
+    painter.set_clip_rect(Rect::EVERYTHING);
+    let origin = Align2::CENTER_CENTER
+        .anchor_size(Pos2::ZERO, galley.size())
+        .min
+        .round();
+    let alpha = t.min(1.);
+    if mark > 0. {
+        for key in &keys {
+            let cursor = |i| galley.pos_from_cursor(egui::text::CCursor::new(i));
+            let (start, end) = (cursor(key.start), cursor(key.end));
+            // A highlighter stroke behind the word's lower half, not a
+            // link-like underline.
+            let width = (end.left() - start.left() + 8.) * mark;
+            let height = start.height() * 0.36;
+            let stroke = Rect::from_min_size(
+                origin + vec2(start.left() - 4., start.bottom() - height - 4.),
+                vec2(width, height),
+            );
+            painter.rect_filled(stroke, 4., theme::ACCENT.gamma_multiply(0.38 * alpha));
+        }
+    }
+    painter.add(multiply(Shape::galley(origin, galley, theme::TEXT), alpha));
 }
 
 /// The stack of mock windows. The current job's window sits in front;
