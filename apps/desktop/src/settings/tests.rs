@@ -1415,7 +1415,7 @@ fn replying(app: &mut MumblApp) {
 
 type Prepare = fn(&mut MumblApp);
 
-fn onboarding_frames() -> [(&'static str, Prepare); 8] {
+fn onboarding_frames() -> [(&'static str, Prepare); 9] {
     [
         ("Onboarding wake", |app| {
             app.settings_cache
@@ -1443,6 +1443,14 @@ fn onboarding_frames() -> [(&'static str, Prepare); 8] {
             ob.typed = JOBS[0].line.into();
             ob.texts[0] = Some(JOBS[0].line.into());
             ob.scores[0] = score(11.2, 49., 0);
+            ob.done_at = Some(-0.6);
+        }),
+        // Half a second into submitting: the check is drawing.
+        ("Onboarding replied", |app| {
+            let ob = at_job(app, 1);
+            ob.take = Some((JOBS[1].line.into(), -3.));
+            ob.texts[1] = Some(JOBS[1].line.into());
+            ob.scores[1] = score(3.1, 168., 0);
             ob.done_at = Some(0.);
         }),
         ("Onboarding missed", |app| {

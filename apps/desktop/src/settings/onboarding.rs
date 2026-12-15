@@ -29,7 +29,7 @@ const WINDOW: Vec2 = vec2(720., 260.);
 /// Seconds the window stack takes to bring the next window forward.
 const SHUFFLE: f32 = 0.7;
 /// A finished job holds this long before the next window comes forward.
-const DONE_BEAT: f64 = 0.9;
+const DONE_BEAT: f64 = 1.2;
 
 pub(crate) struct Job {
     pub(crate) name: &'static str,
@@ -37,6 +37,8 @@ pub(crate) struct Job {
     title: &'static str,
     /// What to type or say.
     pub(crate) line: &'static str,
+    /// The window's submit button.
+    action: &'static str,
 }
 
 pub(crate) const JOBS: [Job; 3] = [
@@ -45,18 +47,21 @@ pub(crate) const JOBS: [Job; 3] = [
         app: "Terminal",
         title: "~/mumbl",
         line: "Fix the crash when the microphone is unplugged",
+        action: "Commit",
     },
     Job {
         name: "Review reply",
         app: "Review",
         title: "#482 · Retry the audio device",
         line: "It often comes back a moment later, so one retry saves a false alarm.",
+        action: "Reply",
     },
     Job {
         name: "Email",
         app: "Mail",
         title: "New message",
         line: "The crash fix is merged and the build is green. See you tomorrow.",
+        action: "Send",
     },
 ];
 
@@ -447,6 +452,8 @@ impl MumblApp {
                 Act::Done
             };
             ob.go(next, now);
+            // Only dictation from here on counts toward the next job.
+            ob.since = Some(self.shared.history_revision.load(Ordering::SeqCst));
         }
         ui.ctx().request_repaint();
         // Skip and Start dictating leave the page, which ends the onboarding.
@@ -476,30 +483,67 @@ impl MumblApp {
             Stroke::new(1., theme::CARD_STROKE),
         );
         self.onboarding_model(ui, ob, bar, phase);
-        let left = match ob.act {
-            Act::Wake => 3,
-            Act::Job(index) => JOBS.len() - index - usize::from(ob.done_at.is_some()),
-            Act::Done => 0,
+        // Finishing a job fills the line under the bar and rolls the count
+        // down.
+        let (done, rolling) = match ob.act {
+            Act::Wake => (0, None),
+            Act::Job(index) => (index, ob.done_at.map(|at| (now - at) as f32)),
+            Act::Done => (JOBS.len(), None),
         };
-        let mut job = LayoutJob::default();
-        job.append(
-            &ob.clock(now),
-            0.,
-            egui::TextFormat::simple(font(13., true), theme::TEXT),
+        let fill = done as f32 + rolling.map_or(0., |t| ease_in_out(t / 0.6));
+        let progress = Rect::from_min_size(
+            pos2(bar.left(), bar.bottom() - 2.),
+            vec2(bar.width() * fill / JOBS.len() as f32, 2.),
         );
-        let rest = if left == 0 {
-            "  ·  all done".to_owned()
-        } else {
-            format!("  ·  {left} left")
-        };
-        job.append(
-            &rest,
-            0.,
-            egui::TextFormat::simple(font(13., false), theme::MUTED),
+        ui.painter().rect_filled(progress, 0., theme::ACCENT_TEXT);
+        let ctx = ui.ctx();
+        let clock = galley(
+            ctx,
+            &format!("{}  ·  ", ob.clock(now)),
+            13.,
+            theme::TEXT,
+            true,
         );
-        let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
-        let at = (bar.center() - galley.size() / 2.).round();
-        ui.painter().galley(at, galley, theme::TEXT);
+        let counting = ob.act != Act::Done;
+        let tail = galley(
+            ctx,
+            if counting { " left" } else { "all done" },
+            13.,
+            theme::MUTED,
+            false,
+        );
+        let digit = galley(ctx, "0", 13., theme::MUTED, false).size();
+        let slot_width = if counting { digit.x } else { 0. };
+        let width = clock.size().x + slot_width + tail.size().x;
+        let mut x = (bar.center().x - width / 2.).round();
+        let y = (bar.center().y - clock.size().y / 2.).round();
+        let painter = ui.painter();
+        painter.galley(pos2(x, y), clock.clone(), theme::TEXT);
+        x += clock.size().x;
+        if counting {
+            let left = JOBS.len() - done;
+            let slot = Rect::from_min_size(pos2(x, y), digit);
+            let clip = painter.with_clip_rect(slot);
+            // The old count rises out as the new one rises in.
+            let (from, to, roll) = match rolling {
+                Some(t) => (left, left - 1, ease_out(t / 0.4)),
+                None => (left, left, 1.),
+            };
+            for (value, offset, alpha) in [
+                (from, -14. * roll, 1. - roll),
+                (to, 14. * (1. - roll), roll),
+            ] {
+                if alpha <= 0. {
+                    continue;
+                }
+                let number = galley(ctx, &value.to_string(), 13., theme::MUTED, false);
+                let mut shape = Shape::galley(slot.min, number, theme::MUTED);
+                shape.transform(TSTransform::from_translation(vec2(0., offset)));
+                clip.add(multiply(shape, alpha));
+            }
+            x += digit.x;
+        }
+        painter.galley(pos2(x, y), tail, theme::MUTED);
     }
 
     fn onboarding_model(
@@ -1037,9 +1081,10 @@ fn finished(ob: &Onboarding, index: usize) -> bool {
 fn window(ctx: &egui::Context, ob: &mut Onboarding, index: usize, now: f64, dt: f32) -> Vec<Shape> {
     let rect = Rect::from_center_size(Pos2::ZERO, WINDOW);
     let mut s = Vec::new();
-    let (app, title) = JOBS
-        .get(index)
-        .map_or(("Today", "Wrap-up"), |j| (j.app, j.title));
+    let (app, title) = match JOBS.get(index) {
+        Some(job) => (job.app, job.title.to_owned()),
+        None => ("Today", format!("Out the door at {}", ob.clock(now))),
+    };
     let shadow = egui::epaint::Shadow {
         offset: [0, 14],
         blur: 36,
@@ -1068,7 +1113,7 @@ fn window(ctx: &egui::Context, ob: &mut Onboarding, index: usize, now: f64, dt: 
     );
     put(
         &mut s,
-        galley(ctx, title, 12., theme::MUTED, false),
+        galley(ctx, &title, 12., theme::MUTED, false),
         pos2(0., title_y),
         Align2::CENTER_CENTER,
     );
@@ -1107,17 +1152,93 @@ fn mono(
     ctx.fonts_mut(|f| f.layout_job(job))
 }
 
-/// A check and a word in the window's corner once its job is done.
-fn stamp(s: &mut Vec<Shape>, ctx: &egui::Context, body: Rect, text: &str) {
-    let galley = galley(ctx, text, 12., theme::ACCENT_TEXT, true);
-    let right = body.right_bottom() + vec2(0., 8.);
-    let width = galley.size().x;
-    put(s, galley, right, Align2::RIGHT_CENTER);
-    let tick = right - vec2(width + 16., 0.);
-    s.push(Shape::line(
-        vec![tick, tick + vec2(3.5, 3.5), tick + vec2(10., -4.)],
-        Stroke::new(1.6, theme::ACCENT_TEXT),
-    ));
+/// Seconds since job `index` was finished; long ago for earlier jobs.
+fn done_age(ob: &Onboarding, index: usize, now: f64) -> Option<f32> {
+    match ob.act {
+        Act::Job(current) if current == index => ob.done_at.map(|at| (now - at) as f32),
+        _ if finished(ob, index) => Some(10.),
+        _ => None,
+    }
+}
+
+/// Text with its opacity scaled; other shapes take their colour's alpha.
+fn multiply(mut shape: Shape, alpha: f32) -> Shape {
+    if let Shape::Text(text) = &mut shape {
+        text.opacity_factor *= alpha;
+    }
+    shape
+}
+
+/// The window's submit button in its bottom-right corner. On submit it
+/// presses in, folds into a circle and draws a check, and one soft ring
+/// leaves it.
+fn action(
+    s: &mut Vec<Shape>,
+    ctx: &egui::Context,
+    ob: &Onboarding,
+    index: usize,
+    body: Rect,
+    now: f64,
+) {
+    let label = JOBS[index].action;
+    let right = body.right_bottom() + vec2(0., -4.);
+    let Some(t) = done_age(ob, index, now) else {
+        let galley = galley(ctx, label, 13., theme::MUTED, true);
+        let width = galley.size().x + 28.;
+        let rect = Rect::from_min_size(right - vec2(width, 15.), vec2(width, 30.));
+        s.push(Shape::Rect(egui::epaint::RectShape::new(
+            rect,
+            15,
+            Color32::TRANSPARENT,
+            Stroke::new(1., theme::CARD_STROKE),
+            egui::StrokeKind::Inside,
+        )));
+        put(s, galley, rect.center(), Align2::CENTER_CENTER);
+        return;
+    };
+    let galley = galley(ctx, label, 13., theme::ACCENT_INK, true);
+    let full = galley.size().x + 28.;
+    let fold = ease_in_out((t - 0.08) / 0.35);
+    let width = egui::emath::lerp(full..=30., fold);
+    // A quick press: in over 80 ms, back out as it folds.
+    let press = 1. - 0.06 * (t / 0.08).min(1.) * (1. - fold);
+    let center = right - vec2(width / 2., 0.);
+    let rect = Rect::from_center_size(center, vec2(width, 30.) * press);
+    s.push(Shape::rect_filled(rect, 15. * press, theme::ACCENT));
+    let fade = 1. - ease_out(t / 0.15);
+    if fade > 0. {
+        let at = (center - galley.size() / 2.).round();
+        s.push(multiply(Shape::galley(at, galley, theme::ACCENT_INK), fade));
+    }
+    // The check draws itself once the circle has formed.
+    let draw = ease_out((t - 0.3) / 0.3);
+    if draw > 0. {
+        let points = [
+            center + vec2(-5.5, 0.5),
+            center + vec2(-1.5, 4.5),
+            center + vec2(6., -4.),
+        ];
+        let first = points[0].distance(points[1]);
+        let total = first + points[1].distance(points[2]);
+        let reach = draw * total;
+        let mut line = vec![points[0]];
+        if reach <= first {
+            line.push(points[0].lerp(points[1], reach / first));
+        } else {
+            line.push(points[1]);
+            line.push(points[1].lerp(points[2], (reach - first) / (total - first)));
+        }
+        s.push(Shape::line(line, Stroke::new(2., theme::ACCENT_INK)));
+    }
+    let ring = (t - 0.3) / 0.6;
+    if (0. ..1.).contains(&ring) {
+        let e = ease_out(ring);
+        s.push(Shape::circle_stroke(
+            center,
+            15. + 12. * e,
+            Stroke::new(1.5, theme::ACCENT_TEXT.gamma_multiply(0.5 * (1. - e))),
+        ));
+    }
 }
 
 /// Job one: a commit message typed against the clock.
@@ -1181,22 +1302,21 @@ fn terminal(
     }
     y += line.size().y + 12.;
     s.push(Shape::galley(origin, line, theme::TEXT));
-    if finished(ob, 0) {
+    if let Some(t) = done_age(ob, 0, now) {
+        // Git answers once the check has drawn, a line at a time.
         let text = ob.texts[0].as_deref().unwrap_or(target);
-        put(
-            s,
-            mono(ctx, &format!("[main 3f2a1c9] {text}"), 13., theme::MUTED),
-            pos2(body.left(), y),
-            Align2::LEFT_TOP,
-        );
-        let summary = " 1 file changed, 4 insertions(+), 1 deletion(-)";
-        put(
-            s,
-            mono(ctx, summary, 13., theme::MUTED),
-            pos2(body.left(), y + 20.),
-            Align2::LEFT_TOP,
-        );
-        stamp(s, ctx, body, "Committed");
+        let output = [
+            format!("[main 3f2a1c9] {text}"),
+            " 1 file changed, 4 insertions(+), 1 deletion(-)".to_owned(),
+        ];
+        for (number, line) in output.iter().enumerate() {
+            let alpha = ease_out((t - 0.35 - number as f32 * 0.1) / 0.25);
+            if alpha > 0. {
+                let at = pos2(body.left(), y + number as f32 * 20.);
+                let line = mono(ctx, line, 13., theme::MUTED);
+                s.push(multiply(Shape::galley(at, line, theme::MUTED), alpha));
+            }
+        }
     } else if let Some(started) = ob.typing_started {
         let secs = (now - started) as f32;
         let wpm = words_per_minute(ob.typed.chars().count(), secs);
@@ -1206,10 +1326,11 @@ fn terminal(
         put(
             s,
             mono(ctx, &text, 12., theme::MUTED),
-            body.right_bottom() + vec2(0., 8.),
-            Align2::RIGHT_CENTER,
+            body.left_bottom() + vec2(0., -4.),
+            Align2::LEFT_CENTER,
         );
     }
+    action(s, ctx, ob, 0, body, now);
 }
 
 /// The grey line to say, or the take landing word by word.
@@ -1306,13 +1427,16 @@ fn review(s: &mut Vec<Shape>, ctx: &egui::Context, ob: &Onboarding, body: Rect, 
     y += 54.;
     let reply = Rect::from_min_max(
         pos2(body.left(), y),
-        pos2(body.right(), body.bottom() - 16.),
+        pos2(body.right(), body.bottom() - 36.),
     );
+    // The box's edge lights up as the reply goes out, then settles.
+    let glow = done_age(ob, 1, now).map_or(0., |t| 1. - ease_out(t / 0.8));
+    let edge = theme::CARD_STROKE.lerp_to_gamma(theme::ACCENT_TEXT, glow);
     s.push(Shape::Rect(egui::epaint::RectShape::new(
         reply,
         8,
         theme::FIELD,
-        Stroke::new(1., theme::CARD_STROKE),
+        Stroke::new(1., edge),
         egui::StrokeKind::Inside,
     )));
     speech(
@@ -1324,9 +1448,7 @@ fn review(s: &mut Vec<Shape>, ctx: &egui::Context, ob: &Onboarding, body: Rect, 
         reply.width() - 24.,
         now,
     );
-    if finished(ob, 1) {
-        stamp(s, ctx, body, "Replied");
-    }
+    action(s, ctx, ob, 1, body, now);
 }
 
 /// Job three: the email that says you are done.
@@ -1352,79 +1474,113 @@ fn mail(s: &mut Vec<Shape>, ctx: &egui::Context, ob: &Onboarding, body: Rect, no
         ));
     }
     speech(s, ctx, ob, 2, pos2(body.left(), y + 4.), body.width(), now);
-    if finished(ob, 2) {
-        stamp(s, ctx, body, "Sent");
-    }
+    action(s, ctx, ob, 2, body, now);
 }
 
-/// The last card: when you got out, and how each job went.
+/// The last card: how much faster speaking was, as one big number, and the
+/// time each job took, as bars that grow in once the card is in front.
 fn summary(s: &mut Vec<Shape>, ctx: &egui::Context, ob: &Onboarding, body: Rect, now: f64) {
-    let headline = format!("Out the door at {}.", ob.clock(now));
-    put(
-        s,
-        galley(ctx, &headline, 26., theme::TEXT, true),
-        body.left_top(),
-        Align2::LEFT_TOP,
-    );
-    let mut y = body.top() + 50.;
-    for (index, job) in JOBS.iter().enumerate() {
-        let how = if index == 0 { "Typed" } else { "Said" };
-        let (secs, wpm) = ob.scores[index].map_or(("–".to_owned(), "–".to_owned()), |score| {
-            (
-                format!("{:.1} s", score.secs),
-                format!("{:.0} wpm", score.wpm),
-            )
-        });
-        put(
-            s,
-            galley(ctx, job.name, 14., theme::TEXT, false),
-            pos2(body.left(), y),
-            Align2::LEFT_TOP,
-        );
-        put(
-            s,
-            galley(ctx, how, 14., theme::MUTED, false),
-            pos2(body.left() + 220., y),
-            Align2::LEFT_TOP,
-        );
-        put(
-            s,
-            galley(ctx, &secs, 14., theme::MUTED, false),
-            pos2(body.right() - 130., y),
-            Align2::RIGHT_TOP,
-        );
-        put(
-            s,
-            galley(ctx, &wpm, 14., theme::TEXT, true),
-            pos2(body.right(), y),
-            Align2::RIGHT_TOP,
-        );
-        y += 26.;
-    }
-    y += 6.;
-    s.push(Shape::line_segment(
-        [pos2(body.left(), y), pos2(body.right(), y)],
-        Stroke::new(1., theme::CARD_STROKE),
-    ));
-    y += 14.;
+    let age = if ob.act == Act::Done {
+        (now - ob.act_since) as f32
+    } else {
+        0.
+    };
     let said: Vec<f32> = ob.scores[1..].iter().flatten().map(|s| s.wpm).collect();
-    let verdict = match (ob.scores[0], said.is_empty()) {
-        (Some(typed), false) => {
-            let ratio = said.iter().sum::<f32>() / said.len() as f32 / typed.wpm.max(1.);
-            if ratio >= 1.05 {
-                format!("Speaking was {ratio:.1}× faster than typing.")
-            } else {
-                "Typing kept up this time. Try saying it in one breath.".to_owned()
-            }
-        }
-        _ => String::new(),
+    let ratio = ob.scores[0]
+        .filter(|_| !said.is_empty())
+        .map(|typed| said.iter().sum::<f32>() / said.len() as f32 / typed.wpm.max(1.));
+    // The number counts up from even while the card settles.
+    let count = enter(age, 0.5, 0.9);
+    let (big, line, note) = match ratio {
+        Some(ratio) if ratio >= 1.05 => (
+            format!("{:.1}×", 1. + (ratio - 1.) * count),
+            "faster speaking than typing",
+            format!(
+                "An hour of typing is about {:.0} minutes of talking.",
+                60. / ratio
+            ),
+        ),
+        Some(_) => (
+            "Even".to_owned(),
+            "typing kept up this time",
+            "Say each line in one breath and run it again.".to_owned(),
+        ),
+        None => ("–".to_owned(), "", String::new()),
     };
     put(
         s,
-        galley(ctx, &verdict, 16., theme::ACCENT_TEXT, true),
-        pos2(body.left(), y),
+        galley(ctx, &big, 56., theme::TEXT, true),
+        body.left_top() + vec2(0., -4.),
         Align2::LEFT_TOP,
     );
+    put(
+        s,
+        galley(ctx, line, 14., theme::ACCENT_TEXT, true),
+        body.left_top() + vec2(2., 70.),
+        Align2::LEFT_TOP,
+    );
+    let mut job = LayoutJob::simple(note, FontId::proportional(13.), theme::MUTED, 210.);
+    job.wrap.max_width = 210.;
+    let note = ctx.fonts_mut(|f| f.layout_job(job));
+    put(s, note, body.left_top() + vec2(2., 100.), Align2::LEFT_TOP);
+    // Time per job.
+    let left = body.left() + 270.;
+    s.push(Shape::line_segment(
+        [
+            pos2(left - 26., body.top()),
+            pos2(left - 26., body.bottom()),
+        ],
+        Stroke::new(1., theme::CARD_STROKE),
+    ));
+    let longest = ob
+        .scores
+        .iter()
+        .flatten()
+        .map(|s| s.secs)
+        .fold(1., f32::max);
+    let track = body.right() - left - 56.;
+    for (index, job) in JOBS.iter().enumerate() {
+        let y = body.top() + index as f32 * 58.;
+        let (how, color) = if index == 0 {
+            ("typed", theme::MUTED)
+        } else {
+            ("said", theme::ACCENT_TEXT)
+        };
+        put(
+            s,
+            galley(ctx, job.name, 13., theme::TEXT, false),
+            pos2(left, y),
+            Align2::LEFT_TOP,
+        );
+        let Some(score) = ob.scores[index] else {
+            continue;
+        };
+        let detail = format!("{how} · {:.0} wpm", score.wpm);
+        put(
+            s,
+            galley(ctx, &detail, 12., theme::MUTED, false),
+            pos2(body.right(), y + 1.),
+            Align2::RIGHT_TOP,
+        );
+        // Bars grow one after another, eased in and out as they move on screen.
+        let grow = ease_in_out((age - 0.6 - index as f32 * 0.12) / 0.7);
+        let width = (track * score.secs / longest * grow).max(8.);
+        let bar = Rect::from_min_size(pos2(left, y + 24.), vec2(width, 8.));
+        s.push(Shape::rect_filled(bar, 4., color));
+        let secs = galley(
+            ctx,
+            &format!("{:.1} s", score.secs * grow),
+            12.,
+            theme::MUTED,
+            false,
+        );
+        put(
+            s,
+            secs,
+            pos2(bar.right() + 8., bar.center().y),
+            Align2::LEFT_CENTER,
+        );
+    }
 }
 
 /// The overlay's dash and recording pill, `DASH_ZOOM` times larger, on their
