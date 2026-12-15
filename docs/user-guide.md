@@ -148,19 +148,21 @@ same from a terminal and prints the outcome.
 
 To run the focused app’s Output pipeline (smart punctuation, filler removal,
 phrase replacements, app style, and local Ollama transform when enabled with a
-model; dictation-only spoken commands and voice prompts stay off for typed text)
-on already-typed text in an entire field, press Windows-logo key + Shift + `R`,
-choose **Transform whole field** from the sparkle menu, or run
-`mumblctl transform-field`. Whole-field transform requires X11 with an
-identifiable non-terminal window (so terminals and unverified Wayland windows
-never receive `Ctrl+C`). Mumbl snapshots your clipboard (UTF-8 text, PNG, or
-empty; unsupported or oversized clipboards are refused rather than overwritten),
-captures the field with `Ctrl+A` / `Ctrl+C`, verifies the window and field
-contents remain unchanged after processing, replaces the field with
-`Ctrl+A` / `Ctrl+V`, and restores your previous clipboard after a brief settle
-window if nothing newer replaced it. If you edit, switch tabs, or change focus
-while the model works, Mumbl leaves the field untouched and puts the rewritten
-text on the clipboard.
+model; dictation-only spoken commands and voice prompts stay off for typed text,
+and indented code or bullet lists keep their spacing) on already-typed text in an
+entire field, press Windows-logo key + Shift + `R`, choose **Transform whole
+field** from the sparkle menu, or run `mumblctl transform-field`. Whole-field
+transform requires X11 with an identifiable non-terminal window: Mumbl blocks
+recognized standalone terminals (because `Ctrl+C` sends SIGINT in a shell), and
+you should avoid running it inside unrecognized terminals or IDE integrated
+terminal panes. Mumbl snapshots plain-text, PNG, or empty clipboards (rich HTML,
+copied files, and oversized clipboards are refused rather than downgraded or
+overwritten), captures the field with `Ctrl+A` / `Ctrl+C`, verifies focus and
+field contents right before replacing with `Ctrl+A` / `Ctrl+V`, and restores your
+previous clipboard after a brief settle window if nothing newer replaced it. If
+you edit, switch tabs, or change focus while the model works, Mumbl leaves the
+field untouched and puts the rewritten text on the clipboard (unless the
+clipboard now holds an unpreservable format).
 
 On X11, Mumbl returns focus to the original window before pasting. If it
 cannot identify that window, the selection changes or automatic paste is

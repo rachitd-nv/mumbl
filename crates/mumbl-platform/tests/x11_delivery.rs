@@ -226,8 +226,10 @@ fi
     assert_eq!(fs::read_to_string("clipboard").unwrap(), "saved clip");
 
     // Replace field: sends Ctrl+A then Ctrl+V and restores original clipboard.
-    let outcome = replace_focused_field("Hello world.", Some(&target), || true, || true).unwrap();
+    let (outcome, restore_failed) =
+        replace_focused_field("Hello world.", Some(&target), || true, || true).unwrap();
     assert_eq!(outcome, DeliveryOutcome::Attempted);
+    assert!(!restore_failed);
     assert_eq!(fs::read_to_string("pasted").unwrap(), "Hello world.");
     assert_eq!(fs::read_to_string("clipboard").unwrap(), "saved clip");
 
@@ -237,14 +239,16 @@ fi
     assert!(capture_focused_field(Some(&target), || true).is_err());
     assert_eq!(fs::read_to_string("clipboard").unwrap(), "");
 
-    // Unsupported clipboard target (e.g. JPEG) aborts before overwriting clipboard.
-    fs::write("targets", "image/jpeg\n").unwrap();
-    fs::write("clipboard", "jpeg-bytes").unwrap();
-    assert!(
-        capture_focused_field(Some(&target), || true)
-            .unwrap_err()
-            .to_string()
-            .contains("unsupported or oversized")
-    );
-    assert_eq!(fs::read_to_string("clipboard").unwrap(), "jpeg-bytes");
+    // Unsupported/rich clipboard target (JPEG or HTML alongside UTF8_STRING) aborts before overwriting.
+    for targets in ["image/jpeg\n", "UTF8_STRING\ntext/html\n"] {
+        fs::write("targets", targets).unwrap();
+        fs::write("clipboard", "rich-bytes").unwrap();
+        assert!(
+            capture_focused_field(Some(&target), || true)
+                .unwrap_err()
+                .is::<mumbl_platform::ClipboardUnavailable>(),
+            "{targets}"
+        );
+        assert_eq!(fs::read_to_string("clipboard").unwrap(), "rich-bytes");
+    }
 }

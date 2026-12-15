@@ -725,7 +725,9 @@ fn extract_suffix_voice_prompt(trimmed: &str) -> Option<VoicePrompt> {
     let without_final_mark = trimmed_inst.trim_end_matches(['.', '!', '?']);
     if without_final_mark.contains('\n')
         || without_final_mark.char_indices().any(|(i, c)| {
-            matches!(c, '.' | '!' | '?')
+            let abbrev = c == '.' && ends_with_abbreviation(&without_final_mark[..i]);
+            !abbrev
+                && matches!(c, '.' | '!' | '?')
                 && without_final_mark[i + c.len_utf8()..].starts_with(char::is_whitespace)
         })
     {
@@ -1052,6 +1054,13 @@ mod tests {
             VoicePromptMatch::Prompt(VoicePrompt {
                 instruction: "as a polite email".into(),
                 body: "Tell Sarah I cannot make Thursday.".into(),
+            })
+        );
+        assert_eq!(
+            extract_voice_prompt("Tell Sarah we are delayed. Rewrite this for Dr. Smith."),
+            VoicePromptMatch::Prompt(VoicePrompt {
+                instruction: "for Dr. Smith".into(),
+                body: "Tell Sarah we are delayed.".into(),
             })
         );
         assert_eq!(

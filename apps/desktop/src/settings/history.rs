@@ -191,9 +191,10 @@ impl MumblApp {
 
     fn clear_transcripts(&mut self, expected: Option<u64>) {
         self.history_clear_armed = None;
-        // Cancel any in-flight History rewrite before clearing so stale output
-        // can never be copied after the user cleared History.
+        // Cancel any in-flight or queued History rewrite before clearing so
+        // stale output can never be copied after the user cleared History.
         self.history_rewrite_job = None;
+        self.pending_history_rewrite = None;
         if let Err(error) = self.shared.clear_history(expected) {
             self.settings_cache.retry_clear = true;
             self.shared
@@ -309,7 +310,8 @@ impl MumblApp {
                 focus_ring(ui, &button, 5);
                 if button.clicked() {
                     let rewritten = rewrite_history_by_style(entry, &config, style);
-                    self.copy_in_settings(rewritten, rewrite_target);
+                    let clear_epoch = self.shared.history_clear_epoch.load(Ordering::SeqCst);
+                    self.copy_in_settings_checked(rewritten, rewrite_target, Some(clear_epoch));
                     ui.close();
                     return;
                 }
@@ -384,14 +386,30 @@ impl MumblApp {
     }
 
     pub(super) fn poll_history_rewrite(&mut self, ctx: &egui::Context) {
+        if let Some((at, epoch, text)) = self.pending_history_rewrite.take()
+            && epoch == self.settings_cache.history_epoch
+        {
+            if self.settings_cache.pending_copy.is_none() {
+                let clear_epoch = self.shared.history_clear_epoch.load(Ordering::SeqCst);
+                self.copy_in_settings_checked(
+                    text,
+                    feedback::Copied::HistoryRewrite { at, epoch },
+                    Some(clear_epoch),
+                );
+            } else {
+                self.pending_history_rewrite = Some((at, epoch, text));
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
         let Some(job) = &self.history_rewrite_job else {
             return;
         };
         match job.receiver.try_recv() {
             Ok(result) => {
+                let job_at = job.at;
                 let job_epoch = job.epoch;
                 let target = feedback::Copied::HistoryRewrite {
-                    at: job.at,
+                    at: job_at,
                     epoch: job_epoch,
                 };
                 self.history_rewrite_job = None;
@@ -401,7 +419,14 @@ impl MumblApp {
                 }
                 match result {
                     Ok(rewritten) => {
-                        self.copy_in_settings(rewritten, target);
+                        if self.settings_cache.pending_copy.is_none() {
+                            let clear_epoch =
+                                self.shared.history_clear_epoch.load(Ordering::SeqCst);
+                            self.copy_in_settings_checked(rewritten, target, Some(clear_epoch));
+                        } else {
+                            self.pending_history_rewrite = Some((job_at, job_epoch, rewritten));
+                            ctx.request_repaint_after(Duration::from_millis(50));
+                        }
                     }
                     Err(error) => {
                         self.shared

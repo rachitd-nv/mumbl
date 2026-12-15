@@ -974,18 +974,52 @@ fn clean_tokens(
     if !substantive && !explicit_command && originally_substantive {
         return String::new();
     }
-    let mut output = format_tokens(&ts, options.smart_punctuation);
-    for replacement in replacements {
-        if replacement.whole_word {
-            let from = replacement.from.trim();
-            if !from.is_empty() {
-                output = replace_whole_words(&output, from, &replacement.to);
-            }
-        } else if !replacement.from.is_empty() {
-            output = output.replace(&replacement.from, &replacement.to);
-        }
+    let (output, protected_ranges) = format_tokens(&ts, options.smart_punctuation);
+    apply_replacements_preserving(&output, &protected_ranges, replacements)
+}
+
+/// Applies ordered phrase replacements only outside `protected_ranges` so
+/// spliced clipboard literals are never mutated by replacement rules.
+fn apply_replacements_preserving(
+    text: &str,
+    protected_ranges: &[(usize, usize)],
+    replacements: &[Replacement],
+) -> String {
+    if replacements.is_empty() {
+        return text.to_owned();
     }
-    output
+    let apply = |segment: &str| {
+        let mut out = segment.to_owned();
+        for replacement in replacements {
+            if replacement.whole_word {
+                let from = replacement.from.trim();
+                if !from.is_empty() {
+                    out = replace_whole_words(&out, from, &replacement.to);
+                }
+            } else if !replacement.from.is_empty() {
+                out = out.replace(&replacement.from, &replacement.to);
+            }
+        }
+        out
+    };
+    if protected_ranges.is_empty() {
+        return apply(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for &(start, end) in protected_ranges {
+        let start = start.clamp(cursor, text.len());
+        let end = end.clamp(start, text.len());
+        if start > cursor {
+            out.push_str(&apply(&text[cursor..start]));
+        }
+        out.push_str(&text[start..end]);
+        cursor = end;
+    }
+    if cursor < text.len() {
+        out.push_str(&apply(&text[cursor..]));
+    }
+    out
 }
 
 /// Byte length of `needle` at the start of `hay`, compared case-insensitively.
@@ -1020,8 +1054,9 @@ fn replace_whole_words(text: &str, from: &str, to: &str) -> String {
     out
 }
 
-fn format_tokens(ts: &[Token], smart: bool) -> String {
+fn format_tokens(ts: &[Token], smart: bool) -> (String, Vec<(usize, usize)>) {
     let mut out = String::new();
+    let mut protected_ranges = Vec::new();
     let mut pending_space = false;
     let mut capitalize = true;
     let mut after_sentence_period = false;
@@ -1095,14 +1130,18 @@ fn format_tokens(ts: &[Token], smart: bool) -> String {
             out.push_str(&word);
             capitalize = false;
         } else {
+            let start = out.len();
             out.push_str(&t.text);
+            if t.spliced {
+                protected_ranges.push((start, out.len()));
+            }
             if matches!(t.kind, Kind::Literal | Kind::Word) {
                 capitalize = false;
             }
         }
         if t.spliced {
             last_was_spliced = true;
-        } else {
+        } else if !(t.kind == Kind::Mark && matches!(t.text.as_str(), ")" | "]" | "}")) {
             paragraph_has_non_spliced = true;
             last_was_spliced = false;
         }
@@ -1118,7 +1157,7 @@ fn format_tokens(ts: &[Token], smart: bool) -> String {
     if smart {
         finish_paragraph(&mut out, last_was_spliced, paragraph_has_non_spliced);
     }
-    out
+    (out, protected_ranges)
 }
 fn sentence_period(ts: &[Token], i: usize) -> bool {
     if ts[i].text != "." {
@@ -2765,7 +2804,8 @@ mod tests {
             clean_text_after_with_clipboard("my clipboard", &[], &options, None, Some("hello")),
             "\"hello\""
         );
-        // Prose ending with "my clipboard" places the final period outside the closing quote.
+        // Prose ending with "my clipboard" places the final period outside the closing quote,
+        // including when followed by a closing delimiter like ')'.
         assert_eq!(
             clean_text_after_with_clipboard(
                 "check my clipboard",
@@ -2775,6 +2815,40 @@ mod tests {
                 Some("hello")
             ),
             "Check \"hello\"."
+        );
+        assert_eq!(
+            clean_text_after_with_clipboard(
+                "see (my clipboard)",
+                &[],
+                &options,
+                None,
+                Some("hello")
+            ),
+            "See (\"hello\")."
+        );
+        // Phrase replacements (whole-word and substring) apply to spoken prose only,
+        // never mutating spliced clipboard content.
+        let rules = [
+            Replacement {
+                from: "jira".into(),
+                to: "JIRA".into(),
+                whole_word: true,
+            },
+            Replacement {
+                from: "foo".into(),
+                to: "BAR".into(),
+                whole_word: false,
+            },
+        ];
+        assert_eq!(
+            clean_text_after_with_clipboard(
+                "open jira for foo and my clipboard",
+                &rules,
+                &options,
+                None,
+                Some("jira foo_id")
+            ),
+            "Open JIRA for BAR and \"jira foo_id\"."
         );
     }
 }

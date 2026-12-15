@@ -287,6 +287,15 @@ impl MumblApp {
     }
 
     pub(super) fn copy_in_settings(&mut self, text: String, target: Copied) {
+        self.copy_in_settings_checked(text, target, None);
+    }
+
+    pub(super) fn copy_in_settings_checked(
+        &mut self,
+        text: String,
+        target: Copied,
+        history_clear_epoch: Option<u64>,
+    ) {
         if self.settings_cache.pending_copy.is_some() {
             return;
         }
@@ -295,11 +304,17 @@ impl MumblApp {
         self.settings_cache.last_copy = None;
         self.settings_cache.pending_copy = Some(rx);
         thread::spawn(move || {
-            match shared.copy_manually(&text) {
-                Ok(()) => {
-                    let _ = tx.send(target);
+            // Re-check clear epoch right before touching the clipboard so a
+            // queued History copy cannot republish entries cleared meanwhile.
+            let cleared = history_clear_epoch
+                .is_some_and(|epoch| shared.history_clear_epoch.load(Ordering::SeqCst) != epoch);
+            if !cleared {
+                match shared.copy_manually(&text) {
+                    Ok(()) => {
+                        let _ = tx.send(target);
+                    }
+                    Err(error) => shared.set_error(format!("Could not copy. {error:#}")),
                 }
-                Err(error) => shared.set_error(format!("Could not copy. {error:#}")),
             }
             drop(tx);
             shared.repaint();

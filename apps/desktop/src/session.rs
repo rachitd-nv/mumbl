@@ -114,6 +114,9 @@ pub(crate) struct Shared {
     pub(crate) history: Mutex<Vec<crate::history::HistoryEntry>>,
     history_path: PathBuf,
     pub(crate) history_revision: AtomicU64,
+    /// Incremented whenever History is cleared so queued async History copies
+    /// cannot publish cleared entries to the clipboard.
+    pub(crate) history_clear_epoch: AtomicU64,
     pub(crate) model_installing: AtomicBool,
     pub(crate) push_to_talk_ready: AtomicBool,
     /// A recording was started by holding the dash; the X11 input thread stops
@@ -215,6 +218,7 @@ impl Shared {
             history: Mutex::new(history),
             history_path,
             history_revision: AtomicU64::new(0),
+            history_clear_epoch: AtomicU64::new(0),
             model_installing: AtomicBool::new(false),
             push_to_talk_ready: AtomicBool::new(false),
             mouse_release_pending: AtomicBool::new(false),
@@ -505,31 +509,35 @@ impl Shared {
         if raw.trim().is_empty() {
             return Err(NoSpeechDetected.into());
         }
-        let (app, window, terminal) =
+        let (app, window, terminal, any_terminal) =
             lock(&self.focus_target)
                 .as_ref()
-                .map_or((None, None, false), |t| {
+                .map_or((None, None, false, false), |t| {
                     (
                         t.app_name.clone(),
                         Some(t.window_id.clone()),
                         mumbl_platform::is_terminal(Some(t)),
+                        mumbl_platform::is_any_terminal(Some(t)),
                     )
                 });
         let style = mumbl_core::style_for(&config.app_profiles, app.as_deref());
         let mut cleanup_options = style.options(&config.text_cleanup);
         cleanup_options.vocabulary = config.vocabulary.clone();
-        // Require clipboard-splice permission both at recording start and at
-        // completion, matching keep_history's two-point revocation semantics.
-        let splice_allowed = cleanup_options.english
+        // Require clipboard-splice permission at recording start, before the
+        // read, AND after the read completes so revocation mid-read takes effect.
+        let mut splice_allowed = cleanup_options.english
             && cleanup_options.spoken_commands
             && cleanup_options.spoken_clipboard_splice
             && lock(&self.config).text_cleanup.spoken_clipboard_splice;
+        let mut clipboard_splice = (splice_allowed
+            && mumbl_core::has_clipboard_splice_trigger(&raw))
+        .then(mumbl_platform::clipboard_text)
+        .flatten();
+        if splice_allowed && !lock(&self.config).text_cleanup.spoken_clipboard_splice {
+            splice_allowed = false;
+            clipboard_splice = None;
+        }
         cleanup_options.spoken_clipboard_splice = splice_allowed;
-        // Read the clipboard outside the machine lock and only when the user
-        // opted in and actually spoke an unescaped "my clipboard" phrase.
-        let clipboard_splice = (splice_allowed && mumbl_core::has_clipboard_splice_trigger(&raw))
-            .then(mumbl_platform::clipboard_text)
-            .flatten();
         let previous = continuation(lock(&self.last_delivery).as_ref(), &window, terminal);
         let mut transcript = lock(&self.machine).finish_after_with_clipboard(
             id,
@@ -607,7 +615,7 @@ impl Shared {
         transcript.cleaned = mumbl_core::apply_dictation_signature(
             &transcript.cleaned,
             &config.dictation_signature,
-            terminal || style == mumbl_core::AppStyle::Raw,
+            any_terminal || style == mumbl_core::AppStyle::Raw,
         );
         self.remember(&transcript, app, config.keep_history);
         self.set_status("Transcript ready");
@@ -777,6 +785,7 @@ impl Shared {
         let deleted = crate::history::delete_at(&self.history_path);
         history.clear();
         *lock(&self.last_delivery) = None;
+        self.history_clear_epoch.fetch_add(1, Ordering::SeqCst);
         self.history_revision.fetch_add(1, Ordering::SeqCst);
         deleted
     }
@@ -1664,9 +1673,11 @@ mod tests {
         assert!(!revoked.contains("secret-token"), "{revoked}");
         assert!(revoked.contains("my clipboard"), "{revoked}");
 
-        // Terminals never receive the dictation signature.
-        let term = run("git status", Some("Gnome Terminal"));
-        assert_eq!(term, "Git status.");
+        // All recognised terminals (including xterm-family) never receive the dictation signature.
+        for terminal in ["Gnome Terminal", "XTerm", "UXTerm", "URxvt", "Rxvt"] {
+            let term = run("git status", Some(terminal));
+            assert_eq!(term, "Git status.", "{terminal}");
+        }
     }
 }
 

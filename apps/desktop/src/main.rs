@@ -112,6 +112,7 @@ impl MumblApp {
             history_limit: overlay::HISTORY_PAGE,
             history_clear_armed: None,
             history_rewrite_job: None,
+            pending_history_rewrite: None,
             ollama_model_query: String::new(),
             settings_open: false,
             hover_left_at: None,

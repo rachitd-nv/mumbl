@@ -41,6 +41,7 @@ impl MumblApp {
         if self.settings_page == SettingsPage::History {
             self.history_clear_armed = None;
             self.history_rewrite_job = None;
+            self.pending_history_rewrite = None;
             self.settings_cache.history_epoch += 1;
         }
         self.settings_cache.focus = None;
@@ -59,6 +60,7 @@ impl MumblApp {
         self.flush_vocabulary();
         self.history_clear_armed = None;
         self.history_rewrite_job = None;
+        self.pending_history_rewrite = None;
         self.ollama_model_query.clear();
         self.settings_cache.pending_copy = None;
         self.settings_cache.last_copy = None;

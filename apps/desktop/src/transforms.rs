@@ -652,6 +652,76 @@ pub(crate) fn run_output_pipeline(
     run_output_pipeline_at(text, app, config, OLLAMA_CHAT_URL, is_current)
 }
 
+fn looks_structured_or_code(text: &str) -> bool {
+    text.lines().any(|line| {
+        line.starts_with('\t')
+            || line.starts_with("  ")
+            || line.trim_start().starts_with("- ")
+            || line.trim_start().starts_with("* ")
+            || line.trim_start().starts_with("# ")
+            || line.trim_start().starts_with("```")
+            || line.contains('{')
+            || line.contains('}')
+            || line.contains("::")
+            || line.contains("=>")
+            || line.contains("//")
+    })
+}
+
+fn apply_ordered_replacements(text: &str, replacements: &[mumbl_core::Replacement]) -> String {
+    // Preserve exact leading whitespace, indentation, and code spacing by
+    // applying only replacements when text is structured or Raw.
+    if replacements.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = text.to_owned();
+    for rule in replacements {
+        if rule.whole_word {
+            let from = rule.from.trim();
+            if !from.is_empty() {
+                out = replace_whole_word_exact(&out, from, &rule.to);
+            }
+        } else if !rule.from.is_empty() {
+            out = out.replace(&rule.from, &rule.to);
+        }
+    }
+    out
+}
+
+fn replace_whole_word_exact(text: &str, from: &str, to: &str) -> String {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        let mut chars = rest.char_indices();
+        let mut matched = Some(0usize);
+        for n in from.chars() {
+            match chars.next() {
+                Some((_, c)) if c.to_lowercase().eq(n.to_lowercase()) => {}
+                _ => {
+                    matched = None;
+                    break;
+                }
+            }
+        }
+        if matched.is_some() {
+            let len = chars.next().map_or(rest.len(), |(idx, _)| idx);
+            if text[..i].chars().next_back().is_none_or(|c| !is_word(c))
+                && rest[len..].chars().next().is_none_or(|c| !is_word(c))
+            {
+                out.push_str(to);
+                i += len;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn run_output_pipeline_at(
     text: &str,
     app: Option<&str>,
@@ -661,15 +731,20 @@ fn run_output_pipeline_at(
 ) -> Result<(String, &'static str)> {
     let style = mumbl_core::style_for(&config.app_profiles, app);
     // Typed fields are not spoken dictation: disable voice-only commands,
-    // self-corrections, clipboard splice, and spoken-number rewriting so
-    // ordinary words like "comma", "scratch that", or "one or two" stay intact.
-    let mut options = style.options(&config.text_cleanup);
-    options.spoken_commands = false;
-    options.self_corrections = false;
-    options.spoken_clipboard_splice = false;
-    options.normalize_numbers_dates = false;
-    let mut cleaned = mumbl_core::clean_text_with_options(text, &config.replacements, &options);
-    cleaned = style.finish(cleaned);
+    // self-corrections, clipboard splice, and spoken-number rewriting.
+    // Structured text (code, indentation, bullet lists) and Raw apps keep their
+    // exact spacing and capitalization; only ordered phrase replacements run.
+    let cleaned = if style == mumbl_core::AppStyle::Raw || looks_structured_or_code(text) {
+        apply_ordered_replacements(text, &config.replacements)
+    } else {
+        let mut options = style.options(&config.text_cleanup);
+        options.spoken_commands = false;
+        options.self_corrections = false;
+        options.spoken_clipboard_splice = false;
+        options.normalize_numbers_dates = false;
+        let cleaned = mumbl_core::clean_text_with_options(text, &config.replacements, &options);
+        style.finish(cleaned)
+    };
     if cleaned.trim().is_empty() {
         bail!("Nothing left after cleanup.");
     }
@@ -713,6 +788,14 @@ pub(crate) fn transform_field(shared: &Arc<Shared>, target: Option<FocusTarget>)
     true
 }
 
+fn copy_fallback_preserving_unavailable(text: &str, note: &'static str) -> Result<&'static str> {
+    if mumbl_platform::snapshot_clipboard() == mumbl_platform::ClipboardSnapshot::Unavailable {
+        return Err(mumbl_platform::ClipboardUnavailable.into());
+    }
+    mumbl_platform::copy_text(text)?;
+    Ok(note)
+}
+
 fn transform_whole_field(shared: &Shared, target: Option<FocusTarget>) -> Result<&'static str> {
     let session = {
         let machine = lock(&shared.machine);
@@ -750,12 +833,10 @@ fn transform_whole_field(shared: &Shared, target: Option<FocusTarget>) -> Result
     let input_changed =
         || shared.last_deselect_input.load(Ordering::SeqCst) != input_before_capture;
     if input_changed() {
-        mumbl_platform::copy_text(&result)?;
-        return Ok("Input changed; copied.");
+        return copy_fallback_preserving_unavailable(&result, "Input changed; copied.");
     }
     if !mumbl_platform::is_window_active(valid_target) {
-        mumbl_platform::copy_text(&result)?;
-        return Ok("Focus changed; copied.");
+        return copy_fallback_preserving_unavailable(&result, "Focus changed; copied.");
     }
     // Re-read the focused field right before replacement so shortcut edits
     // (Ctrl+V, Ctrl+Z), browser tab switches (Ctrl+Tab), or focus moves to
@@ -763,28 +844,38 @@ fn transform_whole_field(shared: &Shared, target: Option<FocusTarget>) -> Result
     match mumbl_platform::capture_focused_field(Some(valid_target), idle) {
         Ok(current) if current == captured => {}
         Ok(_) => {
-            mumbl_platform::copy_text(&result)?;
-            return Ok("Field changed; copied.");
+            return copy_fallback_preserving_unavailable(&result, "Field changed; copied.");
         }
-        Err(_) => {
+        Err(error) => {
             if !idle() {
                 bail!("Dictation started.");
             }
-            mumbl_platform::copy_text(&result)?;
-            return Ok("Field changed; copied.");
+            if error
+                .chain()
+                .any(|cause| cause.is::<mumbl_platform::ClipboardUnavailable>())
+            {
+                return Err(error);
+            }
+            return copy_fallback_preserving_unavailable(&result, "Field changed; copied.");
         }
     }
-    let mut changed = false;
-    let outcome = mumbl_platform::replace_focused_field(&result, Some(valid_target), idle, || {
-        changed = input_changed();
-        !changed
-    })?;
+    let changed = std::cell::Cell::new(false);
+    let (outcome, restore_failed) =
+        mumbl_platform::replace_focused_field(&result, Some(valid_target), idle, || {
+            let edited = input_changed();
+            changed.set(edited);
+            !edited
+        })?;
     match outcome {
         DeliveryOutcome::Attempted => {
             *lock(&shared.last_delivery) = None;
-            Ok(success_note)
+            if restore_failed {
+                Ok("Pasted; restore failed.")
+            } else {
+                Ok(success_note)
+            }
         }
-        DeliveryOutcome::ManualRequired if changed => Ok("Input changed; copied."),
+        DeliveryOutcome::ManualRequired if changed.get() => Ok("Input changed; copied."),
         DeliveryOutcome::ManualRequired => Ok("Copied; paste it in."),
         DeliveryOutcome::ClipboardChanged => bail!("Clipboard changed; try again."),
         DeliveryOutcome::Cancelled => bail!("Dictation started."),
@@ -1063,8 +1154,11 @@ impl MumblApp {
                     .iter()
                     .any(|m| m.name.eq_ignore_ascii_case(&query));
             if commit_enter {
-                if let Some(first) = filtered.first() {
-                    *current = first.name.clone();
+                let exact = filtered
+                    .iter()
+                    .find(|m| m.name.eq_ignore_ascii_case(&query));
+                if let Some(chosen) = exact.or_else(|| filtered.first()) {
+                    *current = chosen.name.clone();
                     self.ollama_model_query.clear();
                     ui.close();
                     return;
@@ -1873,6 +1967,16 @@ mod tests {
         let (kept_trigger, _) =
             run_output_pipeline(prose_trigger, Some("Firefox"), &config, || true).unwrap();
         assert_eq!(kept_trigger, prose_trigger);
+
+        // Structured code and bullet lists keep their indentation and exact layout.
+        let code = "fn main() {\n    println!(\"hi\");\n}";
+        let (kept_code, _) = run_output_pipeline(code, Some("Code"), &config, || true).unwrap();
+        assert_eq!(kept_code, code);
+
+        let bullets = "- item one\n- item two";
+        let (kept_bullets, _) =
+            run_output_pipeline(bullets, Some("Notes"), &config, || true).unwrap();
+        assert_eq!(kept_bullets, bullets);
 
         // Filler-only text never wipes a field to empty.
         assert!(run_output_pipeline("um, uh.", Some("Slack"), &config, || true).is_err());
