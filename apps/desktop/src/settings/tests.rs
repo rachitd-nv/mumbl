@@ -1521,7 +1521,7 @@ fn try_box_previews_cleanup_and_replacements_without_saving() {
         out.textures_delta.clear();
         out
     };
-    let field = label(&out, "um see you tuesday I mean wednesday").center();
+    let field = label(&out, "Sample sentence").center();
     for pressed in [true, false] {
         step(&mut app, pointer(field, pressed));
     }
@@ -1531,6 +1531,11 @@ fn try_box_previews_cleanup_and_replacements_without_saving() {
     );
     let out = step(&mut app, vec![]);
     label(&out, "I use Mumbl daily.");
+    // A trailing spoken line break is named, since it is invisible otherwise.
+    step(&mut app, vec![egui::Event::Text(" new line".into())]);
+    let out = step(&mut app, vec![]);
+    label(&out, "I use Mumbl daily.");
+    label(&out, "Then a line break.");
     assert!(lock(&app.shared.history).is_empty());
     assert!(!path.exists());
     assert_eq!(lock(&app.shared.config).replacements.len(), 1);

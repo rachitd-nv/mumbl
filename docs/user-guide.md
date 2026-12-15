@@ -266,7 +266,7 @@ Enter the phrase your speech model commonly produces on the left and the desired
 
 ## Try your rules
 
-At the bottom of **Settings → Output**, **Try it** previews what a dictation would insert. Type a sentence the way you would say it, for example `um see you tuesday I mean wednesday comma new line thanks`, and pick the app style to preview. The result updates as you type and uses your current cleanup switches and phrase replacements. The preview runs locally and does not save to History, copy to the clipboard or run Transforms.
+At the bottom of **Settings → Output**, **Try it** previews what cleanup makes of a new dictation. Type a sentence the way you would say it, for example `um see you tuesday I mean wednesday comma new line thanks`, and pick the app style to preview. The result updates as you type and uses your current cleanup switches and phrase replacements. The preview runs locally and does not save to History, copy to the clipboard or run Transforms. A real dictation can still differ: the speech model may already add capitals and punctuation, a dictation that continues the previous one in the same window gets a joining space or the next list number, and auto-applied Transforms rewrite the text afterwards.
 
 ## Diagnostics and recovery
 
