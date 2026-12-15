@@ -38,6 +38,11 @@ const SETTLE: f32 = 0.4;
 const SETTLE_DELAY: f32 = 0.06;
 /// A finished job holds this long before the next window comes forward.
 const DONE_BEAT: f64 = 1.2;
+/// The Polish page's draft until you say your own.
+pub(super) const ROUGH: &str =
+    "So um, I think we should, like, merge the crash fix tonight and, uh, tell the team.";
+/// What Polish makes of `ROUGH`; shown as is when no local model is set up.
+pub(super) const SMOOTH: &str = "I think we should merge the crash fix tonight and tell the team.";
 
 pub(crate) struct Job {
     pub(crate) name: &'static str,
@@ -118,7 +123,7 @@ impl Act {
             ),
             Self::Polish => (
                 "One more thing: Polish.",
-                "Mumbl can tidy what you said with a model that runs on your machine.",
+                "Say something rough, or use the draft, then press Polish.",
             ),
         }
     }
@@ -175,6 +180,12 @@ pub(crate) struct Onboarding {
     /// When the last job was finished; the clock stops there.
     finished_at: Option<f64>,
     pub(super) added: Vec<String>,
+    /// A local model at work on the Polish page's draft.
+    polishing: Option<std::sync::mpsc::Receiver<anyhow::Result<String>>>,
+    /// The polished draft and when it arrived.
+    pub(super) polished: Option<(String, f64)>,
+    /// Replaces the Polish page's note: an error, or why it shows the example.
+    polish_note: Option<String>,
 }
 
 impl Onboarding {
@@ -209,7 +220,20 @@ impl Onboarding {
             done_at: None,
             finished_at: None,
             added: Vec::new(),
+            polishing: None,
+            polished: None,
+            polish_note: None,
         }
+    }
+
+    /// Whether the dash takes dictation in this act.
+    fn saying(&self) -> bool {
+        matches!(self.act, Act::Job(index) if index > 0) || self.act == Act::Polish
+    }
+
+    /// The Polish page's text: the example, or what you said.
+    fn draft(&self) -> &str {
+        self.take.as_ref().map_or(ROUGH, |(text, _)| text)
     }
 
     /// The window stack's position: the window in front, fractional while
@@ -241,6 +265,9 @@ impl Onboarding {
         self.recording_since = None;
         self.spoken_secs = None;
         self.since = None;
+        self.polishing = None;
+        self.polished = None;
+        self.polish_note = None;
     }
 
     fn restart(&mut self, now: f64) {
@@ -449,10 +476,11 @@ impl MumblApp {
             onboarding_keys(ui, &mut ob, now);
         }
         self.onboarding_take(&mut ob, phase, now);
+        self.onboarding_draft(&mut ob, now);
         captions(ui.ctx(), &ob, center, now);
         deck(ui, &mut ob, center, now, dt);
-        let saying = matches!(ob.act, Act::Job(index) if index > 0);
-        let processing = saying && phase_busy(phase) && phase != SessionPhase::Recording;
+        let processing = ob.saying() && phase_busy(phase) && phase != SessionPhase::Recording
+            || ob.polishing.is_some();
         dash(
             ui.ctx(),
             center + vec2(0., 200.),
@@ -473,7 +501,7 @@ impl MumblApp {
                 Act::Job(0) => {}
                 Act::Job(index) => self.onboarding_say(ui, &mut ob, row, now, phase, index),
                 Act::Done => self.onboarding_done(ui, &mut ob, row, now),
-                Act::Polish => closed = self.onboarding_polish(ui, row),
+                Act::Polish => closed = self.onboarding_polish(ui, &mut ob, row, now),
             }
         });
         // Enter does each step's main action.
@@ -489,6 +517,7 @@ impl MumblApp {
                     ob.done_at = Some(now);
                 }
                 Act::Done => ob.go(Act::Polish, now),
+                Act::Polish if !closed && ob.polished.is_none() => self.start_polish(&mut ob, now),
                 Act::Polish if !closed => {
                     self.start_dictating();
                     closed = true;
@@ -699,7 +728,7 @@ impl MumblApp {
         now: f64,
         dt: f32,
     ) -> f32 {
-        let saying = matches!(ob.act, Act::Job(index) if index > 0);
+        let saying = ob.saying();
         let (loudness, peak, live) = if ob.act == Act::Wake {
             if phase_busy(phase) {
                 ob.microphone = None;
@@ -796,6 +825,59 @@ impl MumblApp {
                 ob.done_at = Some(now);
             }
         }
+    }
+
+    /// On the Polish page, dictation replaces the draft, and a finished
+    /// polish lands.
+    fn onboarding_draft(&mut self, ob: &mut Onboarding, now: f64) {
+        if ob.act != Act::Polish {
+            return;
+        }
+        if let Some(receiver) = &ob.polishing {
+            match receiver.try_recv() {
+                Ok(Ok(text)) => ob.polished = Some((text, now)),
+                Ok(Err(error)) => ob.polish_note = Some(format!("Polish could not run: {error:#}")),
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            }
+            ob.polishing = None;
+        }
+        let revision = self.shared.history_revision.load(Ordering::SeqCst);
+        let since = *ob.since.get_or_insert(revision);
+        if revision > since
+            && let Some(entry) = lock(&self.shared.history).last()
+        {
+            ob.since = Some(revision);
+            ob.take = Some((entry.text.clone(), now));
+            ob.polished = None;
+            ob.polish_note = None;
+        }
+    }
+
+    /// Polishes the draft with the local model, or shows the example when
+    /// there is none.
+    fn start_polish(&self, ob: &mut Onboarding, now: f64) {
+        if ob.polishing.is_some() {
+            return;
+        }
+        let config = lock(&self.shared.config).transforms.clone();
+        ob.polish_note = None;
+        if !config.enabled || config.model.trim().is_empty() {
+            ob.polish_note = Some(
+                "No local model is set up yet, so this is the example. Set up Polish with \
+                 Ollama and it runs on your own words; nothing leaves your computer."
+                    .to_owned(),
+            );
+            ob.take = None;
+            ob.polished = Some((SMOOTH.to_owned(), now));
+            return;
+        }
+        let draft = ob.draft().to_owned();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(crate::transforms::transform(&config, &draft, || true));
+        });
+        ob.polishing = Some(receiver);
     }
 
     fn onboarding_wake(&mut self, ui: &mut Ui, ob: &mut Onboarding, row: Rect, now: f64) {
@@ -937,17 +1019,7 @@ impl MumblApp {
             let hold = self.shared.push_to_talk_ready.load(Ordering::SeqCst);
             centered_row(ui, row, "hold", |ui| {
                 ui.spacing_mut().item_spacing.x = 8.;
-                ui.label(egui::RichText::new("Hold").size(14.));
-                if hold {
-                    key_cap(ui, "Ctrl");
-                    ui.label(muted("+").size(13.));
-                    key_cap(ui, "Super");
-                } else {
-                    ui.label(
-                        egui::RichText::new("the dash at the bottom of your screen").size(14.),
-                    );
-                }
-                ui.label(egui::RichText::new("and say it.").size(14.));
+                how_to_say(ui, hold, "and say it.");
             });
         }
     }
@@ -964,9 +1036,33 @@ impl MumblApp {
         });
     }
 
-    /// The Polish page's buttons. True once Start dictating has closed
-    /// Settings.
-    fn onboarding_polish(&mut self, ui: &mut Ui, row: Rect) -> bool {
+    /// The Polish page's buttons: Polish first, then the way out. True once
+    /// Start dictating has closed Settings.
+    fn onboarding_polish(&mut self, ui: &mut Ui, ob: &mut Onboarding, row: Rect, now: f64) -> bool {
+        if ob.polishing.is_some() {
+            let text = "Polishing on this computer…";
+            let painter = ui.painter();
+            painter.text(
+                row.center(),
+                Align2::CENTER_CENTER,
+                text,
+                font(14., false),
+                theme::MUTED,
+            );
+            return false;
+        }
+        if ob.polished.is_none() {
+            let hold = self.shared.push_to_talk_ready.load(Ordering::SeqCst);
+            centered_row(ui, row, "polish-it", |ui| {
+                ui.spacing_mut().item_spacing.x = 8.;
+                how_to_say(ui, hold, "to say your own, or");
+                ui.add_space(4.);
+                if primary_button(ui, "Polish", true).clicked() {
+                    self.start_polish(ob, now);
+                }
+            });
+            return false;
+        }
         let ready = !lock(&self.shared.config).transforms.model.is_empty();
         centered_row(ui, row, "polish", |ui| {
             ui.spacing_mut().item_spacing.x = 12.;
@@ -989,6 +1085,20 @@ impl MumblApp {
         self.edit_config(|c| c.setup_done = true);
         self.close_settings();
     }
+}
+
+/// "Hold Ctrl + Super" or "Hold the dash at the bottom of your screen",
+/// then `then`.
+fn how_to_say(ui: &mut Ui, hold: bool, then: &str) {
+    ui.label(egui::RichText::new("Hold").size(14.));
+    if hold {
+        key_cap(ui, "Ctrl");
+        ui.label(muted("+").size(13.));
+        key_cap(ui, "Super");
+    } else {
+        ui.label(egui::RichText::new("the dash at the bottom of your screen").size(14.));
+    }
+    ui.label(egui::RichText::new(then).size(14.));
 }
 
 /// Keys go straight into the terminal; there is no text field to focus.
@@ -1679,7 +1789,95 @@ fn summary(s: &mut Vec<Shape>, ctx: &egui::Context, ob: &Onboarding, body: Rect,
 /// The Polish demo: a rambling line as dictated, then filler words fade out
 /// and the sentence closes up around them, and the Polish button checks.
 fn polish(s: &mut Vec<Shape>, ctx: &egui::Context, ob: &Onboarding, body: Rect, now: f64) {
-    // Each word as dictated, and what Polish makes of it; None drops it.
+    let draft = ob.draft();
+    // Seconds since the polished text arrived.
+    let age = ob.polished.as_ref().map(|(_, at)| (now - at) as f32);
+    let label = match (age, ob.polishing.is_some(), ob.take.is_some()) {
+        (Some(age), ..) if age > 0.6 => "After Polish",
+        (_, true, _) => "Polishing…",
+        (_, _, true) => "As you said it",
+        _ => "A rough draft",
+    };
+    put(
+        s,
+        galley(ctx, label, 12., theme::MUTED, true),
+        body.left_top(),
+        Align2::LEFT_TOP,
+    );
+    let at = body.left_top() + vec2(0., 30.);
+    match &ob.polished {
+        Some((text, _)) if draft == ROUGH && text == SMOOTH => {
+            word_by_word(s, ctx, at, age.unwrap_or(0.));
+        }
+        polished => {
+            // A new take arrives; a polished one crossfades over the draft.
+            let arrived = ob
+                .take
+                .as_ref()
+                .map_or(1., |(_, at)| ease_out((now - at) as f32 / 0.35));
+            let shimmer = if ob.polishing.is_some() {
+                0.55 + 0.45 * ((now * 4.).cos() * 0.5 + 0.5) as f32
+            } else {
+                1.
+            };
+            let t = age.unwrap_or(0.);
+            let out = if polished.is_some() {
+                1. - ease_out(t / 0.2)
+            } else {
+                1.
+            };
+            if out > 0. {
+                let g = paragraph(ctx, draft, 17., theme::TEXT, body.width());
+                let rise = vec2(0., (1. - arrived) * 8.);
+                s.push(multiply(
+                    Shape::galley(at + rise, g, theme::TEXT),
+                    out * arrived * shimmer,
+                ));
+            }
+            if let Some((text, _)) = polished {
+                let fade = ease_out((t - 0.15) / 0.35);
+                if fade > 0. {
+                    let g = paragraph(ctx, text, 17., theme::TEXT, body.width());
+                    let rise = vec2(0., (1. - fade) * 8.);
+                    s.push(multiply(Shape::galley(at + rise, g, theme::TEXT), fade));
+                }
+            }
+        }
+    }
+    let (note, color) = match &ob.polish_note {
+        Some(note) => (note.as_str(), theme::WARN),
+        None => (
+            "Polish runs a local Ollama model, so nothing leaves your computer. Later, \
+             highlight text in any app and choose Polish from the sparkle menu on the dash.",
+            theme::MUTED,
+        ),
+    };
+    put(
+        s,
+        paragraph(ctx, note, 13., color, 440.),
+        pos2(body.left(), body.bottom() - 2.),
+        Align2::LEFT_BOTTOM,
+    );
+    action(s, ctx, "Polish", age, body);
+}
+
+/// Wrapped text, cut to four lines.
+fn paragraph(
+    ctx: &egui::Context,
+    text: &str,
+    size: f32,
+    color: Color32,
+    width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = LayoutJob::simple(text.to_owned(), FontId::proportional(size), color, width);
+    job.wrap.max_rows = 4;
+    ctx.fonts_mut(|f| f.layout_job(job))
+}
+
+/// The example polished on screen: fillers warm to amber, then fade while the
+/// gaps close, one after another.
+fn word_by_word(s: &mut Vec<Shape>, ctx: &egui::Context, at: Pos2, age: f32) {
+    // Each word of `ROUGH`, and what Polish makes of it; None drops it.
     const WORDS: [(&str, Option<&str>); 17] = [
         ("So", None),
         ("um,", None),
@@ -1699,17 +1897,10 @@ fn polish(s: &mut Vec<Shape>, ctx: &egui::Context, ob: &Onboarding, body: Rect, 
         ("the", Some("the")),
         ("team.", Some("team.")),
     ];
-    let age = if ob.act == Act::Polish {
-        (now - ob.act_since) as f32
-    } else {
-        0.
-    };
-    // Fillers warm to amber, then fade while the gaps close, one after another.
-    let mark = enter(age, 0.9, 0.3);
+    let mark = enter(age, 0., 0.25);
     let size = 17.;
     let space = galley(ctx, " ", size, theme::TEXT, false).size().x;
-    let mut x = body.left();
-    let y = body.top() + 30.;
+    let mut x = at.x;
     let mut dropped = 0;
     for (said, polished) in WORDS {
         let before = galley(ctx, said, size, theme::TEXT, false);
@@ -1717,64 +1908,38 @@ fn polish(s: &mut Vec<Shape>, ctx: &egui::Context, ob: &Onboarding, body: Rect, 
         let (start, color) = match polished {
             None => {
                 dropped += 1;
-                let start = 1.4 + dropped as f32 * 0.08;
+                let start = 0.4 + dropped as f32 * 0.08;
                 (start, theme::MUTED.lerp_to_gamma(theme::WARN, mark))
             }
-            Some(_) => (1.4, theme::TEXT),
+            Some(_) => (0.4, theme::TEXT),
         };
         let fade = 1. - ease_out((age - start) / 0.2);
         let close = ease_in_out((age - start - 0.15) / 0.45);
         let after = polished.map(|word| galley(ctx, word, size, theme::TEXT, false));
         let width_after = after.as_ref().map_or(-space, |g| g.size().x);
         let width = egui::emath::lerp(before.size().x..=width_after, close);
-        let at = pos2(x, y);
+        let word_at = pos2(x, at.y);
         match (&after, said == polished.unwrap_or("")) {
             // Unchanged words just slide along.
-            (Some(_), true) => s.push(Shape::galley(at, before, theme::TEXT)),
+            (Some(_), true) => s.push(Shape::galley(word_at, before, theme::TEXT)),
             _ => {
                 if fade > 0. {
                     let before = galley(ctx, said, size, color, false);
-                    s.push(multiply(Shape::galley(at, before, color), fade));
+                    s.push(multiply(Shape::galley(word_at, before, color), fade));
                 }
                 // A reworded word crossfades in place.
                 if let Some(after) = after
                     && fade < 1.
                 {
-                    s.push(multiply(Shape::galley(at, after, theme::TEXT), 1. - fade));
+                    s.push(multiply(
+                        Shape::galley(word_at, after, theme::TEXT),
+                        1. - fade,
+                    ));
                 }
             }
         }
         x += width + space;
     }
-    let state = if age > 1.9 {
-        "After Polish"
-    } else {
-        "As you said it"
-    };
-    put(
-        s,
-        galley(ctx, state, 12., theme::MUTED, true),
-        body.left_top(),
-        Align2::LEFT_TOP,
-    );
-    let note = "Highlight text in any app, then choose Polish from the sparkle menu on the \
-                dash. It needs a local Ollama model; nothing leaves your computer.";
-    let mut job = LayoutJob::simple(
-        note.to_owned(),
-        FontId::proportional(13.),
-        theme::MUTED,
-        440.,
-    );
-    job.wrap.max_width = 440.;
-    let note = ctx.fonts_mut(|f| f.layout_job(job));
-    put(
-        s,
-        note,
-        pos2(body.left(), body.bottom() - 2.),
-        Align2::LEFT_BOTTOM,
-    );
-    let pressed = (age > 2.1).then_some(age - 2.1);
-    action(s, ctx, "Polish", pressed, body);
 }
 
 /// The overlay's dash and recording pill, `DASH_ZOOM` times larger, on their

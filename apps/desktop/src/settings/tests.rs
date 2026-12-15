@@ -1,4 +1,4 @@
-use super::onboarding::{Act, JOBS, Onboarding, Score};
+use super::onboarding::{Act, JOBS, Onboarding, SMOOTH, Score};
 use super::*;
 use crate::session::Shared;
 use std::sync::Arc;
@@ -1415,7 +1415,7 @@ fn replying(app: &mut MumblApp) {
 
 type Prepare = fn(&mut MumblApp);
 
-fn onboarding_frames() -> [(&'static str, Prepare); 11] {
+fn onboarding_frames() -> [(&'static str, Prepare); 13] {
     [
         ("Onboarding wake", |app| {
             app.settings_cache
@@ -1463,16 +1463,39 @@ fn onboarding_frames() -> [(&'static str, Prepare); 11] {
         ("Onboarding mail", |app| {
             at_job(app, 2);
         }),
-        // Fillers fading while the sentence closes up.
-        ("Onboarding polishing", |app| {
-            let ob = at_job(app, 3);
-            ob.act = Act::Polish;
-            ob.act_since = -1.15;
-        }),
+        // The draft, waiting for you to press Polish.
         ("Onboarding polish", |app| {
             let ob = at_job(app, 3);
             ob.act = Act::Polish;
             ob.act_since = -10.;
+        }),
+        // Without a model, the example's fillers fade while the sentence
+        // closes up.
+        ("Onboarding polishing", |app| {
+            let ob = at_job(app, 3);
+            ob.act = Act::Polish;
+            ob.act_since = -10.;
+            ob.polished = Some((SMOOTH.into(), -0.15));
+        }),
+        ("Onboarding polished", |app| {
+            let ob = at_job(app, 3);
+            ob.act = Act::Polish;
+            ob.act_since = -10.;
+            ob.polished = Some((SMOOTH.into(), -10.));
+        }),
+        // Your own words, back from the local model.
+        ("Onboarding polished take", |app| {
+            let ob = at_job(app, 3);
+            ob.act = Act::Polish;
+            ob.act_since = -10.;
+            ob.take = Some((
+                "so I was thinking we could maybe push the release to monday because the tests are still kind of flaky".into(),
+                -10.,
+            ));
+            ob.polished = Some((
+                "I was thinking we could push the release to Monday because the tests are still flaky.".into(),
+                -10.,
+            ));
         }),
         ("Onboarding done", |app| {
             let ob = at_job(app, 3);
@@ -1557,6 +1580,18 @@ fn onboarding_clears_the_desk() {
     step(&mut app, vec![]);
     step(&mut app, vec![]);
     let out = step(&mut app, vec![]);
+    label(&out, "Polish");
+    // With no local model, Enter polishes the example.
+    step(&mut app, enter());
+    let out = step(&mut app, vec![]);
+    assert!(
+        app.settings_cache
+            .onboarding
+            .as_ref()
+            .unwrap()
+            .polished
+            .is_some()
+    );
     label(&out, "Start dictating");
     step(&mut app, enter());
     assert!(app.settings_cache.onboarding.is_none());

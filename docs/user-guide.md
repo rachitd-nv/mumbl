@@ -47,7 +47,7 @@ The Settings sidebar and **Diagnostics → Copy diagnostics** show the build. `v
    - **Wake the dash**: say anything. A larger copy of the dash listens to your microphone and turns into your voice's waveform. Pick another microphone there if nothing moves.
    - **Three jobs**: type a commit message in a mock terminal, then hold the shortcut and say a review reply and an email. A clock in the top bar keeps time. If Mumbl mishears a word, click **Teach** to add it to your vocabulary, say it again, or press Enter to move on.
    - **Wrap-up**: a summary compares your typing and speaking speed in words per minute, so lines of different lengths compare fairly.
-   - **Polish**: a last page shows a local transform tidying a rambling sentence. **Set up Polish** opens the Transforms page; **Start dictating** closes Settings, and the dash is waiting at the bottom of your screen.
+   - **Polish**: a last page lets you try a local transform. Dictate something rough, or keep the example draft, then press **Polish** (or Enter). With a local Ollama model set up, your words are polished on this computer; without one, you see the example tidied. **Set up Polish** opens the Transforms page; **Start dictating** closes Settings, and the dash is waiting at the bottom of your screen.
 
    Enter does each step's main action: finish typing, accept a take, or move on. Practice dictation during the onboarding skips local transforms, so the takes show exactly what Mumbl heard.
 
