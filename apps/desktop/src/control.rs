@@ -239,6 +239,13 @@ mod tests {
         drop(machine);
         shared.remember(&result, None, false);
 
+        // Ready: normal delivery of this take has not finished yet.
+        let response = exchange(shared.clone(), ControlCommand::PasteLast);
+        assert_eq!(response.message, "Finish dictating first.");
+        lock(&shared.machine)
+            .transition(id, mumbl_core::SessionPhase::Idle)
+            .unwrap();
+
         let response = exchange(shared.clone(), ControlCommand::PasteLast);
         assert!(response.ok, "{}", response.message);
         assert_eq!(

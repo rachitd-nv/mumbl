@@ -230,7 +230,16 @@ fn bind_gnome() -> Result<()> {
         "<Shift><Super>r",
     )?;
     // Optional: a taken Ctrl+Alt+V must not cost the three main shortcuts.
-    let paste_last = match binding_owner(&settings, "<Control><Alt>v") {
+    // GNOME Settings may store Ctrl as <Primary>, and in either order.
+    let owner = [
+        "<Control><Alt>v",
+        "<Primary><Alt>v",
+        "<Alt><Control>v",
+        "<Alt><Primary>v",
+    ]
+    .iter()
+    .find_map(|binding| binding_owner(&settings, binding));
+    let paste_last = match owner {
         Some(owner) => {
             format!("  Paste last dictation was not added: Ctrl+Alt+V is used by {owner}.\n")
         }

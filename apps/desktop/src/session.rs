@@ -853,13 +853,25 @@ impl Shared {
     /// Recover a missed paste: deliver the last transcript into whichever
     /// window has focus now, with the same terminal and clipboard checks.
     pub(crate) fn paste_last(&self) -> Result<()> {
-        let idle = || !phase_busy(lock(&self.machine).phase());
-        if !idle() {
-            bail!("Finish dictating first.");
-        }
+        // Ready is a take still being delivered; pasting it too would double it.
+        let (session, revision) = {
+            let machine = lock(&self.machine);
+            if phase_busy(machine.phase()) || machine.phase() == SessionPhase::Ready {
+                bail!("Finish dictating first.");
+            }
+            (machine.id(), self.history_revision.load(Ordering::SeqCst))
+        };
         let text = self.last_text()?;
+        // A new take or Clear History meanwhile cancels this paste.
+        let idle = || {
+            lock(&self.machine).id() == session
+                && self.history_revision.load(Ordering::SeqCst) == revision
+        };
         let target = mumbl_platform::focused_window();
         let _delivery = self.begin_delivery();
+        if !idle() {
+            bail!("Dictation started or History was cleared.");
+        }
         let outcome = if self.automatic_paste_allowed() {
             mumbl_platform::deliver_text_to_checked(&text, target.as_ref(), idle)?
         } else {
@@ -874,7 +886,9 @@ impl Shared {
             mumbl_platform::DeliveryOutcome::ClipboardChanged => {
                 bail!("Paste skipped: the clipboard changed. Try again.")
             }
-            mumbl_platform::DeliveryOutcome::Cancelled => bail!("Dictation started."),
+            mumbl_platform::DeliveryOutcome::Cancelled => {
+                bail!("Dictation started or History was cleared.")
+            }
         });
         Ok(())
     }
