@@ -63,6 +63,15 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
             Ok(())
         }
         ControlCommand::Status => Ok(()),
+        // The onboarding teaches the shortcut on its own example text.
+        ControlCommand::TransformSelection | ControlCommand::TransformField
+            if shared.onboarding_active.load(Ordering::SeqCst) =>
+        {
+            shared.onboarding_transform.store(true, Ordering::SeqCst);
+            shared.repaint();
+            message = Some("Polishing the onboarding's example.".to_owned());
+            Ok(())
+        }
         // The overlay never takes focus, so this is the window holding the selection.
         ControlCommand::TransformSelection
             if !crate::transforms::transform_selection(
@@ -149,6 +158,16 @@ mod tests {
         let show = exchange(shared.clone(), ControlCommand::Show);
         assert!(show.ok);
         assert!(shared.show_settings_requested.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn transform_shortcut_during_the_onboarding_polishes_its_example() {
+        let shared = Arc::new(Shared::new());
+        shared.onboarding_active.store(true, Ordering::SeqCst);
+        let response = exchange(shared.clone(), ControlCommand::TransformSelection);
+        assert!(response.ok);
+        assert!(shared.onboarding_transform.load(Ordering::SeqCst));
+        assert!(!shared.selection_busy.load(Ordering::SeqCst));
     }
 
     #[test]

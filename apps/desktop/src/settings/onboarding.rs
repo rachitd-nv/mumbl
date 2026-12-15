@@ -38,7 +38,11 @@ const SETTLE: f32 = 0.4;
 const SETTLE_DELAY: f32 = 0.06;
 /// A finished job holds this long before the next window comes forward.
 const DONE_BEAT: f64 = 1.2;
-/// The Polish page's draft until you say your own.
+/// The Polish page selects its draft from this many seconds in, over
+/// `SELECT_SECS`, as if dragged with the mouse.
+const SELECT_FROM: f32 = 0.7;
+const SELECT_SECS: f32 = 0.9;
+/// The Polish page's draft, which the page selects for you.
 pub(super) const ROUGH: &str =
     "So um, I think we should, like, merge the crash fix tonight and, uh, tell the team.";
 /// What Polish makes of `ROUGH`; shown as is when no local model is set up.
@@ -123,7 +127,7 @@ impl Act {
             ),
             Self::Polish => (
                 "One more thing: Polish.",
-                "Say something rough, or use the draft, then press Polish.",
+                "Highlight text in any app and Mumbl's transform shortcut tidies it.",
             ),
         }
     }
@@ -228,12 +232,15 @@ impl Onboarding {
 
     /// Whether the dash takes dictation in this act.
     fn saying(&self) -> bool {
-        matches!(self.act, Act::Job(index) if index > 0) || self.act == Act::Polish
+        matches!(self.act, Act::Job(index) if index > 0)
     }
 
-    /// The Polish page's text: the example, or what you said.
-    fn draft(&self) -> &str {
-        self.take.as_ref().map_or(ROUGH, |(text, _)| text)
+    /// How much of the Polish page's draft is selected, 0 to 1.
+    fn selected(&self, now: f64) -> f32 {
+        if self.polished.is_some() || self.polishing.is_some() {
+            return 1.;
+        }
+        ease_in_out(((now - self.act_since) as f32 - SELECT_FROM) / SELECT_SECS)
     }
 
     /// The window stack's position: the window in front, fractional while
@@ -476,7 +483,7 @@ impl MumblApp {
             onboarding_keys(ui, &mut ob, now);
         }
         self.onboarding_take(&mut ob, phase, now);
-        self.onboarding_draft(&mut ob, now);
+        self.onboarding_polish_job(&mut ob, now);
         captions(ui.ctx(), &ob, center, now);
         deck(ui, &mut ob, center, now, dt);
         let processing = ob.saying() && phase_busy(phase) && phase != SessionPhase::Recording
@@ -517,8 +524,11 @@ impl MumblApp {
                     ob.done_at = Some(now);
                 }
                 Act::Done => ob.go(Act::Polish, now),
-                Act::Polish if !closed && ob.polished.is_none() => self.start_polish(&mut ob, now),
-                Act::Polish if !closed => {
+                // Like the shortcut, Enter polishes once the draft is selected.
+                Act::Polish if ob.polished.is_none() && ob.selected(now) >= 1. => {
+                    self.start_polish(&mut ob, now);
+                }
+                Act::Polish if !closed && ob.polished.is_some() => {
                     self.start_dictating();
                     closed = true;
                 }
@@ -827,11 +837,19 @@ impl MumblApp {
         }
     }
 
-    /// On the Polish page, dictation replaces the draft, and a finished
-    /// polish lands.
-    fn onboarding_draft(&mut self, ob: &mut Onboarding, now: f64) {
+    /// On the Polish page: the transform shortcut starts a polish, and a
+    /// finished one lands.
+    fn onboarding_polish_job(&mut self, ob: &mut Onboarding, now: f64) {
+        // A press from before the page opened does not count.
+        let pressed = self
+            .shared
+            .onboarding_transform
+            .swap(false, Ordering::SeqCst);
         if ob.act != Act::Polish {
             return;
+        }
+        if pressed && ob.polished.is_none() {
+            self.start_polish(ob, now);
         }
         if let Some(receiver) = &ob.polishing {
             match receiver.try_recv() {
@@ -842,16 +860,6 @@ impl MumblApp {
             }
             ob.polishing = None;
         }
-        let revision = self.shared.history_revision.load(Ordering::SeqCst);
-        let since = *ob.since.get_or_insert(revision);
-        if revision > since
-            && let Some(entry) = lock(&self.shared.history).last()
-        {
-            ob.since = Some(revision);
-            ob.take = Some((entry.text.clone(), now));
-            ob.polished = None;
-            ob.polish_note = None;
-        }
     }
 
     /// Polishes the draft with the local model, or shows the example when
@@ -860,22 +868,22 @@ impl MumblApp {
         if ob.polishing.is_some() {
             return;
         }
-        let config = lock(&self.shared.config).transforms.clone();
+        let mut config = lock(&self.shared.config).transforms.clone();
+        // The page shows Polish, whichever mode the shortcut is set to.
+        config.mode = mumbl_core::TransformMode::Polish;
         ob.polish_note = None;
         if !config.enabled || config.model.trim().is_empty() {
             ob.polish_note = Some(
-                "No local model is set up yet, so this is the example. Set up Polish with \
-                 Ollama and it runs on your own words; nothing leaves your computer."
+                "No local model is set up yet, so this is what Polish would do. Set it up \
+                 with Ollama; nothing leaves your computer."
                     .to_owned(),
             );
-            ob.take = None;
             ob.polished = Some((SMOOTH.to_owned(), now));
             return;
         }
-        let draft = ob.draft().to_owned();
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = sender.send(crate::transforms::transform(&config, &draft, || true));
+            let _ = sender.send(crate::transforms::transform(&config, ROUGH, || true));
         });
         ob.polishing = Some(receiver);
     }
@@ -1052,15 +1060,17 @@ impl MumblApp {
             return false;
         }
         if ob.polished.is_none() {
-            let hold = self.shared.push_to_talk_ready.load(Ordering::SeqCst);
-            centered_row(ui, row, "polish-it", |ui| {
-                ui.spacing_mut().item_spacing.x = 8.;
-                how_to_say(ui, hold, "to say your own, or");
-                ui.add_space(4.);
-                if primary_button(ui, "Polish", true).clicked() {
-                    self.start_polish(ob, now);
-                }
-            });
+            if ob.selected(now) >= 1. {
+                centered_row(ui, row, "polish-it", |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.;
+                    ui.label(egui::RichText::new("Press").size(14.));
+                    key_cap(ui, "Super");
+                    ui.label(muted("+").size(13.));
+                    key_cap(ui, "R");
+                    ui.label(egui::RichText::new("to polish the selection").size(14.));
+                    ui.label(muted("· no shortcut? press Enter").size(13.));
+                });
+            }
             return false;
         }
         let ready = !lock(&self.shared.config).transforms.model.is_empty();
@@ -1294,7 +1304,7 @@ fn window(ctx: &egui::Context, ob: &mut Onboarding, index: usize, now: f64, dt: 
     let (app, title) = match JOBS.get(index) {
         Some(job) => (job.app, job.title.to_owned()),
         None if index == JOBS.len() => ("Today", format!("Out the door at {}", ob.clock(now))),
-        None => ("Polish", "Runs on this computer".to_owned()),
+        None => ("Notes", "Tonight".to_owned()),
     };
     let shadow = egui::epaint::Shadow {
         offset: [0, 14],
@@ -1789,13 +1799,17 @@ fn summary(s: &mut Vec<Shape>, ctx: &egui::Context, ob: &Onboarding, body: Rect,
 /// The Polish demo: a rambling line as dictated, then filler words fade out
 /// and the sentence closes up around them, and the Polish button checks.
 fn polish(s: &mut Vec<Shape>, ctx: &egui::Context, ob: &Onboarding, body: Rect, now: f64) {
-    let draft = ob.draft();
     // Seconds since the polished text arrived.
     let age = ob.polished.as_ref().map(|(_, at)| (now - at) as f32);
-    let label = match (age, ob.polishing.is_some(), ob.take.is_some()) {
-        (Some(age), ..) if age > 0.6 => "After Polish",
-        (_, true, _) => "Polishing…",
-        (_, _, true) => "As you said it",
+    let selected = if ob.act == Act::Polish {
+        ob.selected(now)
+    } else {
+        0.
+    };
+    let label = match (age, ob.polishing.is_some()) {
+        (Some(age), _) if age > 0.6 => "After Polish",
+        (_, true) => "Polishing…",
+        _ if selected >= 1. => "Selected",
         _ => "A rough draft",
     };
     put(
@@ -1805,16 +1819,53 @@ fn polish(s: &mut Vec<Shape>, ctx: &egui::Context, ob: &Onboarding, body: Rect, 
         Align2::LEFT_TOP,
     );
     let at = body.left_top() + vec2(0., 30.);
-    match &ob.polished {
-        Some((text, _)) if draft == ROUGH && text == SMOOTH => {
-            word_by_word(s, ctx, at, age.unwrap_or(0.));
+    let draft = paragraph(ctx, ROUGH, 17., theme::TEXT, body.width());
+    // The highlight, dragged across the draft, clears as the text changes.
+    let clear = 1. - ease_out(age.unwrap_or(0.) / 0.2);
+    if selected > 0. && clear > 0. {
+        let rows: Vec<Rect> = draft
+            .rows
+            .iter()
+            .map(|row| row.rect().translate(at.to_vec2()).expand2(vec2(2., 1.)))
+            .collect();
+        // Rows fill one after another, like a drag across wrapped text.
+        let mut left = rows.iter().map(Rect::width).sum::<f32>() * selected;
+        for rect in rows {
+            let take = left.min(rect.width());
+            left -= take;
+            if take <= 0. {
+                break;
+            }
+            let lit = Rect::from_min_size(rect.min, vec2(take, rect.height()));
+            s.push(Shape::rect_filled(
+                lit,
+                3.,
+                theme::ACCENT.gamma_multiply(0.45 * clear),
+            ));
+            if left > 0. {
+                continue;
+            }
+            // The I-beam rides the drag's head, then fades.
+            let since = (now - ob.act_since) as f32 - SELECT_FROM - SELECT_SECS;
+            let fade = 1. - ease_out(since / 0.4);
+            if fade > 0. {
+                let x = lit.right();
+                let stroke = Stroke::new(1.5, theme::TEXT.gamma_multiply(fade));
+                let (top, bottom) = (lit.top() - 2., lit.bottom() + 2.);
+                s.push(Shape::line_segment([pos2(x, top), pos2(x, bottom)], stroke));
+                for y in [top, bottom] {
+                    s.push(Shape::line_segment(
+                        [pos2(x - 3., y), pos2(x + 3., y)],
+                        stroke,
+                    ));
+                }
+            }
         }
+    }
+    match &ob.polished {
+        Some((text, _)) if text == SMOOTH => word_by_word(s, ctx, at, age.unwrap_or(0.)),
         polished => {
-            // A new take arrives; a polished one crossfades over the draft.
-            let arrived = ob
-                .take
-                .as_ref()
-                .map_or(1., |(_, at)| ease_out((now - at) as f32 / 0.35));
+            // The polished text crossfades over the draft.
             let shimmer = if ob.polishing.is_some() {
                 0.55 + 0.45 * ((now * 4.).cos() * 0.5 + 0.5) as f32
             } else {
@@ -1827,11 +1878,9 @@ fn polish(s: &mut Vec<Shape>, ctx: &egui::Context, ob: &Onboarding, body: Rect, 
                 1.
             };
             if out > 0. {
-                let g = paragraph(ctx, draft, 17., theme::TEXT, body.width());
-                let rise = vec2(0., (1. - arrived) * 8.);
                 s.push(multiply(
-                    Shape::galley(at + rise, g, theme::TEXT),
-                    out * arrived * shimmer,
+                    Shape::galley(at, draft, theme::TEXT),
+                    out * shimmer,
                 ));
             }
             if let Some((text, _)) = polished {
@@ -1847,18 +1896,17 @@ fn polish(s: &mut Vec<Shape>, ctx: &egui::Context, ob: &Onboarding, body: Rect, 
     let (note, color) = match &ob.polish_note {
         Some(note) => (note.as_str(), theme::WARN),
         None => (
-            "Polish runs a local Ollama model, so nothing leaves your computer. Later, \
-             highlight text in any app and choose Polish from the sparkle menu on the dash.",
+            "Polish runs a local Ollama model, so nothing leaves your computer. Super + R \
+             works on highlighted text in any app.",
             theme::MUTED,
         ),
     };
     put(
         s,
-        paragraph(ctx, note, 13., color, 440.),
+        paragraph(ctx, note, 13., color, body.width()),
         pos2(body.left(), body.bottom() - 2.),
         Align2::LEFT_BOTTOM,
     );
-    action(s, ctx, "Polish", age, body);
 }
 
 /// Wrapped text, cut to four lines.

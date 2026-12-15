@@ -1415,7 +1415,7 @@ fn replying(app: &mut MumblApp) {
 
 type Prepare = fn(&mut MumblApp);
 
-fn onboarding_frames() -> [(&'static str, Prepare); 13] {
+fn onboarding_frames() -> [(&'static str, Prepare); 14] {
     [
         ("Onboarding wake", |app| {
             app.settings_cache
@@ -1463,7 +1463,13 @@ fn onboarding_frames() -> [(&'static str, Prepare); 13] {
         ("Onboarding mail", |app| {
             at_job(app, 2);
         }),
-        // The draft, waiting for you to press Polish.
+        // The page drags a selection across its draft.
+        ("Onboarding polish selecting", |app| {
+            let ob = at_job(app, 3);
+            ob.act = Act::Polish;
+            ob.act_since = -0.65;
+        }),
+        // The draft selected, waiting for the shortcut.
         ("Onboarding polish", |app| {
             let ob = at_job(app, 3);
             ob.act = Act::Polish;
@@ -1484,16 +1490,13 @@ fn onboarding_frames() -> [(&'static str, Prepare); 13] {
             ob.polished = Some((SMOOTH.into(), -10.));
         }),
         // Your own words, back from the local model.
-        ("Onboarding polished take", |app| {
+        // What a local model made of the draft.
+        ("Onboarding polished by a model", |app| {
             let ob = at_job(app, 3);
             ob.act = Act::Polish;
             ob.act_since = -10.;
-            ob.take = Some((
-                "so I was thinking we could maybe push the release to monday because the tests are still kind of flaky".into(),
-                -10.,
-            ));
             ob.polished = Some((
-                "I was thinking we could push the release to Monday because the tests are still flaky.".into(),
+                "I think we should merge the crash fix tonight and let the team know.".into(),
                 -10.,
             ));
         }),
@@ -1576,13 +1579,18 @@ fn onboarding_clears_the_desk() {
     assert_eq!(ob(&app), Act::Done);
     step(&mut app, enter());
     assert_eq!(ob(&app), Act::Polish);
-    // The buttons fade in behind the page's text.
-    step(&mut app, vec![]);
-    step(&mut app, vec![]);
+    // The page selects its draft, then asks for the transform shortcut.
+    for _ in 0..7 {
+        step(&mut app, vec![]);
+    }
     let out = step(&mut app, vec![]);
-    label(&out, "Polish");
-    // With no local model, Enter polishes the example.
-    step(&mut app, enter());
+    label(&out, "to polish the selection");
+    // The shortcut reaches the onboarding instead of a real selection; with
+    // no local model, it polishes the example.
+    app.shared
+        .onboarding_transform
+        .store(true, Ordering::SeqCst);
+    step(&mut app, vec![]);
     let out = step(&mut app, vec![]);
     assert!(
         app.settings_cache

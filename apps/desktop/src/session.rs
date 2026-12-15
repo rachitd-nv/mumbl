@@ -133,6 +133,9 @@ pub(crate) struct Shared {
     /// The first-run onboarding is open; its practice dictation skips local
     /// transforms.
     pub(crate) onboarding_active: AtomicBool,
+    /// The transform shortcut, pressed while the onboarding is open: it
+    /// polishes the onboarding's selected example instead of a real selection.
+    pub(crate) onboarding_transform: AtomicBool,
     /// The selected transform is rewriting highlighted text.
     pub(crate) selection_busy: AtomicBool,
     /// The last take ended without speech-level audio, so the overlay skips
@@ -230,6 +233,7 @@ impl Shared {
             show_settings_requested: AtomicBool::new(false),
             show_setup_requested: AtomicBool::new(false),
             onboarding_active: AtomicBool::new(false),
+            onboarding_transform: AtomicBool::new(false),
             selection_busy: AtomicBool::new(false),
             silent_take: AtomicBool::new(false),
             selection_note: Mutex::new(None),

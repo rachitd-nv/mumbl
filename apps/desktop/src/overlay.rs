@@ -464,8 +464,16 @@ impl eframe::App for MumblApp {
             self.set_overlay_mode(&ctx, mode);
         }
         self.enforce_window_size(ui);
-        self.overlay_ui(ui, wave_progress);
-        self.transform_menu_ui(&ctx);
+        if self.shared.onboarding_active.load(Ordering::SeqCst) {
+            // The onboarding draws its own dash; the real one appears once it
+            // is done. Leave only a 1-pixel input region so clicks pass through.
+            if let Some(shape) = &mut self.input_shape {
+                shape.apply(egui::Rect::ZERO, ctx.pixels_per_point());
+            }
+        } else {
+            self.overlay_ui(ui, wave_progress);
+            self.transform_menu_ui(&ctx);
+        }
         self.scratchpad_ui(&ctx);
         if !self.settings_open {
             return;
