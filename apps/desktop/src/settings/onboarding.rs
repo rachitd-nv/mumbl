@@ -30,8 +30,6 @@ const SPEECH_LOUDNESS: f32 = 0.4;
 const HEARD_BEAT: f64 = 2.2;
 /// Each spoken word lands this long after the previous one.
 const WORD_STAGGER: f64 = 0.07;
-const VIOLET: Color32 = Color32::from_rgb(132, 82, 236);
-const MINT: Color32 = Color32::from_rgb(92, 224, 178);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Act {
@@ -46,15 +44,6 @@ pub(crate) struct Score {
     pub(super) secs: f32,
     pub(super) wpm: f32,
     pub(super) errors: usize,
-}
-
-struct Particle {
-    pos: Pos2,
-    vel: Vec2,
-    born: f64,
-    life: f32,
-    size: f32,
-    color: Color32,
 }
 
 /// A missed word on its way into the vocabulary row.
@@ -78,9 +67,9 @@ pub(crate) struct Onboarding {
     pub(super) heard: f32,
     pub(super) heard_at: Option<f64>,
     download_started: bool,
-    particles: Vec<Particle>,
     last_time: Option<f64>,
-    seed: u32,
+    /// The typing caret glides to its next spot instead of jumping.
+    caret: Option<Pos2>,
     pub(super) sentence: usize,
     pub(super) typed: String,
     pub(super) typing_started: Option<f64>,
@@ -92,7 +81,6 @@ pub(crate) struct Onboarding {
     /// The take and when it arrived.
     pub(super) spoken: Option<(String, f64)>,
     pub(super) speaking: Option<Score>,
-    burst_done: bool,
     flights: Vec<Flight>,
     pub(super) added: Vec<String>,
 }
@@ -110,9 +98,8 @@ impl Onboarding {
             heard: 0.,
             heard_at: None,
             download_started: false,
-            particles: Vec::new(),
             last_time: None,
-            seed: 0x9e37_79b9,
+            caret: None,
             sentence: 0,
             typed: String::new(),
             typing_started: None,
@@ -122,7 +109,6 @@ impl Onboarding {
             since: shared.history_revision.load(Ordering::SeqCst),
             spoken: None,
             speaking: None,
-            burst_done: false,
             flights: Vec::new(),
             added: Vec::new(),
         }
@@ -141,31 +127,6 @@ impl Onboarding {
         SENTENCES[self.sentence % SENTENCES.len()]
     }
 
-    fn random(&mut self) -> f32 {
-        // xorshift: plenty for sparks, and deterministic for snapshots.
-        self.seed ^= self.seed << 13;
-        self.seed ^= self.seed >> 17;
-        self.seed ^= self.seed << 5;
-        (self.seed % 10_000) as f32 / 10_000.
-    }
-
-    fn burst(&mut self, at: Pos2, count: usize, speed: f32, now: f64, colors: &[Color32]) {
-        for index in 0..count {
-            let angle = self.random() * std::f32::consts::TAU;
-            let velocity = speed * (0.35 + 0.65 * self.random());
-            let life = 0.6 + 0.9 * self.random();
-            let size = 1.5 + 2.5 * self.random();
-            self.particles.push(Particle {
-                pos: at,
-                vel: Vec2::angled(angle) * velocity,
-                born: now,
-                life,
-                size,
-                color: colors[index % colors.len()],
-            });
-        }
-    }
-
     fn restart_race(&mut self, now: f64) {
         self.sentence += 1;
         self.typed.clear();
@@ -175,7 +136,7 @@ impl Onboarding {
         self.speaking = None;
         self.spoken_secs = None;
         self.recording_since = None;
-        self.burst_done = false;
+        self.caret = None;
         self.go(Act::Type, now);
     }
 }
@@ -256,48 +217,94 @@ fn approximate_bytes(size: &str) -> Option<f32> {
     }
 }
 
+/// A strong ease-out, close to cubic-bezier(0.23, 1, 0.32, 1): quick to
+/// respond, long to settle.
 fn ease_out(t: f32) -> f32 {
-    egui::emath::easing::cubic_out(t.clamp(0., 1.))
+    1. - (1. - t.clamp(0., 1.)).powi(5)
 }
 
-/// An overshooting ease for things that slam into place.
-fn ease_back(t: f32) -> f32 {
+/// A strong ease-in-out, close to cubic-bezier(0.77, 0, 0.175, 1), for things
+/// moving or growing while on screen.
+fn ease_in_out(t: f32) -> f32 {
     let t = t.clamp(0., 1.);
-    let s = 1.70158;
-    1. + (s + 1.) * (t - 1.).powi(3) + s * (t - 1.).powi(2)
+    if t < 0.5 {
+        16. * t.powi(5)
+    } else {
+        1. - (-2. * t + 2.).powi(5) / 2.
+    }
 }
 
-fn text_at(painter: &egui::Painter, pos: Pos2, text: &str, size: f32, color: Color32, bold: bool) {
+/// Progress of an entrance that starts `delay` seconds into `age` and lasts
+/// `secs`, eased.
+fn enter(age: f32, delay: f32, secs: f32) -> f32 {
+    ease_out((age - delay) / secs)
+}
+
+fn font(size: f32, bold: bool) -> FontId {
     let family = if bold {
         crate::fonts::semibold()
     } else {
         egui::FontFamily::Proportional
     };
-    painter.text(
-        pos,
-        Align2::CENTER_CENTER,
-        text,
-        FontId::new(size, family),
-        color,
-    );
+    FontId::new(size, family)
 }
 
-/// Slow drifting light behind everything: two soft blobs of the brand colours.
-fn aurora(painter: &egui::Painter, rect: Rect, time: f32, warmth: f32) {
-    let center = rect.center();
-    for (index, color) in [crate::palette::BRAND, VIOLET].into_iter().enumerate() {
-        let phase = index as f32 * 2.1;
-        let at = center
-            + vec2(
-                (time * 0.13 + phase).sin() * rect.width() * 0.22,
-                (time * 0.09 + phase).cos() * rect.height() * 0.16 - 40.,
-            );
-        let radius = rect.width().min(rect.height()) * 0.55;
-        for ring in 0..18 {
-            let r = radius * (1. - ring as f32 / 18.);
-            painter.circle_filled(at, r, color.gamma_multiply(0.011 * (1. + warmth)));
-        }
+fn text_at(painter: &egui::Painter, pos: Pos2, text: &str, size: f32, color: Color32, bold: bool) {
+    painter.text(pos, Align2::CENTER_CENTER, text, font(size, bold), color);
+}
+
+/// Text laid out once at its final size, with display sizes tracked a touch
+/// tighter, as Inter wants.
+fn galley(
+    ctx: &egui::Context,
+    text: &str,
+    size: f32,
+    color: Color32,
+    bold: bool,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = LayoutJob::single_section(
+        text.to_owned(),
+        egui::TextFormat {
+            font_id: font(size, bold),
+            color,
+            extra_letter_spacing: if size >= 28. { -size * 0.02 } else { 0. },
+            ..Default::default()
+        },
+    );
+    job.wrap.max_width = f32::INFINITY;
+    ctx.fonts_mut(|f| f.layout_job(job))
+}
+
+/// Text that arrives: fades in, rises 10 points and settles from 96% scale as
+/// `t` goes 0 to 1. It draws on its own transformed layer, so the motion is
+/// sub-pixel smooth; plain text snaps to whole pixels and steps.
+#[allow(clippy::too_many_arguments)]
+fn arriving(
+    ctx: &egui::Context,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    at: Pos2,
+    anchor: Align2,
+    text: &str,
+    size: f32,
+    color: Color32,
+    bold: bool,
+    t: f32,
+) {
+    if t <= 0. {
+        return;
     }
+    let galley = galley(ctx, text, size, color, bold);
+    let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new(("onboarding-text", id)));
+    let offset = vec2(0., (1. - t) * 10.);
+    let scale = 0.96 + 0.04 * t;
+    ctx.set_transform_layer(
+        layer,
+        TSTransform::new((at.round() + offset).to_vec2(), scale),
+    );
+    let mut painter = ctx.layer_painter(layer);
+    painter.set_clip_rect(Rect::EVERYTHING);
+    let rect = anchor.anchor_size(Pos2::ZERO, galley.size());
+    painter.galley(rect.min.round(), galley, color.gamma_multiply(t.min(1.)));
 }
 
 impl MumblApp {
@@ -315,24 +322,19 @@ impl MumblApp {
         ob.last_time = Some(now);
         let age = (now - ob.act_since) as f32;
         let rect = ui.max_rect();
-        let warmth = ob.heard_at.map_or(0., |_| 1.) + if ob.act == Act::Reveal { 1. } else { 0. };
-        aurora(ui.painter(), rect, now as f32, warmth);
         self.onboarding_model(ui, &mut ob, rect, phase);
-        // Each act fades and lifts in.
-        let enter = ease_out(age / 0.45);
-        let lift = (1. - enter) * 18.;
-        let stage = rect.translate(vec2(0., lift));
+        // Controls fade in behind each act's text, which arrives on its own.
+        let stage = rect;
         ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
-            ui.set_opacity(enter);
+            ui.set_opacity(enter(age, 0.15, 0.3));
             match ob.act {
                 Act::Dash => self.onboarding_dash(ui, &mut ob, stage, now, dt, phase),
-                Act::Type => self.onboarding_type(ui, &mut ob, stage, now),
+                Act::Type => self.onboarding_type(ui, &mut ob, stage, now, dt),
                 Act::Speak => self.onboarding_speak(ui, &mut ob, stage, now, phase),
                 Act::Reveal => self.onboarding_reveal(ui, &mut ob, stage, now),
             }
         });
-        progress_dots(ui.painter(), rect, ob.act);
-        particles(ui.ctx(), &mut ob, now, dt);
+        progress_dots(ui, rect, ob.act);
         ui.ctx().request_repaint();
         // Skip and Start dictating leave the page, which ends the onboarding.
         if self.settings_page == SettingsPage::Setup {
@@ -379,7 +381,7 @@ impl MumblApp {
                 (bytes as f32 / total).clamp(0., 0.99)
             });
         let (text, color) = match (state, fraction) {
-            (Availability::Selected, _) => (format!("{label} ready"), MINT),
+            (Availability::Selected, _) => (format!("{label} ready"), theme::ACCENT_TEXT),
             (_, Some(f)) => (format!("{label} · {:.0}%", f * 100.), theme::ACCENT_TEXT),
             (Availability::Checking, _) => ("Checking speech model…".to_owned(), theme::MUTED),
             _ => (format!("{label} needed"), theme::WARN),
@@ -464,66 +466,67 @@ impl MumblApp {
         let center = stage.center() + vec2(0., 10.);
         if ob.heard >= HEARD_SECS && ob.heard_at.is_none() {
             ob.heard_at = Some(now);
-            let colors = [
-                theme::ACCENT_TEXT,
-                crate::palette::BRAND_HIGHLIGHT,
-                VIOLET,
-                MINT,
-            ];
-            ob.burst(center, 90, 420., now, &colors);
         }
         let heard = ob.heard_at.map(|at| (now - at) as f32);
         let painter = ui.painter();
-        let (title, subtitle) = if heard.is_some() {
-            (
-                "There you are.",
-                "That ribbon is your voice. Now let's see how fast it is.",
-            )
-        } else {
+        let ctx = ui.ctx();
+        let age = age_of(ob, now) as f32;
+        // The greeting leaves quickly; the reply arrives a beat later.
+        let lines = [
             (
                 "Meet the dash.",
                 "It lives at the bottom of your screen. Say something to wake it.",
-            )
-        };
-        text_at(
-            painter,
-            center - vec2(0., 210.),
-            title,
-            40.,
-            theme::TEXT,
-            true,
-        );
-        text_at(
-            painter,
-            center - vec2(0., 164.),
-            subtitle,
-            16.,
-            theme::MUTED,
-            false,
-        );
-        let glow = (energy * 1.4).min(1.) + heard.map_or(0., |h| (1. - h / 1.2).max(0.));
-        hero(
-            ui.ctx(),
-            center,
-            ob.morph,
-            energy,
-            now as f32,
-            &ob.meter,
-            None,
-            glow,
-        );
-        // A ring of light radiates once when you are first heard.
-        if let Some(h) = heard.filter(|h| *h < 1.) {
-            let r = 80. + h * 420.;
+            ),
+            (
+                "There you are.",
+                "That ribbon is your voice. Now let's see how fast it is.",
+            ),
+        ];
+        for (index, (title, subtitle)) in lines.into_iter().enumerate() {
+            let shown = |delay: f32| match (index, heard) {
+                (0, None) => enter(age, delay, 0.5),
+                (0, Some(h)) => 1. - ease_out(h / 0.16),
+                (_, None) => 0.,
+                (_, Some(h)) => enter(h, 0.14 + delay, 0.5),
+            };
+            let at = center - vec2(0., 210.);
+            arriving(
+                ctx,
+                ("title", index),
+                at,
+                Align2::CENTER_CENTER,
+                title,
+                40.,
+                theme::TEXT,
+                true,
+                shown(0.),
+            );
+            let at = center - vec2(0., 164.);
+            arriving(
+                ctx,
+                ("subtitle", index),
+                at,
+                Align2::CENTER_CENTER,
+                subtitle,
+                16.,
+                theme::MUTED,
+                false,
+                shown(0.06),
+            );
+        }
+        hero(ctx, center, ob.morph, energy, now as f32, &ob.meter, None);
+        // One quiet ring answers when you are first heard.
+        if let Some(h) = heard.filter(|h| *h < 0.9) {
+            let t = ease_out(h / 0.9);
             painter.circle_stroke(
                 center,
-                r,
-                Stroke::new(3. * (1. - h), theme::ACCENT_TEXT.gamma_multiply(1. - h)),
+                90. + t * 160.,
+                Stroke::new(1.5, theme::ACCENT_TEXT.gamma_multiply(0.35 * (1. - t))),
             );
         }
         let below = center + vec2(0., 140.);
         let status = match (&ob.microphone, &ob.microphone_error, heard) {
-            (_, _, Some(_)) => ("Heard you".to_owned(), MINT),
+            (_, _, Some(_)) => ("Heard you".to_owned(), theme::ACCENT_TEXT),
             (Some(_), _, None) if age_of(ob, now) > 7. => (
                 "Not hearing much. Try another microphone?".to_owned(),
                 theme::WARN,
@@ -597,7 +600,14 @@ impl MumblApp {
         }
     }
 
-    fn onboarding_type(&mut self, ui: &mut Ui, ob: &mut Onboarding, stage: Rect, now: f64) {
+    fn onboarding_type(
+        &mut self,
+        ui: &mut Ui,
+        ob: &mut Onboarding,
+        stage: Rect,
+        now: f64,
+        dt: f32,
+    ) {
         let target = ob.target();
         let length = target.chars().count();
         // Keys go straight to the race; there is no text field to focus.
@@ -626,36 +636,24 @@ impl MumblApp {
         let errors = typos(target, &ob.typed);
         let center = stage.center();
         let painter = ui.painter();
-        kicker(painter, center - vec2(0., 230.), "ROUND 1 · TYPE IT");
-        text_at(
-            painter,
-            center - vec2(0., 190.),
+        let ctx = ui.ctx();
+        let age = age_of(ob, now) as f32;
+        heading(
+            ctx,
+            center,
+            age,
+            "Round 1 of 2",
             "The race.",
-            40.,
-            theme::TEXT,
-            true,
-        );
-        text_at(
-            painter,
-            center - vec2(0., 146.),
             "Type the line. The clock starts on your first key.",
-            16.,
-            theme::MUTED,
-            false,
         );
-        // The line: typed characters light up, mistakes glow red.
+        // The line: typed characters light up, mistakes turn red.
         let mut job = LayoutJob::default();
         let font = FontId::new(30., egui::FontFamily::Proportional);
         let typed: Vec<char> = ob.typed.chars().collect();
         for (index, ch) in target.chars().enumerate() {
             let format = match typed.get(index) {
                 Some(&t) if t == ch => egui::TextFormat::simple(font.clone(), theme::TEXT),
-                Some(_) => egui::TextFormat {
-                    font_id: font.clone(),
-                    color: theme::DANGER,
-                    background: theme::DANGER.gamma_multiply(0.18),
-                    ..Default::default()
-                },
+                Some(_) => egui::TextFormat::simple(font.clone(), theme::DANGER),
                 None => egui::TextFormat::simple(font.clone(), theme::MUTED.gamma_multiply(0.55)),
             };
             job.append(&ch.to_string(), 0., format);
@@ -666,31 +664,25 @@ impl MumblApp {
         let caret = galley
             .pos_from_cursor(egui::text::CCursor::new(count))
             .translate(origin.to_vec2());
-        // A glowing caret that blinks until typing starts.
-        let blink = if ob.typing_started.is_some() {
+        // The caret glides to each next letter rather than jumping, and
+        // breathes until the first key.
+        let goal = caret.left_top();
+        let at = match ob.caret {
+            Some(at) if at.distance(goal) < 200. => at.lerp(goal, 1. - (-dt * 28.).exp()),
+            _ => goal,
+        };
+        ob.caret = Some(at);
+        let breathe = if ob.typing_started.is_some() {
             1.
         } else {
-            ((now * 2.4).sin() * 0.5 + 0.5) as f32
+            0.35 + 0.65 * ((now * 2.4).cos() * 0.5 + 0.5) as f32
         };
         painter.rect_filled(
-            Rect::from_min_size(
-                caret.left_top() + vec2(-1., 2.),
-                vec2(3., caret.height() - 4.),
-            ),
-            1.5,
-            theme::ACCENT_TEXT.gamma_multiply(blink),
+            Rect::from_min_size(at + vec2(-1., 3.), vec2(2., caret.height() - 6.)),
+            1.,
+            theme::ACCENT_TEXT.gamma_multiply(breathe),
         );
         painter.galley(origin, galley, theme::TEXT);
-        // Sparks fly from each new key.
-        if count > 0 && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_)))) {
-            let wrong = typed.last() != target.chars().nth(count - 1).as_ref();
-            let colors = if wrong {
-                [theme::DANGER, theme::WARN]
-            } else {
-                [theme::ACCENT_TEXT, crate::palette::BRAND_HIGHLIGHT]
-            };
-            ob.burst(caret.center(), 7, 140., now, &colors);
-        }
         // Live stats.
         let wpm = if count > 0 {
             words_per_minute(count, elapsed)
@@ -779,37 +771,24 @@ impl MumblApp {
         ob.morph += (morph_target - ob.morph) * 0.18;
         let center = stage.center();
         let painter = ui.painter();
-        kicker(painter, center - vec2(0., 230.), "ROUND 2 · SAY IT");
-        // "Now say it." slams in, overshooting a touch.
-        let slam = ease_back(age / 0.4);
-        let scale = 1.8 - 0.8 * slam;
-        text_at(
-            painter,
-            center - vec2(0., 190.),
-            "Now say it.",
-            40. * scale,
-            theme::TEXT.gamma_multiply(slam.min(1.)),
-            true,
-        );
-        text_at(
-            painter,
-            center - vec2(0., 140.),
+        let ctx = ui.ctx();
+        heading(ctx, center, age, "Round 2 of 2", "Now say it.", "");
+        let at = center - vec2(0., 140.);
+        let t = enter(age, 0.12, 0.5);
+        arriving(
+            ctx,
+            "target",
+            at,
+            Align2::CENTER_CENTER,
             target,
             22.,
-            theme::MUTED,
+            theme::TEXT,
             false,
+            t,
         );
         let hero_at = center + vec2(0., 10.);
-        hero(
-            ui.ctx(),
-            hero_at,
-            ob.morph,
-            energy,
-            now as f32,
-            &ob.meter,
-            processing.then_some(now as f32),
-            (energy * 1.4).min(1.),
-        );
+        let busy = processing.then_some(now as f32);
+        hero(ctx, hero_at, ob.morph, energy, now as f32, &ob.meter, busy);
         let model = lock(&self.shared.config).model.clone();
         let ready =
             self.settings_cache.models().availability(&model, &model) == Availability::Selected;
@@ -874,25 +853,32 @@ impl MumblApp {
     /// The take, one word at a time, each rising into place. True once every
     /// word has landed.
     fn fly_words(&self, ui: &Ui, text: &str, center: Pos2, since: f64) -> bool {
-        let painter = ui.painter();
-        let font = FontId::new(26., crate::fonts::semibold());
-        let galleys: Vec<_> = text
-            .split_whitespace()
-            .map(|w| painter.layout_no_wrap(w.to_owned(), font.clone(), theme::TEXT))
+        let ctx = ui.ctx();
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let widths: Vec<f32> = words
+            .iter()
+            .map(|w| galley(ctx, w, 26., theme::TEXT, true).size().x)
             .collect();
         let space = 9.;
-        let width: f32 = galleys.iter().map(|g| g.size().x + space).sum::<f32>() - space;
+        let width: f32 = widths.iter().map(|w| w + space).sum::<f32>() - space;
         let mut x = center.x - width / 2.;
         let mut all = true;
-        for (index, galley) in galleys.into_iter().enumerate() {
-            let t = ((since - index as f64 * WORD_STAGGER) / 0.35) as f32;
+        for (index, (word, w)) in words.into_iter().zip(widths).enumerate() {
+            let t = ((since - index as f64 * WORD_STAGGER) / 0.45) as f32;
             all &= t >= 1.;
-            let e = ease_back(t);
-            let w = galley.size().x;
-            if t > 0. {
-                let pos = pos2(x, center.y - galley.size().y / 2. + (1. - e) * 26.);
-                painter.galley(pos, galley, theme::TEXT.gamma_multiply(t.min(1.)));
-            }
+            let at = pos2(x, center.y);
+            let left = Align2::LEFT_CENTER;
+            arriving(
+                ctx,
+                ("word", index),
+                at,
+                left,
+                word,
+                26.,
+                theme::TEXT,
+                true,
+                ease_out(t),
+            );
             x += w + space;
         }
         all
@@ -906,25 +892,34 @@ impl MumblApp {
         let age = (now - ob.act_since) as f32;
         let center = stage.center();
         let painter = ui.painter().clone();
-        kicker(&painter, center - vec2(0., 250.), "RESULTS");
-        // Two bars race to your two speeds.
+        let ctx = ui.ctx().clone();
+        let mid = Align2::CENTER_CENTER;
+        let t = enter(age, 0., 0.5);
+        arriving(
+            &ctx,
+            "results",
+            center - vec2(0., 250.),
+            mid,
+            "Results",
+            13.,
+            theme::ACCENT_TEXT,
+            false,
+            t,
+        );
+        // Two bars grow to your two speeds.
         let top = (typing.wpm).max(speaking.wpm).max(1.) * 1.08;
         let bar_width = (stage.width() - 120.).min(640.);
         let left = center.x - bar_width / 2.;
-        for (index, (label, score, from, to)) in [
-            ("You type", typing, theme::MUTED, theme::FIELD_HOVER),
-            (
-                "You speak",
-                speaking,
-                crate::palette::BRAND,
-                crate::palette::BRAND_HIGHLIGHT,
-            ),
+        for (index, (label, score, color)) in [
+            ("You type", typing, theme::FIELD_HOVER),
+            ("You speak", speaking, crate::palette::BRAND),
         ]
         .into_iter()
         .enumerate()
         {
             let y = center.y - 190. + index as f32 * 64.;
-            let grow = ease_out((age - 0.15 - index as f32 * 0.25) / 1.1);
+            // An ease-in-out for growth that happens on screen.
+            let grow = ease_in_out((age - 0.2 - index as f32 * 0.2) / 0.9);
             let value = score.wpm * grow;
             painter.text(
                 pos2(left, y - 20.),
@@ -944,32 +939,21 @@ impl MumblApp {
             painter.rect_filled(track, 7., theme::CARD);
             let mut fill = track;
             fill.set_width((bar_width * score.wpm / top * grow).max(14.));
-            gradient(&painter, fill, from, to);
+            painter.rect_filled(fill, 7., color);
         }
         let ratio = speaking.wpm / typing.wpm.max(1.);
-        let slam_at = 1.35;
-        let slam = ease_back((age - slam_at) / 0.45);
+        // The headline arrives once the bars have settled.
+        let headline_at = 1.2;
         let headline_y = center.y - 20.;
-        if age >= slam_at {
-            if !ob.burst_done {
-                ob.burst_done = true;
-                let count = (60. + 30. * ratio.min(6.)) as usize;
-                let colors = [crate::palette::BRAND_HIGHLIGHT, VIOLET, MINT, theme::WARN];
-                ob.burst(pos2(center.x, headline_y), count, 520., now, &colors);
-            }
+        {
             let big = if ratio >= 1.05 {
                 format!("{ratio:.1}× faster")
             } else {
                 "Neck and neck".to_owned()
             };
-            text_at(
-                &painter,
-                pos2(center.x, headline_y),
-                &big,
-                64. * (2. - slam.min(1.)),
-                theme::TEXT.gamma_multiply(slam.min(1.)),
-                true,
-            );
+            let t = enter(age, headline_at, 0.6);
+            let at = pos2(center.x, headline_y);
+            arriving(&ctx, "headline", at, mid, &big, 64., theme::TEXT, true, t);
             let caption = if ratio >= 1.05 {
                 format!(
                     "Typed in {:.1}s with {} typos. Said in {:.1}s.",
@@ -978,18 +962,25 @@ impl MumblApp {
             } else {
                 "Say it in one breath and race again.".to_owned()
             };
-            text_at(
-                &painter,
-                pos2(center.x, headline_y + 52.),
+            let t = enter(age, headline_at + 0.1, 0.5);
+            let at = pos2(center.x, headline_y + 52.);
+            arriving(
+                &ctx,
+                "caption",
+                at,
+                mid,
                 &caption,
                 15.,
-                theme::MUTED.gamma_multiply(slam.min(1.)),
+                theme::MUTED,
                 false,
+                t,
             );
         }
-        if age < slam_at + 0.3 {
+        if age < headline_at + 0.25 {
             return;
         }
+        // The rest fades in under the headline.
+        ui.set_opacity(enter(age, headline_at + 0.25, 0.4));
         // What Mumbl heard: tap a missed word to teach it.
         let heard = ob
             .spoken
@@ -1009,7 +1000,12 @@ impl MumblApp {
                 let saved = ob.added.iter().any(|a| a == term(word));
                 let text = RichText::new(word).size(20.);
                 if *ok || saved {
-                    ui.label(text.color(if saved { MINT } else { theme::TEXT }));
+                    let color = if saved {
+                        theme::ACCENT_TEXT
+                    } else {
+                        theme::TEXT
+                    };
+                    ui.label(text.color(color));
                 } else {
                     let response = ui
                         .add(
@@ -1055,26 +1051,37 @@ impl MumblApp {
                 from,
                 since: now,
             });
-            ob.burst(from, 24, 220., now, &[MINT, theme::ACCENT_TEXT]);
         }
         // Words in flight arc down into the vocabulary row.
         let chip_row = pos2(center.x, chips_y + 34.);
         ob.flights.retain(|flight| {
-            let t = ((now - flight.since) / 0.55) as f32;
+            let t = ((now - flight.since) / 0.45) as f32;
             if t >= 1. {
                 return false;
             }
-            let e = ease_out(t);
-            let arc = (t * std::f32::consts::PI).sin() * -60.;
+            // On-screen movement eases in and out, along a shallow arc.
+            let e = ease_in_out(t);
+            let arc = (t * std::f32::consts::PI).sin() * -40.;
             let at = flight.from.lerp(chip_row, e) + vec2(0., arc);
-            text_at(&painter, at, &flight.word, 20. - 6. * e, MINT, true);
+            let id = ("flight", flight.word.as_str());
+            arriving(
+                &ctx,
+                id,
+                at,
+                mid,
+                &flight.word,
+                18.,
+                theme::ACCENT_TEXT,
+                true,
+                1.,
+            );
             true
         });
         if !ob.added.is_empty() {
             let row = Rect::from_center_size(chip_row, vec2(stage.width() - 80., 30.));
             centered_row(ui, row, "row", |ui| {
                 for word in &ob.added {
-                    chip(ui, word, MINT);
+                    chip(ui, word, theme::ACCENT_TEXT);
                 }
             });
         }
@@ -1095,44 +1102,20 @@ fn age_of(ob: &Onboarding, now: f64) -> f64 {
     now - ob.act_since
 }
 
-fn kicker(painter: &egui::Painter, at: Pos2, text: &str) {
-    let galley = painter.layout_no_wrap(
-        text.to_owned(),
-        FontId::new(11., crate::fonts::semibold()),
-        theme::ACCENT_TEXT,
-    );
-    let pill = Rect::from_center_size(at, galley.size() + vec2(20., 10.));
-    painter.rect_filled(pill, 11., theme::ACCENT.gamma_multiply(0.16));
-    painter.galley(
-        pill.center() - galley.size() / 2.,
-        galley,
-        theme::ACCENT_TEXT,
-    );
-}
-
-/// A rounded bar whose colour runs left to right from `from` to `to`: two
-/// round caps and a gradient strip between them.
-fn gradient(painter: &egui::Painter, rect: Rect, from: Color32, to: Color32) {
-    let radius = rect.height() / 2.;
-    let cap = vec2(rect.height(), rect.height());
-    painter.rect_filled(Rect::from_min_size(rect.left_top(), cap), radius, from);
-    painter.rect_filled(
-        Rect::from_min_size(rect.right_top() - vec2(cap.x, 0.), cap),
-        radius,
-        to,
-    );
-    let strip = rect.shrink2(vec2(radius, 0.));
-    if strip.width() <= 0. {
-        return;
+/// An act's heading: a small step label, the title and a line under it,
+/// arriving one after another.
+fn heading(ctx: &egui::Context, center: Pos2, age: f32, step: &str, title: &str, line: &str) {
+    let mid = Align2::CENTER_CENTER;
+    let rows = [
+        (step, 13., theme::ACCENT_TEXT, false, -232.),
+        (title, 40., theme::TEXT, true, -194.),
+        (line, 16., theme::MUTED, false, -148.),
+    ];
+    for (index, (text, size, color, bold, y)) in rows.into_iter().enumerate() {
+        let t = enter(age, index as f32 * 0.06, 0.5);
+        let at = center + vec2(0., y);
+        arriving(ctx, ("heading", index), at, mid, text, size, color, bold, t);
     }
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(strip.left_top(), from);
-    mesh.colored_vertex(strip.left_bottom(), from);
-    mesh.colored_vertex(strip.right_top(), to);
-    mesh.colored_vertex(strip.right_bottom(), to);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(1, 2, 3);
-    painter.add(egui::Shape::mesh(mesh));
 }
 
 /// Lays `add` out left to right, centred in `rect`. The row's width is
@@ -1172,7 +1155,6 @@ fn hero(
     time: f32,
     meter: &LevelMeter,
     processing: Option<f32>,
-    glow: f32,
 ) {
     let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("onboarding-hero"));
     ctx.set_transform_layer(layer, TSTransform::new(center.to_vec2(), HERO));
@@ -1186,15 +1168,6 @@ fn hero(
     );
     let pill = Rect::from_center_size(Pos2::ZERO, size);
     let radius = (size.y / 2.).min(24.) as u8;
-    // Soft light gathers around the pill as you speak.
-    for ring in 1..=10 {
-        let r = ring as f32 * 2.2;
-        painter.rect_filled(
-            pill.expand(r),
-            radius as f32 + r,
-            crate::palette::BRAND.gamma_multiply(0.035 * glow * (1. - ring as f32 / 11.)),
-        );
-    }
     painter.rect_filled(
         pill,
         egui::CornerRadius::same(radius),
@@ -1218,49 +1191,32 @@ fn hero(
     }
 }
 
-fn progress_dots(painter: &egui::Painter, rect: Rect, act: Act) {
-    let acts = [("Meet the dash", Act::Dash), ("The race", Act::Type)];
+/// The two steps along the bottom; the current one is a longer bar, and the
+/// bars ease between lengths when the act changes.
+fn progress_dots(ui: &Ui, rect: Rect, act: Act) {
+    let painter = ui.painter();
     let current = if act == Act::Dash { 0 } else { 1 };
     let y = rect.bottom() - 34.;
-    for (index, (label, _)) in acts.iter().enumerate() {
+    for (index, label) in ["Meet the dash", "The race"].into_iter().enumerate() {
         let x = rect.center().x + (index as f32 - 0.5) * 150.;
-        let active = index == current;
+        let id = egui::Id::new(("onboarding-step", index));
+        let active = ease_in_out(ui.ctx().animate_bool_with_time(id, index == current, 0.35));
         let color = if index <= current {
             theme::ACCENT_TEXT
         } else {
             theme::FIELD_HOVER
         };
-        let bar = Rect::from_center_size(pos2(x, y), vec2(if active { 46. } else { 24. }, 4.));
+        let bar = Rect::from_center_size(pos2(x, y), vec2(24. + 22. * active, 4.));
         painter.rect_filled(bar, 2., color);
+        let text = theme::MUTED.lerp_to_gamma(theme::TEXT, active);
         painter.text(
             pos2(x, y + 16.),
             Align2::CENTER_CENTER,
-            *label,
+            label,
             FontId::proportional(11.),
-            if active { theme::TEXT } else { theme::MUTED },
+            text,
         );
     }
-}
-
-/// Sparks: drift outward, fall a little, fade.
-fn particles(ctx: &egui::Context, ob: &mut Onboarding, now: f64, dt: f32) {
-    let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("onboarding-fx"));
-    let painter = ctx.layer_painter(layer);
-    ob.particles.retain_mut(|p| {
-        let age = (now - p.born) as f32;
-        if age >= p.life {
-            return false;
-        }
-        p.vel = p.vel * (1. - 2.2 * dt) + vec2(0., 160. * dt);
-        p.pos += p.vel * dt;
-        let fade = 1. - age / p.life;
-        painter.circle_filled(
-            p.pos,
-            p.size * (0.5 + 0.5 * fade),
-            p.color.gamma_multiply(fade),
-        );
-        true
-    });
 }
 
 #[cfg(test)]
