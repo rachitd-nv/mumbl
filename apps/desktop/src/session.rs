@@ -592,6 +592,16 @@ impl Shared {
                     self.notify("Paste unavailable. Your transcript is on the clipboard.");
                     self.mark_dictated();
                 }
+                mumbl_platform::DeliveryOutcome::ClipboardChanged => {
+                    lock(&self.machine).transition(id, SessionPhase::Idle)?;
+                    self.set_status(
+                        "Paste skipped: the clipboard changed or could not be checked. Copy the transcript from History.",
+                    );
+                    self.notify(
+                        "Paste skipped: the clipboard changed. Copy your transcript from History.",
+                    );
+                    self.mark_dictated();
+                }
                 mumbl_platform::DeliveryOutcome::Cancelled => {}
             }
         } else {

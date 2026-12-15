@@ -37,14 +37,23 @@ fn x11_automatic_paste_requires_a_valid_initial_window() {
     helper(
         "xclip",
         r#"#!/bin/sh
+if [ "$1" = -o ]; then
+    printf 'read %s\n' "$*" >>trace
+    /bin/cat clipboard
+    exit
+fi
 IFS= read -r text
 printf 'copy %s\n' "$text" >>trace
+printf '%s' "$text" >clipboard
 "#,
     );
     helper(
         "xdotool",
         r#"#!/bin/sh
 printf '%s\n' "$*" >>trace
+if [ "$1" = windowactivate ] && [ -f steal ]; then
+    printf 'NEW COPY' >clipboard
+fi
 if [ "$1" = getactivewindow ]; then
     /bin/cat window
     [ ! -f failed ]
@@ -109,10 +118,23 @@ fi
     assert_eq!(automatic(Some(&target)), DeliveryOutcome::Attempted);
     assert_eq!(
         trace(),
-        "getactivewindow\ncopy text\nwindowactivate --sync 42\ngetactivewindow\nkey --clearmodifiers ctrl+v\n"
+        "getactivewindow\ncopy text\nwindowactivate --sync 42\nread -o -selection clipboard\ngetactivewindow\nkey --clearmodifiers ctrl+v\n"
     );
+
+    // A copy made while the window activates is kept, and nothing is pasted.
+    fs::write("steal", "").unwrap();
+    assert_eq!(automatic(Some(&target)), DeliveryOutcome::ClipboardChanged);
+    assert_eq!(
+        trace(),
+        "copy text\nwindowactivate --sync 42\nread -o -selection clipboard\n"
+    );
+    assert_eq!(fs::read_to_string("clipboard").unwrap(), "NEW COPY");
+    fs::remove_file("steal").unwrap();
 
     // The test-insert command deliberately pastes into the current field.
     assert_eq!(deliver_text("probe").unwrap(), DeliveryOutcome::Attempted);
-    assert_eq!(trace(), "copy probe\nkey --clearmodifiers ctrl+v\n");
+    assert_eq!(
+        trace(),
+        "copy probe\nread -o -selection clipboard\nkey --clearmodifiers ctrl+v\n"
+    );
 }

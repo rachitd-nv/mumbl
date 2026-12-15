@@ -173,6 +173,9 @@ fn pactl_output(args: &[&str]) -> Option<String> {
 pub enum DeliveryOutcome {
     Attempted,
     ManualRequired,
+    /// Before the paste key the clipboard no longer held the text, or could
+    /// not be read. It was left alone, so the text may not be on it.
+    ClipboardChanged,
     Cancelled,
 }
 
@@ -223,11 +226,23 @@ fn quick_output(command: Command, timeout: Duration) -> Option<String> {
 }
 
 fn bounded_output(
-    mut command: Command,
+    command: Command,
     timeout: Duration,
     limit: u64,
     require_success: bool,
 ) -> Option<String> {
+    let bytes = bounded_bytes(command, timeout, limit, require_success)?;
+    // Untrimmed: a selection's leading indentation and trailing newline matter.
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    (!text.trim().is_empty()).then_some(text)
+}
+
+fn bounded_bytes(
+    mut command: Command,
+    timeout: Duration,
+    limit: u64,
+    require_success: bool,
+) -> Option<Vec<u8>> {
     let deadline = Instant::now() + timeout;
     let mut child = command
         .stdin(Stdio::null())
@@ -253,9 +268,22 @@ fn bounded_output(
         let _ = child.kill();
         let _ = child.wait();
     }
-    // Untrimmed: a selection's leading indentation and trailing newline matter.
-    let text = String::from_utf8_lossy(&bytes?).into_owned();
-    (!text.trim().is_empty()).then_some(text)
+    bytes
+}
+
+/// Whether the X11 clipboard still holds exactly `text`. Reads one byte past
+/// it, so a longer clipboard never matches; an unreadable one (an image, a
+/// slow owner) counts as changed.
+fn x11_clipboard_holds(text: &str) -> bool {
+    let mut command = Command::new("xclip");
+    command.args(["-o", "-selection", "clipboard"]);
+    bounded_bytes(
+        command,
+        Duration::from_millis(300),
+        text.len() as u64 + 1,
+        true,
+    )
+    .is_some_and(|bytes| bytes == text.as_bytes())
 }
 
 /// The title of an X11 window, when available.
@@ -548,6 +576,9 @@ fn deliver(
             quick_output(command, Duration::from_millis(300))
                 .is_some_and(|active| active.trim() == target.window_id)
         },
+        // shortcut: Wayland is unchecked; wl-paste may briefly take focus on
+        // compositors without data-control, and only the 80 ms settle races there.
+        |text| !(x11 && keys.is_some()) || x11_clipboard_holds(text),
         || {
             if x11 {
                 let Some(keys) = keys else { return Ok(false) };
@@ -601,6 +632,7 @@ fn deliver_with_steps(
     settle: impl FnOnce(),
     activate: impl FnOnce(&FocusTarget) -> Result<bool>,
     verify_destination: impl FnOnce(Option<&FocusTarget>) -> bool,
+    clipboard_holds: impl Fn(&str) -> bool,
     paste: impl FnOnce() -> Result<bool>,
 ) -> Result<DeliveryOutcome> {
     if !is_current() {
@@ -611,21 +643,28 @@ fn deliver_with_steps(
     if !is_current() {
         return Ok(DeliveryOutcome::Cancelled);
     }
-    // A cancel during the (slow) focus steps wins over their failure.
-    let manual = || {
-        Ok(if is_current() {
-            DeliveryOutcome::ManualRequired
-        } else {
+    // A cancel during the (slow) focus steps wins over their failure. A copy
+    // made meanwhile is the user's newest: never paste it or claim it is ours.
+    let manual = |known_changed: bool| {
+        Ok(if !is_current() {
             DeliveryOutcome::Cancelled
+        } else if known_changed || !clipboard_holds(text) {
+            DeliveryOutcome::ClipboardChanged
+        } else {
+            DeliveryOutcome::ManualRequired
         })
     };
     if let Some(target) = target
         && !activate(target)?
     {
-        return manual();
+        return manual(false);
+    }
+    // Before the focus check, which stays last.
+    if !clipboard_holds(text) {
+        return manual(true);
     }
     if !verify_destination(target) {
-        return manual();
+        return manual(false);
     }
     if !is_current() {
         return Ok(DeliveryOutcome::Cancelled);
@@ -748,7 +787,10 @@ pub fn notify(summary: &str, body: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::Cell, fs};
+    use std::{
+        cell::{Cell, RefCell},
+        fs,
+    };
 
     #[test]
     fn parses_xrandr_monitor_geometry() {
@@ -892,6 +934,7 @@ mod tests {
                     Ok(true)
                 },
                 |_| true,
+                |_| true,
                 || {
                     pastes.set(pastes.get() + 1);
                     Ok(true)
@@ -927,6 +970,7 @@ mod tests {
             || {},
             |_| Ok(false),
             |_| true,
+            |_| true,
             || {
                 pasted.set(true);
                 Ok(true)
@@ -936,6 +980,21 @@ mod tests {
         assert_eq!(outcome, DeliveryOutcome::ManualRequired);
         assert!(!pasted.get());
 
+        // A copy made during a failed activation must not be called ours.
+        let outcome = deliver_with_steps(
+            "text",
+            Some(&target),
+            || true,
+            |_| Ok(()),
+            || {},
+            |_| Ok(false),
+            |_| true,
+            |_| false,
+            || panic!("never paste after a failed activation"),
+        )
+        .unwrap();
+        assert_eq!(outcome, DeliveryOutcome::ClipboardChanged);
+
         let outcome = deliver_with_steps(
             "text",
             None,
@@ -943,6 +1002,7 @@ mod tests {
             |_| Ok(()),
             || {},
             |_| Ok(true),
+            |_| true,
             |_| true,
             || Ok(false),
         )
@@ -972,6 +1032,7 @@ mod tests {
                     Ok(true)
                 },
                 |_| !changed.get(),
+                |_| true,
                 || panic!("never paste over another highlight"),
             )
             .unwrap();
@@ -994,6 +1055,7 @@ mod tests {
             || {},
             |_| Ok(true),
             |target| target.is_some_and(|target| target.window_id == "7"),
+            |_| true,
             || {
                 pasted.set(true);
                 Ok(true)
@@ -1002,6 +1064,58 @@ mod tests {
         .unwrap();
         assert_eq!(outcome, DeliveryOutcome::ManualRequired);
         assert!(!pasted.get());
+    }
+
+    #[test]
+    fn clipboard_change_during_activation_skips_paste_unless_cancelled() {
+        let target = FocusTarget {
+            window_id: "42".into(),
+            app_name: None,
+        };
+        // (user copied meanwhile, cancelled at the clipboard check, outcome)
+        for (copied, cancelled, expected) in [
+            (false, false, DeliveryOutcome::Attempted),
+            (true, false, DeliveryOutcome::ClipboardChanged),
+            (true, true, DeliveryOutcome::Cancelled),
+            (false, true, DeliveryOutcome::Cancelled),
+        ] {
+            let clipboard = RefCell::new(String::new());
+            let pasted = RefCell::new(None);
+            let checked = Cell::new(false);
+            let outcome = deliver_with_steps(
+                "DICTATION",
+                Some(&target),
+                || !(cancelled && checked.get()),
+                |text| {
+                    *clipboard.borrow_mut() = text.to_owned();
+                    Ok(())
+                },
+                || {},
+                |_| {
+                    if copied {
+                        *clipboard.borrow_mut() = "NEW COPY".into();
+                    }
+                    Ok(true)
+                },
+                |_| true,
+                |text| {
+                    checked.set(true);
+                    *clipboard.borrow() == text
+                },
+                || {
+                    *pasted.borrow_mut() = Some(clipboard.borrow().clone());
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            assert_eq!(outcome, expected, "copied={copied}, cancelled={cancelled}");
+            let expected_paste =
+                (expected == DeliveryOutcome::Attempted).then(|| "DICTATION".into());
+            assert_eq!(*pasted.borrow(), expected_paste);
+            // The newer copy is never overwritten.
+            let held = if copied { "NEW COPY" } else { "DICTATION" };
+            assert_eq!(*clipboard.borrow(), held);
+        }
     }
 
     #[test]
