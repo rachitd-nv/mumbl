@@ -48,6 +48,7 @@ impl MumblApp {
         self.settings_cache.more_models = false;
         // Leaving the onboarding closes its microphone.
         self.settings_cache.onboarding = None;
+        self.shared.onboarding_active.store(false, Ordering::SeqCst);
         self.settings_page = page;
     }
 
@@ -69,6 +70,7 @@ impl MumblApp {
         self.settings_cache.history_epoch += 1;
         self.settings_cache.focus = None;
         self.settings_cache.onboarding = None;
+        self.shared.onboarding_active.store(false, Ordering::SeqCst);
         self.settings_cache.refresh();
         self.settings_open = false;
     }

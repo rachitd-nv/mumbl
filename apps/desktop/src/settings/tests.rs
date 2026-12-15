@@ -1,4 +1,4 @@
-use super::onboarding::{Act, Onboarding, Score};
+use super::onboarding::{Act, JOBS, Onboarding, SMOOTH, Score};
 use super::*;
 use crate::session::Shared;
 use std::sync::Arc;
@@ -333,7 +333,7 @@ fn render_settings() {
         capture(&mut app, name, WINDOW, SessionPhase::Idle);
     }
     let mut app = fixture(SettingsPage::Setup, "Studio microphone");
-    onboarding(&mut app).act = Act::Speak;
+    replying(&mut app);
     capture(
         &mut app,
         "Onboarding recording",
@@ -1373,12 +1373,13 @@ fn a_keyboard_unavailable_wayland_session_keeps_manual_recovery_visible() {
 }
 
 const WINDOW: [u32; 2] = [1280, 800];
-const TARGET: &str = "Ship the fix tonight and tell the team it works.";
 
 /// An onboarding that never opens the microphone or starts a download.
 fn onboarding(app: &mut MumblApp) -> &mut Onboarding {
-    let mut ob = Onboarding::new(&app.shared);
+    let mut ob = Onboarding::new();
     ob.listen = false;
+    // Snapshots use a fixed clock: 5:52 pm.
+    ob.clock_start = 17. * 60. + 52.;
     app.settings_cache.onboarding.insert(ob)
 }
 
@@ -1393,11 +1394,32 @@ fn take(app: &MumblApp, text: &str) {
     app.shared.history_revision.fetch_add(1, Ordering::SeqCst);
 }
 
+fn score(secs: f32, wpm: f32, errors: usize) -> Option<Score> {
+    Some(Score { secs, wpm, errors })
+}
+
+/// The onboarding settled on job `index`, the jobs before it done.
+fn at_job(app: &mut MumblApp, index: usize) -> &mut Onboarding {
+    let ob = onboarding(app);
+    ob.act = Act::Job(index);
+    ob.act_since = -5.;
+    ob.started = -60.;
+    for (done, job) in JOBS.iter().enumerate().take(index) {
+        ob.scores[done] = score(11.2, 49., 2);
+        ob.texts[done] = Some(job.line.into());
+    }
+    ob
+}
+
+fn replying(app: &mut MumblApp) {
+    at_job(app, 1);
+}
+
 type Prepare = fn(&mut MumblApp);
 
-fn onboarding_frames() -> [(&'static str, Prepare); 6] {
+fn onboarding_frames() -> [(&'static str, Prepare); 14] {
     [
-        ("Onboarding dash", |app| {
+        ("Onboarding wake", |app| {
             app.settings_cache
                 .fixture_models()
                 .sizes
@@ -1412,56 +1434,90 @@ fn onboarding_frames() -> [(&'static str, Prepare); 6] {
             ob.heard_at = Some(-0.3);
             ob.morph = 1.;
         }),
-        ("Onboarding type", |app| {
-            let ob = onboarding(app);
-            ob.act = Act::Type;
-            ob.typed = "Ship the fox tonight and".into();
+        ("Onboarding commit", |app| {
+            let ob = at_job(app, 0);
+            ob.typed = "Fix the crash whne the mic".into();
             ob.typing_started = Some(-4.);
         }),
-        ("Onboarding speak", |app| {
-            let ob = onboarding(app);
-            ob.act = Act::Speak;
-            ob.typing = Some(Score {
-                secs: 11.2,
-                wpm: 52.,
-                errors: 3,
-            });
+        ("Onboarding reply", replying),
+        ("Onboarding committed", |app| {
+            let ob = at_job(app, 0);
+            ob.typed = JOBS[0].line.into();
+            ob.texts[0] = Some(JOBS[0].line.into());
+            ob.scores[0] = score(11.2, 49., 0);
+            ob.done_at = Some(-0.6);
         }),
-        ("Onboarding words", |app| {
-            let ob = onboarding(app);
-            ob.act = Act::Speak;
-            ob.act_since = -5.;
-            ob.typing = Some(Score {
-                secs: 11.2,
-                wpm: 52.,
-                errors: 3,
-            });
-            ob.spoken = Some((TARGET.into(), 0.));
+        // Half a second into submitting: the check is drawing.
+        ("Onboarding replied", |app| {
+            let ob = at_job(app, 1);
+            ob.take = Some((JOBS[1].line.into(), -3.));
+            ob.texts[1] = Some(JOBS[1].line.into());
+            ob.scores[1] = score(3.1, 168., 0);
+            ob.done_at = Some(0.);
         }),
-        ("Onboarding reveal", |app| {
-            let ob = onboarding(app);
-            ob.act = Act::Reveal;
-            ob.act_since = -10.;
-            ob.typing = Some(Score {
-                secs: 11.2,
-                wpm: 52.,
-                errors: 3,
-            });
-            ob.speaking = Some(Score {
-                secs: 2.9,
-                wpm: 196.,
-                errors: 1,
-            });
-            ob.spoken = Some((
-                "Ship the fix tonight and tell the teem it works.".into(),
-                -12.,
+        ("Onboarding missed", |app| {
+            let ob = at_job(app, 2);
+            ob.take = Some((
+                "The crash fix is merged and the build is grain. See you tomorrow.".into(),
+                -5.,
             ));
+        }),
+        ("Onboarding mail", |app| {
+            at_job(app, 2);
+        }),
+        // The page drags a selection across its draft.
+        ("Onboarding polish selecting", |app| {
+            let ob = at_job(app, 3);
+            ob.act = Act::Polish;
+            ob.act_since = -0.65;
+        }),
+        // The draft selected, waiting for the shortcut.
+        ("Onboarding polish", |app| {
+            let ob = at_job(app, 3);
+            ob.act = Act::Polish;
+            ob.act_since = -10.;
+        }),
+        // Without a model, the example's fillers fade while the sentence
+        // closes up.
+        ("Onboarding polishing", |app| {
+            let ob = at_job(app, 3);
+            ob.act = Act::Polish;
+            ob.act_since = -10.;
+            ob.polished = Some((SMOOTH.into(), -0.15));
+        }),
+        ("Onboarding polished", |app| {
+            let ob = at_job(app, 3);
+            ob.act = Act::Polish;
+            ob.act_since = -10.;
+            ob.polished = Some((SMOOTH.into(), -10.));
+        }),
+        // Your own words, back from the local model.
+        // What a local model made of the draft.
+        ("Onboarding polished by a model", |app| {
+            let ob = at_job(app, 3);
+            ob.act = Act::Polish;
+            ob.act_since = -10.;
+            ob.polished = Some((
+                "I think we should merge the crash fix tonight and let the team know.".into(),
+                -10.,
+            ));
+        }),
+        ("Onboarding done", |app| {
+            let ob = at_job(app, 3);
+            ob.act = Act::Done;
+            ob.act_since = -10.;
+            ob.started = -130.;
+            ob.scores = [
+                score(11.2, 49., 2),
+                score(3.1, 168., 0),
+                score(2.8, 176., 0),
+            ];
         }),
     ]
 }
 
 #[test]
-fn onboarding_runs_the_race() {
+fn onboarding_clears_the_desk() {
     let mut app = fixture(SettingsPage::Setup, "Studio microphone");
     onboarding(&mut app);
     let ctx = egui::Context::default();
@@ -1471,31 +1527,95 @@ fn onboarding_runs_the_race() {
         out.textures_delta.clear();
         out
     };
-    // Each act fades in over a couple of frames.
-    step(&mut app, vec![]);
-    step(&mut app, vec![]);
+    let ob = |app: &MumblApp| app.settings_cache.onboarding.as_ref().unwrap().act;
+    // Text arrives over a couple of frames.
+    for _ in 0..3 {
+        step(&mut app, vec![]);
+    }
     let out = step(&mut app, vec![]);
-    label(&out, "Meet the dash.");
+    label(&out, "Three things left before you head out.");
     // No sidebar during the onboarding.
     assert!(!labels(&out).any(|(s, _)| s == "Diagnostics"));
-    app.settings_cache.onboarding.as_mut().unwrap().act = Act::Type;
+    app.settings_cache.onboarding.as_mut().unwrap().act = Act::Job(0);
     step(&mut app, vec![]);
-    let typed = vec![egui::Event::Text(TARGET.into())];
-    step(&mut app, typed);
-    let ob = app.settings_cache.onboarding.as_ref().unwrap();
-    assert_eq!(ob.act, Act::Speak);
-    assert_eq!(ob.typing.unwrap().errors, 0);
-    take(&app, "Ship the fix tonight and tell the teem it works.");
-    for _ in 0..12 {
+    step(&mut app, vec![egui::Event::Text(JOBS[0].line.into())]);
+    let typed = app.settings_cache.onboarding.as_ref().unwrap().scores[0];
+    assert_eq!(typed.unwrap().errors, 0);
+    // The finished job holds a beat, then the next window comes forward.
+    for _ in 0..5 {
         step(&mut app, vec![]);
     }
-    let ob = app.settings_cache.onboarding.as_ref().unwrap();
-    assert_eq!(ob.act, Act::Reveal);
-    assert_eq!(ob.speaking.unwrap().errors, 1);
+    assert_eq!(ob(&app), Act::Job(1));
+    take(&app, JOBS[1].line);
+    for _ in 0..14 {
+        step(&mut app, vec![]);
+    }
+    assert_eq!(ob(&app), Act::Job(2));
+    // A misheard word waits to be taught.
+    step(&mut app, vec![]);
+    take(
+        &app,
+        "The crash fix is merged and the build is grain. See you tomorrow.",
+    );
     for _ in 0..12 {
         step(&mut app, vec![]);
     }
     let out = step(&mut app, vec![]);
-    label(&out, "team");
+    assert_eq!(ob(&app), Act::Job(2));
+    let teach = label(&out, "Teach \u{201c}green\u{201d}").center();
+    for pressed in [true, false] {
+        step(&mut app, pointer(teach, pressed));
+    }
+    // The fixture cannot save settings, so check what the onboarding taught.
+    let added = &app.settings_cache.onboarding.as_ref().unwrap().added;
+    assert_eq!(added, &["green"]);
+    let out = step(&mut app, vec![]);
+    label(&out, "Next");
+    // Practice dictation skips local transforms while the onboarding is open.
+    assert!(app.shared.onboarding_active.load(Ordering::SeqCst));
+    // Enter accepts the take, as Next does.
+    step(&mut app, enter());
+    for _ in 0..8 {
+        step(&mut app, vec![]);
+    }
+    assert_eq!(ob(&app), Act::Done);
+    step(&mut app, enter());
+    assert_eq!(ob(&app), Act::Polish);
+    // The page selects its draft, then asks for the transform shortcut.
+    for _ in 0..7 {
+        step(&mut app, vec![]);
+    }
+    let out = step(&mut app, vec![]);
+    label(&out, "to polish the selection");
+    // The shortcut reaches the onboarding instead of a real selection; with
+    // no local model, it polishes the example.
+    app.shared
+        .onboarding_transform
+        .store(true, Ordering::SeqCst);
+    step(&mut app, vec![]);
+    let out = step(&mut app, vec![]);
+    assert!(
+        app.settings_cache
+            .onboarding
+            .as_ref()
+            .unwrap()
+            .polished
+            .is_some()
+    );
     label(&out, "Start dictating");
+    step(&mut app, enter());
+    assert!(app.settings_cache.onboarding.is_none());
+    assert!(!app.shared.onboarding_active.load(Ordering::SeqCst));
+}
+
+fn enter() -> Vec<egui::Event> {
+    [true, false]
+        .map(|pressed| egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        })
+        .to_vec()
 }

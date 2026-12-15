@@ -66,6 +66,13 @@ fn main() -> Result<()> {
             .with_active(false)
             .with_window_type(egui::X11WindowType::Dock)
             .with_always_on_top(),
+        // Settings draws inside the overlay's frame, so with vsync each of the
+        // two windows waits for its own vblank and both drop to half the
+        // refresh rate. Frames are paced in `overlay::pace_frame` instead.
+        glow_options: eframe::egui_glow::GlowConfiguration {
+            vsync: false,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let result = eframe::run_native(

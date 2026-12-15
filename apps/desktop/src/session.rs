@@ -130,6 +130,12 @@ pub(crate) struct Shared {
     pub(crate) show_settings_requested: AtomicBool,
     /// Open Settings on the first-run setup rather than Dictation.
     pub(crate) show_setup_requested: AtomicBool,
+    /// The first-run onboarding is open; its practice dictation skips local
+    /// transforms.
+    pub(crate) onboarding_active: AtomicBool,
+    /// The transform shortcut, pressed while the onboarding is open: it
+    /// polishes the onboarding's selected example instead of a real selection.
+    pub(crate) onboarding_transform: AtomicBool,
     /// The selected transform is rewriting highlighted text.
     pub(crate) selection_busy: AtomicBool,
     /// The last take ended without speech-level audio, so the overlay skips
@@ -226,6 +232,8 @@ impl Shared {
             last_deselect_input: AtomicU32::new(0),
             show_settings_requested: AtomicBool::new(false),
             show_setup_requested: AtomicBool::new(false),
+            onboarding_active: AtomicBool::new(false),
+            onboarding_transform: AtomicBool::new(false),
             selection_busy: AtomicBool::new(false),
             silent_take: AtomicBool::new(false),
             selection_note: Mutex::new(None),
@@ -552,7 +560,9 @@ impl Shared {
             return Err(NoSpeechDetected.into());
         }
         let mut voice_prompt = None;
-        if config.transforms.enabled && config.transforms.voice_prompt {
+        let transforms =
+            config.transforms.enabled && !self.onboarding_active.load(Ordering::SeqCst);
+        if transforms && config.transforms.voice_prompt {
             match mumbl_core::extract_voice_prompt(&transcript.cleaned) {
                 mumbl_core::VoicePromptMatch::Prompt(vp) => voice_prompt = Some(vp),
                 mumbl_core::VoicePromptMatch::Escaped(unescaped) => {
@@ -586,7 +596,7 @@ impl Shared {
                     return Err(error);
                 }
             }
-        } else if config.transforms.enabled
+        } else if transforms
             && config.transforms.auto_apply
             && !transcript.cleaned.trim().is_empty()
         {

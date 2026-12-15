@@ -323,8 +323,30 @@ impl OverlayMode {
     }
 }
 
+/// Caps back-to-back frames at about 60 a second. Vsync is off (see
+/// `main`), so without this a running animation would redraw as fast as the
+/// GPU allows; idle frames are never delayed.
+// shortcut: assumes a 60 Hz display; read the monitor's refresh rate if
+// faster displays need more.
+fn pace_frame() {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+    const FRAME: Duration = Duration::from_micros(16_667);
+    thread_local!(static LAST: Cell<Option<Instant>> = const { Cell::new(None) });
+    LAST.with(|last| {
+        if let Some(previous) = last.get() {
+            let elapsed = previous.elapsed();
+            if elapsed < FRAME {
+                std::thread::sleep(FRAME - elapsed);
+            }
+        }
+        last.set(Some(Instant::now()));
+    });
+}
+
 impl eframe::App for MumblApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        pace_frame();
         let ctx = ui.ctx().clone();
         if self
             .shared
@@ -338,6 +360,8 @@ impl eframe::App for MumblApp {
                 .swap(false, Ordering::SeqCst)
             {
                 self.navigate(SettingsPage::Setup);
+                // `mumblctl setup` always starts the onboarding from the top.
+                self.settings_cache.onboarding = None;
             }
         }
         if self.mouse_recording
@@ -442,8 +466,16 @@ impl eframe::App for MumblApp {
             self.set_overlay_mode(&ctx, mode);
         }
         self.enforce_window_size(ui);
-        self.overlay_ui(ui, wave_progress);
-        self.transform_menu_ui(&ctx);
+        if self.shared.onboarding_active.load(Ordering::SeqCst) {
+            // The onboarding draws its own dash; the real one appears once it
+            // is done. Leave only a 1-pixel input region so clicks pass through.
+            if let Some(shape) = &mut self.input_shape {
+                shape.apply(egui::Rect::ZERO, ctx.pixels_per_point());
+            }
+        } else {
+            self.overlay_ui(ui, wave_progress);
+            self.transform_menu_ui(&ctx);
+        }
         self.scratchpad_ui(&ctx);
         if !self.settings_open {
             return;
@@ -772,6 +804,7 @@ impl MumblApp {
             t,
             &self.meter,
             opacity,
+            1.0,
         );
     }
 
@@ -903,6 +936,10 @@ pub(crate) fn paint_ribbon(
     t: f32,
     meter: &LevelMeter,
     opacity: f32,
+    // How much a layer transform enlarges the ribbon. Its mesh is built by
+    // hand, so the edge feather and point spacing shrink to match and stay
+    // one device pixel when enlarged.
+    zoom: f32,
 ) {
     // The ribbon is the only recording indicator: no record dot, so red
     // never competes with the ribbon and the pill can hug the content.
@@ -923,7 +960,7 @@ pub(crate) fn paint_ribbon(
     // lengthens as the ribbon thickens so loud frames end in a lens, not
     // a blunt cut.
     let taper_length = 5.0 + 10.0 * energy;
-    let steps = (band_width / 0.75).ceil().max(8.0) as usize;
+    let steps = (band_width * zoom / 0.75).ceil().max(8.0) as usize;
     let phase = meter.phase();
     // Builds the ribbon outline. `phase_offset` shifts the drift so a
     // second layer moves out of step; `scale` thickens the whole shape.
@@ -980,7 +1017,7 @@ pub(crate) fn paint_ribbon(
     let clip_color = egui::Color32::from_rgb(255, 176, 46);
     let clipping = meter.clipping();
 
-    let feather = 1.0 / painter.pixels_per_point();
+    let feather = 1.0 / (painter.pixels_per_point() * zoom);
     let fill = |top: &[egui::Pos2], bottom: &[egui::Pos2], base_color: egui::Color32| {
         let colors: Vec<egui::Color32> = (0..top.len())
             .map(|index| {
@@ -1019,12 +1056,12 @@ pub(crate) fn paint_ribbon(
     if highlight_alpha > 0.0 {
         let highlight: Vec<egui::Pos2> = top
             .iter()
-            .map(|point| egui::pos2(point.x, point.y + 1.0))
+            .map(|point| egui::pos2(point.x, point.y + 1.0 / zoom))
             .collect();
         painter.add(egui::Shape::line(
             highlight,
             egui::Stroke::new(
-                1.0,
+                1.0 / zoom,
                 egui::Color32::WHITE.gamma_multiply(highlight_alpha * opacity),
             ),
         ));
