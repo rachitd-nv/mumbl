@@ -360,6 +360,8 @@ impl eframe::App for MumblApp {
                 .swap(false, Ordering::SeqCst)
             {
                 self.navigate(SettingsPage::Setup);
+                // `mumblctl setup` always starts the onboarding from the top.
+                self.settings_cache.onboarding = None;
             }
         }
         if self.mouse_recording
