@@ -427,6 +427,15 @@ fn galley(
     ctx.fonts_mut(|f| f.layout_job(job))
 }
 
+/// Draws `galley` centred on `at`, faded by `alpha`.
+fn put_galley(painter: &egui::Painter, galley: std::sync::Arc<egui::Galley>, at: Pos2, alpha: f32) {
+    let rect = Align2::CENTER_CENTER.anchor_size(at, galley.size());
+    painter.add(multiply(
+        Shape::galley(rect.min.round(), galley, theme::TEXT),
+        alpha,
+    ));
+}
+
 /// Text that arrives: fades in, rises 10 points and settles from 96% scale as
 /// `t` goes 0 to 1. It draws on its own transformed layer, so the motion is
 /// sub-pixel smooth; plain text snaps to whole pixels and steps.
@@ -579,136 +588,57 @@ impl MumblApp {
             Stroke::new(1., theme::CARD_STROKE),
         );
         self.onboarding_model(ui, ob, bar, phase);
-        // Finishing a job fills the line under the bar and ticks its step.
+        // Finishing a job fills its segment under the clock.
         let (done, rolling) = match ob.act {
             Act::Wake => (0, None),
             Act::Job(index) => (index, ob.done_at.map(|at| (now - at) as f32)),
             Act::Done | Act::Polish => (JOBS.len(), None),
         };
         let fill = done as f32 + rolling.map_or(0., |t| ease_in_out(t / 0.6));
-        let progress = Rect::from_min_size(
-            pos2(bar.left(), bar.bottom() - 2.),
-            vec2(bar.width() * fill / JOBS.len() as f32, 2.),
-        );
-        ui.painter().rect_filled(progress, 0., theme::ACCENT_TEXT);
         let ctx = ui.ctx();
         let painter = ui.painter();
-        let mid = bar.center().y.round();
-        // The jobs as steps: a chip each, joined by a track that fills.
-        let chips: Vec<_> = JOBS
-            .iter()
-            .map(|job| galley(ctx, job.action, 12., theme::TEXT, true))
-            .collect();
-        const CHIP_PAD: f32 = 30.;
-        const LINK: f32 = 18.;
-        let steps_width = chips.iter().map(|g| g.size().x + CHIP_PAD).sum::<f32>()
-            + LINK * (JOBS.len() - 1) as f32;
-        let time = galley(ctx, &ob.clock(now), 15., theme::TEXT, true);
-        const SUN: f32 = 22.;
-        let clock_width = SUN + 8. + time.size().x;
-        let gap = 28.;
-        let mut x = (bar.center().x - (clock_width + gap + steps_width) / 2.).round();
-        // The sun sinks behind a short horizon as the jobs get done; once
-        // they are, a crescent moon is out.
-        let set = ease_in_out(fill / JOBS.len() as f32);
-        let horizon = mid + 5.;
-        let sun = pos2(x + SUN / 2., horizon - 4. + set * 13.);
-        let sky = Rect::from_min_max(pos2(x, mid - 12.), pos2(x + SUN, horizon));
-        let warm = theme::WARN.lerp_to_gamma(Color32::from_rgb(240, 110, 80), set);
-        painter
-            .with_clip_rect(sky)
-            .circle_filled(sun, 5.5, warm.gamma_multiply(1. - set * 0.4));
-        let moon = enter(fill - JOBS.len() as f32 + 0.6, 0., 0.6);
-        if moon > 0. {
-            let at = pos2(x + SUN / 2. + 2., mid - 3.);
-            painter.circle_filled(at, 5., theme::ACCENT_TEXT.gamma_multiply(moon));
-            painter.circle_filled(at + vec2(2.6, -1.6), 4.4, theme::WINDOW);
+        let x = bar.center().x;
+        // A letter-spaced eyebrow over the clock; it changes once all is done.
+        let finished = match ob.act {
+            Act::Done | Act::Polish => ob
+                .finished_at
+                .map_or(1., |at| enter((now - at) as f32, 0., 0.35)),
+            _ => 0.,
+        };
+        for (text, alpha) in [("END OF DAY", 1. - finished), ("OUT THE DOOR", finished)] {
+            if alpha <= 0. {
+                continue;
+            }
+            let job = LayoutJob::single_section(
+                text.to_owned(),
+                egui::TextFormat {
+                    font_id: font(10., true),
+                    color: theme::MUTED,
+                    extra_letter_spacing: 1.6,
+                    ..Default::default()
+                },
+            );
+            let eyebrow = ctx.fonts_mut(|f| f.layout_job(job));
+            let at = pos2(x, bar.top() + 11.);
+            put_galley(painter, eyebrow, at, alpha);
         }
-        painter.hline(
-            x..=x + SUN,
-            horizon + 0.5,
-            Stroke::new(1., theme::MUTED.gamma_multiply(0.7)),
-        );
-        x += SUN + 8.;
-        painter.galley(pos2(x, mid - time.size().y / 2.), time.clone(), theme::TEXT);
-        x += time.size().x + gap;
-        for (index, chip) in chips.into_iter().enumerate() {
-            let width = chip.size().x + CHIP_PAD;
-            let rect = Rect::from_min_size(pos2(x, mid - 12.), vec2(width, 24.));
-            // How far this job is done: 0 waiting, 1 finished.
-            let done = (fill - index as f32).clamp(0., 1.);
-            let current = !finished(ob, index) && ob.act == Act::Job(index);
-            let dot = pos2(rect.left() + 12., mid);
-            let (fill_color, stroke, text) = if done >= 1. {
-                (
-                    theme::ACCENT.gamma_multiply(0.18),
-                    theme::ACCENT.gamma_multiply(0.5),
-                    theme::TEXT,
-                )
-            } else if current {
-                (
-                    theme::CARD,
-                    theme::ACCENT_TEXT.gamma_multiply(0.7),
-                    theme::TEXT,
-                )
-            } else {
-                (Color32::TRANSPARENT, theme::CARD_STROKE, theme::MUTED)
-            };
-            painter.rect(
-                rect,
-                12.,
-                fill_color,
-                Stroke::new(1., stroke),
-                egui::StrokeKind::Inside,
-            );
-            if done > 0. {
-                // The check pops in as the job is finished.
-                let pop = 1. + 0.25 * (done * std::f32::consts::PI).sin();
-                painter.circle_filled(dot, 6. * pop.min(done * 2.), theme::ACCENT);
-                let tick =
-                    [vec2(-2.6, 0.2), vec2(-0.6, 2.2), vec2(2.8, -1.8)].map(|v| dot + v * pop);
-                let draw = ease_out(done * 1.4 - 0.3);
-                if draw > 0. {
-                    let stroke = Stroke::new(1.6, theme::ACCENT_INK);
-                    let first = tick[0].lerp(tick[1], (draw * 2.).min(1.));
-                    painter.line_segment([tick[0], first], stroke);
-                    if draw > 0.5 {
-                        let second = tick[1].lerp(tick[2], (draw - 0.5) * 2.);
-                        painter.line_segment([tick[1], second], stroke);
-                    }
-                }
-            } else if current {
-                let breathe = ((now * 2.4).sin() * 0.5 + 0.5) as f32;
-                painter.circle_filled(
-                    dot,
-                    7. + breathe * 2.,
-                    theme::ACCENT.gamma_multiply(0.18 * (1. - breathe)),
-                );
-                painter.circle_filled(dot, 3.5, theme::ACCENT_TEXT);
-            } else {
-                painter.circle_stroke(dot, 4., Stroke::new(1.2, theme::FIELD_HOVER));
+        let time = galley(ctx, &ob.clock(now), 18., theme::TEXT, false);
+        put_galley(painter, time, pos2(x, bar.top() + 27.), 1.);
+        // Three hairline segments, one per job.
+        const SEGMENT: f32 = 18.;
+        const SEGMENT_GAP: f32 = 4.;
+        let total = SEGMENT * JOBS.len() as f32 + SEGMENT_GAP * (JOBS.len() - 1) as f32;
+        let mut left = (x - total / 2.).round();
+        let y = bar.top() + 44.;
+        for index in 0..JOBS.len() {
+            let segment = Rect::from_min_size(pos2(left, y), vec2(SEGMENT, 2.));
+            painter.rect_filled(segment, 1., theme::FIELD_HOVER);
+            let lit = (fill - index as f32).clamp(0., 1.);
+            if lit > 0. {
+                let segment = Rect::from_min_size(segment.min, vec2(SEGMENT * lit, 2.));
+                painter.rect_filled(segment, 1., theme::ACCENT_TEXT);
             }
-            // Laid out again in its state's colour; the first pass only measured.
-            let chip = galley(ctx, JOBS[index].action, 12., text, true);
-            painter.galley(
-                pos2(rect.left() + 22., mid - chip.size().y / 2.),
-                chip,
-                text,
-            );
-            x += width;
-            if index + 1 < JOBS.len() {
-                // The link to the next job lights as this one is finished.
-                painter.hline(
-                    x + 3.0..=x + LINK - 3.,
-                    mid,
-                    Stroke::new(1., theme::CARD_STROKE),
-                );
-                if done > 0. {
-                    let end = x + 3. + (LINK - 6.) * done;
-                    painter.hline(x + 3.0..=end, mid, Stroke::new(1., theme::ACCENT_TEXT));
-                }
-                x += LINK;
-            }
+            left += SEGMENT + SEGMENT_GAP;
         }
     }
 
