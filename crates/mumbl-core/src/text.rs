@@ -18,6 +18,10 @@ pub struct TextCleanupOptions {
     /// Legacy setting, ignored: example speech can leak into recognition output.
     #[serde(skip_serializing)]
     pub experimental_prompt_bias: bool,
+    /// The user's vocabulary, set per recording: its spelling of a built-in
+    /// term such as "GitHub" wins. Stored in `UserConfig`, not here.
+    #[serde(skip)]
+    pub vocabulary: Vec<String>,
 }
 impl Default for TextCleanupOptions {
     fn default() -> Self {
@@ -30,6 +34,7 @@ impl Default for TextCleanupOptions {
             normalize_numbers_dates: true,
             numbers_as_digits: true,
             experimental_prompt_bias: false,
+            vocabulary: Vec::new(),
         }
     }
 }
@@ -43,6 +48,9 @@ enum Kind {
     Literal,
     /// A generated list marker such as "1." or "-"; the item is capitalized.
     Item,
+    /// A spoken opening quote; the next word follows without a space. A
+    /// spoken closing quote is a generated `"` mark.
+    Open,
 }
 #[derive(Clone, Debug)]
 struct Token {
@@ -55,6 +63,14 @@ fn token(text: impl Into<String>, kind: Kind) -> Token {
         text: text.into(),
         kind,
         generated: false,
+    }
+}
+/// A word spelled exactly as given, even at a sentence start: "#launch", "iOS".
+fn generated_word(text: String) -> Token {
+    Token {
+        text,
+        kind: Kind::Word,
+        generated: true,
     }
 }
 
@@ -165,8 +181,11 @@ fn phrase(ts: &[Token], at: usize, words: &str) -> Option<usize> {
     Some(i)
 }
 /// An empty symbol retracts the previous sentence.
-const COMMANDS: [(&str, &str); 11] = [
+const COMMANDS: [(&str, &str); 14] = [
     ("new paragraph", "\n\n"),
+    ("open quote", "\""),
+    ("close quote", "\""),
+    ("end quote", "\""),
     ("new line", "\n"),
     ("scratch that", ""),
     ("question mark", "?"),
@@ -179,6 +198,42 @@ const COMMANDS: [(&str, &str); 11] = [
     ("period", "."),
 ];
 const PUNCTUATION: [&str; 6] = [",", ".", "?", "!", ":", ";"];
+/// "hashtag launch" -> "#launch". After one of these, or before one of these
+/// or `CONNECTIVES`, "hashtag" is a noun: "add a hashtag", "the hashtag is".
+const DETERMINERS: [&str; 28] = [
+    "a",
+    "an",
+    "the",
+    "this",
+    "that",
+    "these",
+    "those",
+    "my",
+    "your",
+    "our",
+    "their",
+    "his",
+    "her",
+    "its",
+    "which",
+    "what",
+    "whose",
+    "each",
+    "every",
+    "any",
+    "some",
+    "no",
+    "one",
+    "another",
+    "whichever",
+    "whatever",
+    "either",
+    "neither",
+];
+const CONNECTIVES: [&str; 25] = [
+    "is", "are", "was", "were", "be", "has", "have", "had", "does", "did", "should", "would",
+    "could", "can", "will", "must", "might", "may", "for", "to", "of", "in", "on", "and", "or",
+];
 /// Commands that act on the words after them.
 const WORD_COMMANDS: [&str; 7] = [
     "bullet point",
@@ -342,25 +397,35 @@ fn lists(ts: Vec<Token>, open: Option<u32>) -> Vec<Token> {
     out.extend_from_slice(&ts[i..]);
     out
 }
+fn closing_quote(t: &Token) -> bool {
+    t.kind == Kind::Mark && t.generated && t.text == "\""
+}
 /// Remove the sentence the speaker just retracted.
 fn scratch(out: &mut Vec<Token>) {
     while out.last().is_some_and(|t| t.kind == Kind::Space) {
         out.pop();
     }
-    match out.last() {
-        Some(t) if t.kind == Kind::Break => {
-            out.pop();
-            return;
-        }
-        Some(t) if t.kind == Kind::Mark && PUNCTUATION.contains(&t.text.as_str()) => {
-            out.pop();
-        }
-        _ => {}
+    if out.last().is_some_and(|t| t.kind == Kind::Break) {
+        out.pop();
+        return;
     }
+    let mark = |t: &Token| t.kind == Kind::Mark && PUNCTUATION.contains(&t.text.as_str());
+    // Ending punctuation may sit on either side of a closing quote: `"stop!".`
+    if out.last().is_some_and(mark) {
+        out.pop();
+    }
+    if out.last().is_some_and(closing_quote) {
+        out.pop();
+        if out.last().is_some_and(mark) {
+            out.pop();
+        }
+    }
+    let ends_sentence =
+        |t: &Token| t.kind == Kind::Mark && matches!(t.text.as_str(), "." | "!" | "?");
     while let Some(t) = out.last() {
-        if t.kind == Kind::Break
-            || t.kind == Kind::Mark && matches!(t.text.as_str(), "." | "!" | "?")
-        {
+        // `"stop!"` ends the sentence before the retracted one.
+        let quoted_end = closing_quote(t) && out.len() > 1 && ends_sentence(&out[out.len() - 2]);
+        if t.kind == Kind::Break || ends_sentence(t) || quoted_end {
             break;
         }
         out.pop();
@@ -405,6 +470,29 @@ fn commands(ts: Vec<Token>) -> Vec<Token> {
                 continue;
             }
         }
+        if let Some((name, end)) = ["hashtag", "hash tag"]
+            .iter()
+            .find_map(|name| phrase(&ts, start, name).map(|end| (*name, end)))
+        {
+            if escaped.is_some() {
+                out.push(token(name, Kind::Literal));
+                i = end;
+                continue;
+            }
+            let is =
+                |t: &Token, words: &[&str]| words.contains(&t.text.to_ascii_lowercase().as_str());
+            let noun = out
+                .iter()
+                .rfind(|t| t.kind != Kind::Space)
+                .is_some_and(|t| is(t, &DETERMINERS));
+            if let Some(j) = next_word(&ts, end)
+                .filter(|&j| !noun && !is(&ts[j], &DETERMINERS) && !is(&ts[j], &CONNECTIVES))
+            {
+                out.push(generated_word(format!("#{}", ts[j].text)));
+                i = j + 1;
+                continue;
+            }
+        }
         if let Some((name, symbol, end)) = COMMANDS
             .iter()
             .find_map(|(name, symbol)| phrase(&ts, start, name).map(|end| (*name, *symbol, end)))
@@ -416,6 +504,57 @@ fn commands(ts: Vec<Token>) -> Vec<Token> {
             } else {
                 Kind::Mark
             };
+            if escaped.is_none() && symbol == "\"" {
+                let opening = name == "open quote";
+                if !opening {
+                    while out.last().is_some_and(|t| t.kind == Kind::Space) {
+                        out.pop();
+                    }
+                    // Recognition often pauses with a comma before "close quote".
+                    if out.last().is_some_and(|t| t.text == "," && !t.generated) {
+                        out.pop();
+                    }
+                }
+                // shortcut: a closing quote needs an open quote in the same recording;
+                // carry quote state in clean_text_after if users split quotes.
+                let closes = opening
+                    || out
+                        .iter()
+                        .rfind(|t| t.kind == Kind::Open || closing_quote(t))
+                        .is_some_and(|t| t.kind == Kind::Open);
+                let ended = out
+                    .last()
+                    .is_some_and(|t| matches!(t.text.as_str(), "." | "!" | "?"));
+                if closes {
+                    let mut quote = token(symbol, if opening { Kind::Open } else { kind });
+                    quote.generated = true;
+                    out.push(quote);
+                }
+                i = end;
+                // `"why?".`: the quoted sentence already ended.
+                if closes
+                    && !opening
+                    && ended
+                    && ts
+                        .get(i)
+                        .is_some_and(|t| matches!(t.text.as_str(), "." | ","))
+                {
+                    i += 1;
+                }
+                if opening {
+                    // The quote hugs its first word.
+                    if ts
+                        .get(i)
+                        .is_some_and(|t| PUNCTUATION.contains(&t.text.as_str()))
+                    {
+                        i += 1;
+                    }
+                    while ts.get(i).is_some_and(|t| t.kind == Kind::Space) {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
             if escaped.is_none() && symbol.is_empty() {
                 scratch(&mut out);
                 i = end;
@@ -507,6 +646,179 @@ fn fillers(ts: Vec<Token>) -> Vec<Token> {
     }
     out
 }
+/// Words a speaker stutters on. Doubles of other words are often meant:
+/// "that that", "had had", "talk to to", "plan A a", "log in in".
+const STUTTERS: [&str; 13] = [
+    "i", "we", "he", "she", "they", "the", "an", "and", "but", "or", "of", "with", "this",
+];
+/// "I I think" -> "I think"; "we should, we should go" -> "we should go".
+/// Phrases of two or three words must start with a subject pronoun and
+/// restart after a comma: "give the dog the dog food" is meant.
+fn repeats(mut ts: Vec<Token>) -> Vec<Token> {
+    let mut out: Vec<Token> = Vec::new();
+    let mut i = 0;
+    'scan: while i < ts.len() {
+        if word_at(&ts, i).is_some_and(|w| STUTTERS.contains(&w.as_str())) {
+            // A comma usually separates clauses ("thank you, you"), unless the
+            // phrase opens one: "I, I think".
+            let clause_start = out.iter().rfind(|t| t.kind != Kind::Space).is_none_or(|t| {
+                t.kind == Kind::Break || matches!(t.text.as_str(), "," | "." | "!" | "?")
+            });
+            let subject = matches!(
+                ts[i].text.to_ascii_lowercase().as_str(),
+                "i" | "we" | "he" | "she" | "they"
+            );
+            for n in (1..=if subject { 3 } else { 1 }).rev() {
+                let (mut words, mut end) = (vec![ts[i].text.as_str()], i + 1);
+                while words.len() < n
+                    && let Some(j) = next_word(&ts, end)
+                {
+                    words.push(&ts[j].text);
+                    end = j + 1;
+                }
+                if words.len() < n {
+                    continue;
+                }
+                let words = words.join(" ");
+                let comma =
+                    clause_start && ts.get(end).is_some_and(|t| t.text == "," && !t.generated);
+                let mut again = end + usize::from(comma);
+                // Filler removal can leave several spaces: "I uh I think".
+                let gap = again;
+                while ts.get(again).is_some_and(|t| t.kind == Kind::Space) {
+                    again += 1;
+                }
+                // "the things we say we say for a reason" repeats on purpose;
+                // a phrase only collapses when a comma marks the restart.
+                if again == gap || n > 1 && !comma {
+                    continue;
+                }
+                // "we won, we won!" and "I know, I know." repeat on purpose; a
+                // restart goes on: "I, I think".
+                let continues = |after: usize| {
+                    ts[after..]
+                        .iter()
+                        .find(|t| t.kind != Kind::Space)
+                        .is_some_and(|t| t.kind == Kind::Word)
+                };
+                if phrase(&ts, again, &words).is_some_and(|after| !comma || continues(after)) {
+                    // Drop the first copy, keep its capital, and rescan for "I I I".
+                    ts[again].text = ts[i].text.clone();
+                    i = again;
+                    continue 'scan;
+                }
+            }
+        }
+        out.push(ts[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// Tech terms that recognition often lowercases.
+const TERMS: &str = "AI API APIs AWS CI CLI CPU CPUs CSS CSV CUDA DNS GitHub GitLab GPU GPUs GraphQL HTML \
+    HTTP HTTPS IDE IDEs JavaScript JSON JWT Kubernetes Linux LLM LLMs MySQL NVIDIA OAuth \
+    OpenAI PDF PDFs PostgreSQL PR PRs PyTorch SDK SDKs SQL SQLite SSH TOML TypeScript Ubuntu \
+    UI URL URLs USB UX VPN Wayland WebSocket YAML YouTube";
+/// The built-in spelling of `word`, or the user's vocabulary spelling of it.
+/// None when a user replacement mentions it or its `spoken` form ("a p i"),
+/// or an older, case-sensitive replacement matches inside it ("hub").
+fn term(
+    word: &str,
+    spoken: &str,
+    vocabulary: &[String],
+    replacements: &[Replacement],
+) -> Option<String> {
+    let found = TERMS
+        .split_whitespace()
+        .find(|t| t.eq_ignore_ascii_case(word))?;
+    let spoken = spoken.to_lowercase();
+    let mentions = |text: &str, word: &str| replace_whole_words(text, word, "\0") != text;
+    if replacements.iter().any(|r| {
+        let from = r.from.trim().to_lowercase();
+        !from.is_empty()
+            && (mentions(&from, found)
+                || mentions(&from, &spoken)
+                || !r.whole_word && spoken.contains(&from))
+    }) {
+        return None;
+    }
+    Some(
+        vocabulary
+            .iter()
+            .map(|v| v.trim())
+            .find(|v| v.eq_ignore_ascii_case(found))
+            .unwrap_or(found)
+            .to_owned(),
+    )
+}
+fn single_letter(t: &Token) -> bool {
+    t.kind == Kind::Word && t.text.chars().count() == 1 && t.text.chars().all(char::is_alphabetic)
+}
+/// Part of a path, file name or identifier: "/usr/bin/ssh", "file.json".
+fn embedded(ts: &[Token], i: usize) -> bool {
+    let mark = |t: Option<&Token>, marks: &str| {
+        t.is_some_and(|t| t.kind == Kind::Mark && marks.contains(t.text.as_str()))
+    };
+    mark(i.checked_sub(1).and_then(|j| ts.get(j)), "/\\._~=-@#$")
+        || mark(ts.get(i + 1), "/\\_=")
+        || mark(ts.get(i + 1), ".") && ts.get(i + 2).is_some_and(|t| t.kind == Kind::Word)
+}
+/// "github" -> "GitHub", "prs" -> "PRs", "a p i" and "A-P-I" -> "API".
+fn terms(ts: Vec<Token>, vocabulary: &[String], replacements: &[Replacement]) -> Vec<Token> {
+    let longest = TERMS.split_whitespace().map(str::len).max().unwrap_or(0);
+    let mut out: Vec<Token> = Vec::new();
+    let mut i = 0;
+    'scan: while i < ts.len() {
+        // Spelled letters, at least three so "a I" stays prose.
+        let mut letters = vec![i];
+        while single_letter(&ts[i])
+            && letters.len() < longest
+            && let Some(j) = next_word(&ts, *letters.last().unwrap() + 1)
+            && single_letter(&ts[j])
+        {
+            letters.push(j);
+        }
+        for n in (3..=letters.len()).rev() {
+            let run = &letters[..n];
+            if embedded(&ts, run[0]) || embedded(&ts, run[n - 1]) {
+                continue;
+            }
+            let spoken: Vec<&str> = run.iter().map(|&j| ts[j].text.as_str()).collect();
+            if let Some(text) = term(
+                &spoken.concat(),
+                &spoken.join(" "),
+                vocabulary,
+                replacements,
+            ) {
+                out.push(generated_word(text));
+                i = letters[n - 1] + 1;
+                continue 'scan;
+            }
+        }
+        let mut t = ts[i].clone();
+        if t.kind == Kind::Word && !embedded(&ts, i) {
+            let (stem, suffix) = t
+                .text
+                .strip_suffix("'s")
+                .map(|s| (s, "'s"))
+                .or_else(|| t.text.strip_suffix("’s").map(|s| (s, "’s")))
+                .unwrap_or((&t.text, ""));
+            let spelled = stem.split('-').collect::<Vec<_>>();
+            let stem = if spelled.len() > 1 && spelled.iter().all(|p| p.chars().count() == 1) {
+                spelled.concat()
+            } else {
+                stem.to_owned()
+            };
+            if let Some(text) = term(&stem, &t.text, vocabulary, replacements) {
+                t = generated_word(text + suffix);
+            }
+        }
+        out.push(t);
+        i += 1;
+    }
+    out
+}
 
 /// Apply the default cleanup options.
 pub fn clean_text(input: &str, replacements: &[Replacement]) -> String {
@@ -570,7 +882,7 @@ fn clean_tokens(
             ts = commands(ts);
         }
         if options.remove_fillers {
-            ts = fillers(ts);
+            ts = repeats(fillers(ts));
         }
         if options.self_corrections {
             ts = corrections(ts);
@@ -580,6 +892,9 @@ fn clean_tokens(
         }
         if options.normalize_numbers_dates {
             ts = normalize(ts, options.numbers_as_digits);
+        }
+        if options.smart_punctuation {
+            ts = terms(ts, &options.vocabulary, replacements);
         }
     }
     let substantive = ts
@@ -678,19 +993,25 @@ fn format_tokens(ts: &[Token], smart: bool) -> String {
                 t.text.as_str(),
                 "," | "." | "!" | "?" | ";" | ":" | ")" | "]" | "}"
             );
+        // Spoken quotes hug the words they enclose, even in raw style.
+        let hugs = closing_quote(t)
+            || ts[..i]
+                .iter()
+                .rfind(|t| t.kind != Kind::Space)
+                .is_some_and(|t| t.kind == Kind::Open);
         let prior = out.chars().next_back();
         let separated = prior.is_some_and(|c| matches!(c, ',' | ';' | '!' | '?' | ':'))
             || after_sentence_period;
         let numeric_separator = matches!(prior, Some(':' | ','))
             && t.text.chars().next().is_some_and(|c| c.is_ascii_digit())
             && !pending_space;
-        if !(out.is_empty() || out.ends_with('\n') || smart && closing)
+        if !(out.is_empty() || out.ends_with('\n') || smart && closing || hugs)
             && (pending_space || (smart && separated && !numeric_separator))
             && !prior.is_some_and(|c| matches!(c, '(' | '[' | '{'))
         {
             out.push(' ');
         }
-        if smart && capitalize && t.kind == Kind::Word {
+        if smart && capitalize && t.kind == Kind::Word && !t.generated {
             let mut word = t.text.clone();
             if let Some(c) = word.chars().next().filter(|c| c.is_alphabetic()) {
                 word.replace_range(..c.len_utf8(), &c.to_uppercase().to_string());
@@ -699,7 +1020,7 @@ fn format_tokens(ts: &[Token], smart: bool) -> String {
             capitalize = false;
         } else {
             out.push_str(&t.text);
-            if t.kind == Kind::Literal {
+            if matches!(t.kind, Kind::Literal | Kind::Word) {
                 capitalize = false;
             }
         }
@@ -727,6 +1048,9 @@ fn sentence_period(ts: &[Token], i: usize) -> bool {
     let Some(previous) = i.checked_sub(1).and_then(|j| ts.get(j)) else {
         return false;
     };
+    if closing_quote(previous) {
+        return ts.get(i + 1).is_none_or(|t| t.text != ".");
+    }
     if previous.kind != Kind::Word {
         return false;
     }
@@ -1961,6 +2285,9 @@ mod tests {
             "first buy milk",
             "I mean Wednesday",
             "scratch that",
+            "open quote hi close quote",
+            "I I think",
+            "github api",
         ];
         for first in fragments {
             for second in fragments {
@@ -1970,6 +2297,173 @@ mod tests {
                 assert_eq!(twice, once, "{input}");
             }
         }
+    }
+    #[test]
+    fn quotes_hashtags_repeats_and_terms() {
+        let options = TextCleanupOptions::default();
+        for (input, expected) in [
+            (
+                "she said open quote hello world close quote and left",
+                "She said \"hello world\" and left.",
+            ),
+            (
+                "she said, open quote, hello, close quote. Then she left.",
+                "She said, \"hello\". Then she left.",
+            ),
+            ("he said open quote stop! close quote", "He said \"stop!\""),
+            (
+                "he said open quote hello uh close quote",
+                "He said \"hello.\"",
+            ),
+            (
+                "he said open quote hello close quote. then left",
+                "He said \"hello\". Then left.",
+            ),
+            ("he said open quote scratch that close quote", ""),
+            (
+                "keep this. she said open quote stop! close quote scratch that try again",
+                "Keep this. Try again.",
+            ),
+            ("literal open quote", "open quote."),
+            (
+                "post it with hashtag launch day",
+                "Post it with #launch day.",
+            ),
+            ("hashtag launch. then go", "#launch. Then go."),
+            ("add a hashtag to the post", "Add a hashtag to the post."),
+            ("the hashtag is trending", "The hashtag is trending."),
+            (
+                "these figures underscore growing concerns",
+                "These figures underscore growing concerns.",
+            ),
+            ("I I I think so", "I think so."),
+            ("I, I think so", "I think so."),
+            ("we should, we should go", "We should go."),
+            ("the the cat", "The cat."),
+            ("give the dog the dog food", "Give the dog the dog food."),
+            (
+                "the things we say we say for a reason",
+                "The things we say we say for a reason.",
+            ),
+            ("I uh I think we should go", "I think we should go."),
+            (
+                "who do I talk to to get a refund?",
+                "Who do I talk to to get a refund?",
+            ),
+            ("give plan A a chance", "Give plan A a chance."),
+            ("we won, we won!", "We won, we won!"),
+            ("I know, I know.", "I know, I know."),
+            (
+                "she asked open quote why question mark close quote.",
+                "She asked \"why?\"",
+            ),
+            (
+                "she said open quote stop! close quote I went home. scratch that",
+                "She said \"stop!\"",
+            ),
+            (
+                "use whichever hashtag works best",
+                "Use whichever hashtag works best.",
+            ),
+            ("which hashtag should I use?", "Which hashtag should I use?"),
+            ("each hashtag needs a name", "Each hashtag needs a name."),
+            (
+                "open quote stop! close quote. scratch that try again",
+                "Try again.",
+            ),
+            ("hello close quote", "Hello."),
+            ("pass --json to curl", "Pass --json to curl."),
+            ("rename /tmp/a p i.txt", "Rename /tmp/a p i.txt."),
+            ("thank you, you were great", "Thank you, you were great."),
+            ("do it, it will work", "Do it, it will work."),
+            ("I know that that is true", "I know that that is true."),
+            ("log in in the corner", "Log in in the corner."),
+            (
+                "open a pr on github for the api",
+                "Open a PR on GitHub for the API.",
+            ),
+            ("github's prs use the a p i", "GitHub's PRs use the API."),
+            ("check the a-p-i docs", "Check the API docs."),
+            ("say a i to me", "Say a i to me."),
+            ("use /usr/bin/ssh, not ssh", "Use /usr/bin/ssh, not SSH."),
+            ("call five five five one two one two", "Call 5551212."),
+        ] {
+            assert_eq!(
+                clean_text_with_options(input, &[], &options),
+                expected,
+                "{input}"
+            );
+        }
+        // A closing quote needs an open quote in the same recording.
+        let continued = clean_text_after("hello close quote", &[], &options, Some("She said \""));
+        assert_eq!(continued, " Hello.");
+        let custom = Replacement {
+            from: "a p i".into(),
+            to: "CUSTOM".into(),
+            whole_word: false,
+        };
+        assert_eq!(
+            clean_text_with_options("call the a p i", &[custom], &options),
+            "Call the CUSTOM."
+        );
+        let substring = Replacement {
+            from: "hub".into(),
+            to: "lab".into(),
+            whole_word: false,
+        };
+        assert_eq!(
+            clean_text_with_options("push to github", &[substring], &options),
+            "Push to gitlab."
+        );
+        let unrelated = Replacement {
+            from: "project name".into(),
+            to: "Mumbl".into(),
+            whole_word: true,
+        };
+        assert_eq!(
+            clean_text_with_options("we need a pr", &[unrelated], &options),
+            "We need a PR."
+        );
+        // Spelled letters that are not a term stay fast.
+        let letters = vec!["q"; 2000].join(" ");
+        assert_eq!(
+            clean_text_with_options(&letters, &[], &options).len(),
+            letters.len() + 1
+        );
+
+        let mut options = TextCleanupOptions {
+            vocabulary: vec![" openAI ".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            clean_text_with_options("openai works. openai runs.", &[], &options),
+            "openAI works. openAI runs."
+        );
+        let legacy = Replacement {
+            from: "github".into(),
+            to: "my-repository".into(),
+            whole_word: false,
+        };
+        assert_eq!(
+            clean_text_with_options("push to github", &[legacy], &options),
+            "Push to my-repository."
+        );
+        options.english = false;
+        assert_eq!(
+            clean_text_with_options("parlo ai clienti", &[], &options),
+            "Parlo ai clienti."
+        );
+        options.english = true;
+        options.smart_punctuation = false;
+        assert_eq!(
+            clean_text_with_options("github api", &[], &options),
+            "github api"
+        );
+        options.remove_fillers = false;
+        assert_eq!(
+            clean_text_with_options("I I think", &[], &options),
+            "I I think"
+        );
     }
     #[test]
     fn options_are_independent() {

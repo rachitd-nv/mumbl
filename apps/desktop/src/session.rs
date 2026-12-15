@@ -514,11 +514,13 @@ impl Shared {
                 });
         let style = mumbl_core::style_for(&config.app_profiles, app.as_deref());
         let previous = continuation(lock(&self.last_delivery).as_ref(), &window, terminal);
+        let mut options = style.options(&config.text_cleanup);
+        options.vocabulary = config.vocabulary.clone();
         let mut transcript = lock(&self.machine).finish_after(
             id,
             raw,
             &config.replacements,
-            &style.options(&config.text_cleanup),
+            &options,
             previous.as_deref(),
         )?;
         transcript.cleaned = style.finish(transcript.cleaned);
