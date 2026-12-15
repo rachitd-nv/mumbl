@@ -15,6 +15,8 @@ pub struct TextCleanupOptions {
     pub normalize_numbers_dates: bool,
     /// Write every spelled-out cardinal as digits, not just unambiguous quantities.
     pub numbers_as_digits: bool,
+    /// Opt-in: saying "my clipboard" inserts the current clipboard text in quotes.
+    pub spoken_clipboard_splice: bool,
     /// Legacy setting, ignored: example speech can leak into recognition output.
     #[serde(skip_serializing)]
     pub experimental_prompt_bias: bool,
@@ -33,6 +35,7 @@ impl Default for TextCleanupOptions {
             self_corrections: true,
             normalize_numbers_dates: true,
             numbers_as_digits: true,
+            spoken_clipboard_splice: false,
             experimental_prompt_bias: false,
             vocabulary: Vec::new(),
         }
@@ -57,12 +60,15 @@ struct Token {
     text: String,
     kind: Kind,
     generated: bool,
+    /// Quoted clipboard text spliced via spoken "my clipboard"; never mutated by final punctuation.
+    spliced: bool,
 }
 fn token(text: impl Into<String>, kind: Kind) -> Token {
     Token {
         text: text.into(),
         kind,
         generated: false,
+        spliced: false,
     }
 }
 /// A word spelled exactly as given, even at a sentence start: "#launch", "iOS".
@@ -71,6 +77,7 @@ fn generated_word(text: String) -> Token {
         text,
         kind: Kind::Word,
         generated: true,
+        spliced: false,
     }
 }
 
@@ -431,13 +438,63 @@ fn scratch(out: &mut Vec<Token>) {
         out.pop();
     }
 }
-fn commands(ts: Vec<Token>) -> Vec<Token> {
+/// Maximum characters spliced from the clipboard via spoken "my clipboard".
+const MAX_CLIPBOARD_SPLICE_CHARS: usize = 16_000;
+
+fn format_clipboard_splice(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_CLIPBOARD_SPLICE_CHARS {
+        return None;
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        Some(trimmed.to_owned())
+    } else {
+        Some(format!("\"{trimmed}\""))
+    }
+}
+
+/// Whether `input` contains an unescaped spoken "my clipboard" phrase outside quotes.
+pub fn has_clipboard_splice_trigger(input: &str) -> bool {
+    let ts = scan(input);
+    let mut i = 0;
+    while i < ts.len() {
+        let escaped = phrase(&ts, i, "literal")
+            .filter(|&end| ts.get(end).is_some_and(|t| t.kind == Kind::Space));
+        let start = escaped.map_or(i, |end| end + 1);
+        if let Some(end) = phrase(&ts, start, "my clipboard") {
+            if escaped.is_none() {
+                return true;
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn commands(ts: Vec<Token>, splice_clipboard: bool, clipboard: Option<&str>) -> Vec<Token> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < ts.len() {
         let escaped = phrase(&ts, i, "literal")
             .filter(|&end| ts.get(end).is_some_and(|t| t.kind == Kind::Space));
         let start = escaped.map_or(i, |end| end + 1);
+        if splice_clipboard && let Some(end) = phrase(&ts, start, "my clipboard") {
+            if escaped.is_some() {
+                out.push(token("my clipboard", Kind::Literal));
+                i = end;
+                continue;
+            }
+            if let Some(quoted) = clipboard.and_then(format_clipboard_splice) {
+                let mut spliced = token(quoted, Kind::Literal);
+                spliced.generated = true;
+                spliced.spliced = true;
+                out.push(spliced);
+                i = end;
+                continue;
+            }
+        }
         if let Some((name, end)) = WORD_COMMANDS
             .iter()
             .find_map(|name| phrase(&ts, start, name).map(|end| (*name, end)))
@@ -851,8 +908,20 @@ pub fn clean_text_after(
     options: &TextCleanupOptions,
     previous: Option<&str>,
 ) -> String {
+    clean_text_after_with_clipboard(input, replacements, options, previous, None)
+}
+
+/// Like [`clean_text_after`], supplying optional clipboard text for opt-in
+/// spoken "my clipboard" splicing.
+pub fn clean_text_after_with_clipboard(
+    input: &str,
+    replacements: &[Replacement],
+    options: &TextCleanupOptions,
+    previous: Option<&str>,
+    clipboard: Option<&str>,
+) -> String {
     let open_list = previous.and_then(trailing_item);
-    let mut output = clean_tokens(input, replacements, options, open_list);
+    let mut output = clean_tokens(input, replacements, options, open_list, clipboard);
     let Some(previous) = previous.filter(|p| !p.is_empty() && !output.is_empty()) else {
         return output;
     };
@@ -872,6 +941,7 @@ fn clean_tokens(
     replacements: &[Replacement],
     options: &TextCleanupOptions,
     open_list: Option<u32>,
+    clipboard: Option<&str>,
 ) -> String {
     let mut ts = scan(input);
     let originally_substantive = ts
@@ -879,7 +949,7 @@ fn clean_tokens(
         .any(|t| matches!(t.kind, Kind::Word | Kind::Literal));
     if options.english {
         if options.spoken_commands {
-            ts = commands(ts);
+            ts = commands(ts, options.spoken_clipboard_splice, clipboard);
         }
         if options.remove_fillers {
             ts = repeats(fillers(ts));
@@ -904,18 +974,52 @@ fn clean_tokens(
     if !substantive && !explicit_command && originally_substantive {
         return String::new();
     }
-    let mut output = format_tokens(&ts, options.smart_punctuation);
-    for replacement in replacements {
-        if replacement.whole_word {
-            let from = replacement.from.trim();
-            if !from.is_empty() {
-                output = replace_whole_words(&output, from, &replacement.to);
-            }
-        } else if !replacement.from.is_empty() {
-            output = output.replace(&replacement.from, &replacement.to);
-        }
+    let (output, protected_ranges) = format_tokens(&ts, options.smart_punctuation);
+    apply_replacements_preserving(&output, &protected_ranges, replacements)
+}
+
+/// Applies ordered phrase replacements only outside `protected_ranges` so
+/// spliced clipboard literals are never mutated by replacement rules.
+fn apply_replacements_preserving(
+    text: &str,
+    protected_ranges: &[(usize, usize)],
+    replacements: &[Replacement],
+) -> String {
+    if replacements.is_empty() {
+        return text.to_owned();
     }
-    output
+    let apply = |segment: &str| {
+        let mut out = segment.to_owned();
+        for replacement in replacements {
+            if replacement.whole_word {
+                let from = replacement.from.trim();
+                if !from.is_empty() {
+                    out = replace_whole_words(&out, from, &replacement.to);
+                }
+            } else if !replacement.from.is_empty() {
+                out = out.replace(&replacement.from, &replacement.to);
+            }
+        }
+        out
+    };
+    if protected_ranges.is_empty() {
+        return apply(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for &(start, end) in protected_ranges {
+        let start = start.clamp(cursor, text.len());
+        let end = end.clamp(start, text.len());
+        if start > cursor {
+            out.push_str(&apply(&text[cursor..start]));
+        }
+        out.push_str(&text[start..end]);
+        cursor = end;
+    }
+    if cursor < text.len() {
+        out.push_str(&apply(&text[cursor..]));
+    }
+    out
 }
 
 /// Byte length of `needle` at the start of `hay`, compared case-insensitively.
@@ -950,11 +1054,14 @@ fn replace_whole_words(text: &str, from: &str, to: &str) -> String {
     out
 }
 
-fn format_tokens(ts: &[Token], smart: bool) -> String {
+fn format_tokens(ts: &[Token], smart: bool) -> (String, Vec<(usize, usize)>) {
     let mut out = String::new();
+    let mut protected_ranges = Vec::new();
     let mut pending_space = false;
     let mut capitalize = true;
     let mut after_sentence_period = false;
+    let mut paragraph_has_non_spliced = false;
+    let mut last_was_spliced = false;
     for (i, t) in ts.iter().enumerate() {
         match t.kind {
             Kind::Space => {
@@ -969,6 +1076,8 @@ fn format_tokens(ts: &[Token], smart: bool) -> String {
                 capitalize = true;
                 after_sentence_period = false;
                 pending_space = false;
+                paragraph_has_non_spliced = true;
+                last_was_spliced = false;
                 continue;
             }
             Kind::Break => {
@@ -979,8 +1088,10 @@ fn format_tokens(ts: &[Token], smart: bool) -> String {
                 let paragraph =
                     t.text.len() > 1 || ts.get(i + 1).is_some_and(|n| n.kind == Kind::Break);
                 if smart && paragraph {
-                    finish_paragraph(&mut out);
+                    finish_paragraph(&mut out, last_was_spliced, paragraph_has_non_spliced);
                     capitalize = true;
+                    paragraph_has_non_spliced = false;
+                    last_was_spliced = false;
                 }
                 out.push_str(&t.text);
                 pending_space = false;
@@ -1019,10 +1130,20 @@ fn format_tokens(ts: &[Token], smart: bool) -> String {
             out.push_str(&word);
             capitalize = false;
         } else {
+            let start = out.len();
             out.push_str(&t.text);
+            if t.spliced {
+                protected_ranges.push((start, out.len()));
+            }
             if matches!(t.kind, Kind::Literal | Kind::Word) {
                 capitalize = false;
             }
+        }
+        if t.spliced {
+            last_was_spliced = true;
+        } else if !(t.kind == Kind::Mark && matches!(t.text.as_str(), ")" | "]" | "}")) {
+            paragraph_has_non_spliced = true;
+            last_was_spliced = false;
         }
         if smart && matches!(t.text.as_str(), "!" | "?") {
             capitalize = true;
@@ -1034,9 +1155,9 @@ fn format_tokens(ts: &[Token], smart: bool) -> String {
         pending_space = false;
     }
     if smart {
-        finish_paragraph(&mut out);
+        finish_paragraph(&mut out, last_was_spliced, paragraph_has_non_spliced);
     }
-    out
+    (out, protected_ranges)
 }
 fn sentence_period(ts: &[Token], i: usize) -> bool {
     if ts[i].text != "." {
@@ -1079,7 +1200,7 @@ fn sentence_period(ts: &[Token], i: usize) -> bool {
     // Adjacent periods belong to an ellipsis, not separate sentence endings.
     ts.get(i + 1).is_none_or(|t| t.text != ".")
 }
-fn finish_paragraph(out: &mut String) {
+fn finish_paragraph(out: &mut String, last_was_spliced: bool, paragraph_has_non_spliced: bool) {
     let trailing_newlines = out.len() - out.trim_end_matches('\n').len();
     let end = out.len() - trailing_newlines;
     let text = &out[..end];
@@ -1092,6 +1213,14 @@ fn finish_paragraph(out: &mut String) {
         if text.ends_with('.') && !text.ends_with("..") {
             out.remove(end - 1);
         }
+        return;
+    }
+    if last_was_spliced {
+        // Never mutate spliced clipboard text by moving a period inside its quotes.
+        if !paragraph_has_non_spliced || ends_sentence(text) {
+            return;
+        }
+        out.insert(end, '.');
         return;
     }
     if ends_sentence(text) || !last_line.chars().any(char::is_alphanumeric) {
@@ -2607,6 +2736,119 @@ mod tests {
                 }
             ),
             "Um new line three pm."
+        );
+    }
+
+    #[test]
+    fn spoken_clipboard_splice_quotes_clipboard_and_respects_escapes() {
+        let mut options = TextCleanupOptions::default();
+        // Disabled by default: never splices even if clipboard is supplied.
+        assert_eq!(
+            clean_text_after_with_clipboard(
+                "please check my clipboard",
+                &[],
+                &options,
+                None,
+                Some("secret token")
+            ),
+            "Please check my clipboard."
+        );
+
+        options.spoken_clipboard_splice = true;
+        assert!(has_clipboard_splice_trigger("please check my clipboard"));
+        assert!(!has_clipboard_splice_trigger(
+            "please check literal my clipboard"
+        ));
+        assert!(!has_clipboard_splice_trigger("she said \"my clipboard\""));
+        assert!(!has_clipboard_splice_trigger("ordinary sentence"));
+
+        // Splices quoted text without running cleanup inside the clipboard content.
+        assert_eq!(
+            clean_text_after_with_clipboard(
+                "please review my clipboard comma thanks",
+                &[],
+                &options,
+                None,
+                Some("um three pm scratch that")
+            ),
+            "Please review \"um three pm scratch that\", thanks."
+        );
+        // Does not double-quote already quoted clipboard text.
+        assert_eq!(
+            clean_text_after_with_clipboard(
+                "send my clipboard now",
+                &[],
+                &options,
+                None,
+                Some("\"already quoted\"")
+            ),
+            "Send \"already quoted\" now."
+        );
+        // Preserves literal escape and empty clipboard safely.
+        assert_eq!(
+            clean_text_after_with_clipboard(
+                "say literal my clipboard",
+                &[],
+                &options,
+                None,
+                Some("unused")
+            ),
+            "Say my clipboard."
+        );
+        assert_eq!(
+            clean_text_after_with_clipboard("check my clipboard", &[], &options, None, Some("   ")),
+            "Check my clipboard."
+        );
+        // Standalone "my clipboard" delivers exact quoted clipboard text without mutating it.
+        assert_eq!(
+            clean_text_after_with_clipboard("my clipboard", &[], &options, None, Some("hello")),
+            "\"hello\""
+        );
+        // Prose ending with "my clipboard" places the final period outside the closing quote,
+        // including when followed by a closing delimiter like ')'.
+        assert_eq!(
+            clean_text_after_with_clipboard(
+                "check my clipboard",
+                &[],
+                &options,
+                None,
+                Some("hello")
+            ),
+            "Check \"hello\"."
+        );
+        assert_eq!(
+            clean_text_after_with_clipboard(
+                "see (my clipboard)",
+                &[],
+                &options,
+                None,
+                Some("hello")
+            ),
+            "See (\"hello\")."
+        );
+        // Phrase replacements (whole-word and substring) apply to spoken prose only,
+        // never mutating spliced clipboard content.
+        let rules = [
+            Replacement {
+                from: "jira".into(),
+                to: "JIRA".into(),
+                whole_word: true,
+            },
+            Replacement {
+                from: "foo".into(),
+                to: "BAR".into(),
+                whole_word: false,
+            },
+        ];
+        assert_eq!(
+            clean_text_after_with_clipboard(
+                "open jira for foo and my clipboard",
+                &rules,
+                &options,
+                None,
+                Some("jira foo_id")
+            ),
+            "Open JIRA for BAR and \"jira foo_id\"."
         );
     }
 }

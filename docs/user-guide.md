@@ -64,9 +64,9 @@ The installed app starts automatically when you sign in. Select **Quit Mumbl** i
 
 - **Dictation** controls the shortcut, microphone, model, language and transcription timing. **System default** follows the desktop input. Choosing a device pins that microphone. Select the speech model to compare options. If the selected model fails to load, choose **Verify / repair**.
 - **Audio** shows silence detection and manages audio snippets. **Change microphone** returns to the input picker.
-- **Output** controls cleanup, vocabulary, screen context, app styles and phrase replacements.
-- **Transforms** sets the local Ollama model, mode and instructions.
-- **History** lets you search, copy and clear transcripts or keep them after quitting.
+- **Output** controls cleanup, spoken clipboard splice, vocabulary, screen context, app styles, dictation signature and phrase replacements.
+- **Transforms** discovers installed local Ollama models, configures the mode, timeout, inline voice prompt and instructions.
+- **History** lets you search, compare raw vs. final diffs, copy or copy rewritten transcripts, and clear or keep them after quitting.
 - **Diagnostics** shows desktop capabilities, storage paths and helper commands. Select **Refresh** after reconnecting a microphone. **Copy diagnostics** includes the build and local paths. Review it before sharing.
 
 ### Transcript history
@@ -74,6 +74,8 @@ The installed app starts automatically when you sign in. Select **Quit Mumbl** i
 History starts in **Session only** mode. **Keep transcripts after quitting** saves up to 500 recent transcripts locally. Mumbl checks this preference at both the start and end of a recording. Enabling it leaves earlier session-only entries in memory until you quit or clear them.
 
 Turning retention off clears History and deletes saved copies. Clearing History also removes the current session’s transcript from `mumblctl copy-last`. **Clear all…** covers every entry, even when you have filtered the list. Confirm within four seconds. If deletion fails, use **Clear all…** again after fixing the file permissions. Clearing History leaves audio snippets alone. Audio recording files are kept only when **Audio → Save audio snippets** is enabled.
+
+Expand **Compare raw & final** on any edited entry to view a highlighted diff between raw recognition output and the final transcript (side by side on wider windows). Click the sparkle icon beside the copy button to **Copy rewritten** text using Prose, Chat, Raw, Polish or Prompt Engineer without modifying the stored History entry.
 
 ## Overlay hover controls and Scratchpad
 
@@ -92,22 +94,23 @@ is missing, use **Insert last transcript**.
 
 Hover the dash and click the sparkle to the right of the microphone to open a menu with
 both transforms, **Auto-apply to dictation**, **Transform highlighted text**,
-and **More settings…**.
+**Transform whole field**, and **More settings…**.
 Prompt Engineer converts a rough request into an actionable AI prompt. Polish
 edits grammar, clarity, and repetition while preserving the original meaning.
 Neither mode is intended to answer or execute the dictated request.
 
 Transforms use a separately installed Ollama service at `127.0.0.1:11434`.
-Start Ollama, install a text-generation model, and enter its exact name under
-**Settings → Transforms**. Mumbl does not install Ollama or download its models.
-Requests stay on this computer; there is no cloud fallback. Mumbl checks model
-metadata before sending text and rejects remote or cloud-backed models, including
-renamed aliases. You can also change the instructions for each transform there.
-Blank instructions use the defaults.
+Start Ollama, install a text-generation model, and pick it from the searchable
+**Model** dropdown under **Settings → Transforms** (or type a model name when
+Ollama is offline). Mumbl discovers installed local models from
+`127.0.0.1:11434/api/tags`, skips remote/cloud aliases, and checks model
+metadata before sending text so requests never leave this computer. You can also
+configure the request **Timeout** (5–300 seconds, default 90 seconds) and edit
+the instructions for each transform there. Blank instructions use the defaults.
 
 For example, after installing Ollama from <https://ollama.com/download>, start
-its service and run `ollama pull qwen2.5:7b`. Enter `qwen2.5:7b` as the model
-name. An instruction model is a good fit for these short edits; check that your
+its service and run `ollama pull qwen2.5:7b`. Choose `qwen2.5:7b` from the model
+dropdown. An instruction model is a good fit for these short edits; check that your
 chosen model returns the finished text without a reasoning trace.
 
 Choosing **Prompt Engineer** in the overlay menu selects the mode. To transform
@@ -120,12 +123,19 @@ being pasted. If Ollama is unavailable or a transform fails, the original text
 remains in history and no automatic paste occurs. Original recognition text is
 retained separately from successful transformed output.
 
+Enable **Inline voice prompt** under **Settings → Transforms** to pass a one-off
+rewrite instruction inside a dictation without enabling auto-apply globally. Say
+`rewrite this <instruction>` at the start (followed by a colon, newline, or
+sentence break) or end of a dictation—for example, *"Rewrite this as a polite
+email. Tell Sarah I can't make Thursday."* Say `literal rewrite this` to keep
+the words untouched.
+
 In Scratchpad, click the selected transform to edit the whole passage, then use
 **Undo transform** to restore the previous text. Editing is disabled while the
-request runs. Requests time out after 90 seconds; incomplete model output is
-rejected rather than replacing your text.
+request runs. Requests use your configured timeout (default 90 seconds);
+incomplete model output is rejected rather than replacing your text.
 
-### Transform highlighted text
+### Transform highlighted text or a whole field
 
 Highlight text in any app and press Windows-logo key + `R` (see [Add the GNOME
 shortcut](#add-the-gnome-shortcut)), or open the sparkle menu on the overlay and choose
@@ -136,6 +146,24 @@ model works, then briefly shows the outcome, such as “Polished” or “Highli
 some text first.” Full errors appear in Settings. `mumblctl transform` does the
 same from a terminal and prints the outcome.
 
+To run the focused app’s Output pipeline (smart punctuation, filler removal,
+phrase replacements, app style, and local Ollama transform when enabled with a
+model; dictation-only spoken commands and voice prompts stay off for typed text,
+and indented code or bullet lists keep their spacing) on already-typed text in an
+entire field, press Windows-logo key + Shift + `R`, choose **Transform whole
+field** from the sparkle menu, or run `mumblctl transform-field`. Whole-field
+transform requires X11 with an identifiable non-terminal window: Mumbl blocks
+recognized standalone terminals (because `Ctrl+C` sends SIGINT in a shell), and
+you should avoid running it inside unrecognized terminals or IDE integrated
+terminal panes. Mumbl snapshots plain-text, PNG, or empty clipboards (rich HTML,
+copied files, and oversized clipboards are refused rather than downgraded or
+overwritten), captures the field with `Ctrl+A` / `Ctrl+C`, verifies focus and
+field contents right before replacing with `Ctrl+A` / `Ctrl+V`, and restores your
+previous clipboard after a brief settle window if nothing newer replaced it. If
+you edit, switch tabs, or change focus while the model works, Mumbl leaves the
+field untouched and puts the rewritten text on the clipboard (unless the
+clipboard now holds an unpreservable format).
+
 On X11, Mumbl returns focus to the original window before pasting. If it
 cannot identify that window, the selection changes or automatic paste is
 unavailable, Mumbl copies the result to the clipboard. Selections over about
@@ -143,9 +171,9 @@ unavailable, Mumbl copies the result to the clipboard. Selections over about
 some apps keep their last
 highlight after you click away, so highlight the text right before pressing
 <kbd>Super</kbd>+<kbd>R</kbd>. Reading the selection needs `xclip` on X11 or
-`wl-paste` on Wayland, and the clipboard is overwritten with the result.
-Starting a dictation while a transform runs cancels the paste. Terminals can't
-replace highlighted text, so there the result is copied for you to paste.
+`wl-paste` on Wayland. Starting a dictation while a transform runs cancels the
+paste. Terminals can't replace highlighted text, so there highlighted rewrites
+are copied for you to paste.
 
 ## Add the GNOME shortcut
 
@@ -155,7 +183,7 @@ Run this once after installing the package:
 mumblctl bind-gnome
 ```
 
-This optional command adds two shortcuts: Windows-logo key + `T` starts and stops hands-free dictation (`mumblctl toggle`), and Windows-logo key + `R` transforms the highlighted text with the selected mode (`mumblctl transform`). It refuses a key GNOME already uses and names the setting that has it. Running it again keeps your other custom shortcuts. Super + Ctrl hold-to-talk does not require this command. The GNOME toggle is a separate shortcut. Mumbl must already be running.
+This optional command adds three shortcuts: Windows-logo key + `T` starts and stops hands-free dictation (`mumblctl toggle`), Windows-logo key + `R` transforms the highlighted text with the selected mode (`mumblctl transform`), and Windows-logo key + Shift + `R` cleans and transforms the entire focused field (`mumblctl transform-field`). It refuses a key GNOME already uses and names the setting that has it. Running it again keeps your other custom shortcuts. Super + Ctrl hold-to-talk does not require this command. The GNOME toggle is a separate shortcut. Mumbl must already be running.
 
 ## Enable Wayland hold-to-talk
 
@@ -223,7 +251,10 @@ Open **Settings → Output → Text cleanup**. Changes apply to the next recordi
 
 - **Remove fillers** is enabled within English cleanup. It removes `um`, `uh`, comma-delimited `like`, and clearly delimited uses of `you know`, `basically`, and `sort of`. It also removes stuttered words such as `I I think` and `the the`, and a phrase at the start of a sentence that begins with `I`, `we`, `he`, `she` or `they` and restarts after a comma: `we should, we should go` keeps one copy. Intended doubles such as `that that`, `talk to to`, `the dog the dog food`, `the things we say we say` and `I know, I know.` stay. It preserves `I like it`, `Do you know the answer?`, and `a sort of bird`. Filler-only recordings insert nothing and leave the clipboard unchanged.
 - **Spoken commands** is on by default. `new line`, `new paragraph`, `comma`, and `period` become their corresponding characters. For example, `hello comma world period new paragraph next thought` becomes two paragraphs: “Hello, world.” and “Next thought.” These phrases are reserved whenever the switch is enabled; say `literal period` or `literal new line` to insert the words. Quoted mentions are preserved. Command-only dictation can insert just a line break or punctuation mark. `open quote` and `close quote` (or `end quote`) wrap the words between them in straight quotes; say both in the same recording. `hashtag launch` becomes `#launch`; after `a` or `the`, or before words like `the` and `is`, it stays a word (`add a hashtag`), and `literal hashtag` always keeps it.
+- **Spoken clipboard splice** is off by default under **Spoken commands**. When enabled, saying `my clipboard` inserts your current clipboard text inline in quotes without running cleanup inside it or mutating it with trailing punctuation. Spliced clipboard text becomes part of the transcript (so it is stored in History when History is enabled and sent to local Ollama if transforms run). Say `literal my clipboard` to keep the words.
 - **Numbers and dates** is on by default. Examples: `three pm` → `3pm`, `three thirty pm` → `3:30pm` (dotted `p.m.` is kept: `3:30 p.m.`), `twenty three items` → `23 items`, and `September twenty second` → `September 22`. Quantities are limited to 0–99 with common units such as items, people, minutes, hours, days, pages, files, meters, and miles. Calendar days must be digits or ordinal words. Explicit numeric years are retained and invalid dates remain unchanged. Relative dates, ambiguous numeric dates, larger numbers, fractions, currencies, and spoken years are left alone.
+
+You can also set an optional **Dictation signature** under **Settings → Output** to append a short note (such as `— Dictated with Mumbl`) to dictated text. It is left blank by default and is never appended in terminals or apps using the Raw style.
 
 The former experimental clean speech bias has been removed because Whisper could return its example sentence instead of the recorded speech. Old configurations still load, but the setting is ignored.
 
@@ -249,6 +280,7 @@ mumblctl toggle
 mumblctl cancel
 mumblctl copy-last
 mumblctl transform
+mumblctl transform-field
 mumblctl show
 mumblctl setup
 ```

@@ -54,6 +54,10 @@ pub(crate) struct MumblApp {
     pub(crate) history_limit: usize,
     /// Clear asks for a second click within a few seconds.
     pub(crate) history_clear_armed: Option<(Instant, u64)>,
+    pub(crate) history_rewrite_job: Option<crate::transforms::HistoryRewriteJob>,
+    /// Completed History rewrite waiting for an active Settings copy slot to finish.
+    pub(crate) pending_history_rewrite: Option<(i64, u64, String)>,
+    pub(crate) ollama_model_query: String,
     pub(crate) settings_open: bool,
     pub(crate) hover_left_at: Option<Instant>,
     pub(crate) hover_expanded: bool,
@@ -467,6 +471,7 @@ impl eframe::App for MumblApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.scratchpad_job = None;
+        self.history_rewrite_job = None;
         self.shared.cancel();
     }
 

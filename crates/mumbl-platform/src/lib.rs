@@ -8,6 +8,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::PathBuf,
     process::{Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -78,6 +79,7 @@ pub fn doctor() -> CapabilityReport {
         "xclip",
         "xdotool",
         "wl-copy",
+        "wl-paste",
         "wtype",
         "notify-send",
     ];
@@ -286,6 +288,373 @@ fn x11_clipboard_holds(text: &str) -> bool {
     .is_some_and(|bytes| bytes == text.as_bytes())
 }
 
+fn clipboard_holds_text(text: &str) -> bool {
+    let session = env::var("XDG_SESSION_TYPE").unwrap_or_default();
+    if session == "wayland" {
+        if !command_exists("wl-paste") {
+            return false;
+        }
+        let mut command = Command::new("wl-paste");
+        command.arg("--no-newline");
+        return bounded_bytes(
+            command,
+            Duration::from_millis(300),
+            text.len() as u64 + 1,
+            true,
+        )
+        .is_some_and(|bytes| bytes == text.as_bytes());
+    }
+    if (session == "x11" || x_display_available()) && command_exists("xclip") {
+        return x11_clipboard_holds(text);
+    }
+    false
+}
+
+/// X server time at which the current CLIPBOARD owner took the selection.
+/// X11 only; `None` when the owner does not report one.
+fn x11_clipboard_time() -> Option<u32> {
+    if !command_exists("xclip") {
+        return None;
+    }
+    let mut command = Command::new("xclip");
+    command.args(["-o", "-selection", "clipboard", "-t", "TIMESTAMP"]);
+    quick_output(command, Duration::from_millis(300))?
+        .trim()
+        .parse()
+        .ok()
+        .filter(|&time| time != 0)
+}
+
+/// Returns the X11 window ID owning CLIPBOARD (0 means confirmed empty), or
+/// `None` if an X11 connection cannot be opened.
+fn x11_clipboard_owner() -> Option<u32> {
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    if !x_display_available() {
+        return None;
+    }
+    let (connection, _) = x11rb::connect(None).ok()?;
+    let atom = connection
+        .intern_atom(true, b"CLIPBOARD")
+        .ok()?
+        .reply()
+        .ok()?
+        .atom;
+    if atom == 0 {
+        return Some(0);
+    }
+    Some(
+        connection
+            .get_selection_owner(atom)
+            .ok()?
+            .reply()
+            .ok()?
+            .owner,
+    )
+}
+
+/// Reads the current UTF-8 clipboard text, up to 64 KiB, without modifying it.
+pub fn clipboard_text() -> Option<String> {
+    let session = env::var("XDG_SESSION_TYPE").unwrap_or_default();
+    let command = if session == "wayland" && command_exists("wl-paste") {
+        let mut command = Command::new("wl-paste");
+        command.arg("--no-newline");
+        command
+    } else if (session == "x11" || x_display_available()) && command_exists("xclip") {
+        let mut command = Command::new("xclip");
+        command.args(["-o", "-selection", "clipboard"]);
+        command
+    } else {
+        return None;
+    };
+    bounded_output(command, Duration::from_millis(300), 64 * 1024, true)
+}
+
+const MAX_CLIPBOARD_SNAPSHOT_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_FIELD_CAPTURE_BYTES: u64 = 256 * 1024;
+const LARGE_PREFIX_BYTES: usize = 4096;
+
+/// Error returned when the user's clipboard holds an unsupported, rich/file,
+/// oversized, or unreadable format that cannot be safely snapshotted and restored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClipboardUnavailable;
+
+impl std::fmt::Display for ClipboardUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "Clipboard holds rich, file, oversized, or unreadable data that cannot be restored automatically.",
+        )
+    }
+}
+
+impl std::error::Error for ClipboardUnavailable {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FieldRead {
+    Empty,
+    /// First prefix bytes of an oversized capture so restore can verify the
+    /// clipboard still holds this capture rather than a newer user copy.
+    TooLarge(Vec<u8>),
+    Text(String),
+}
+
+fn read_x11_field_clipboard() -> FieldRead {
+    let mut command = Command::new("xclip");
+    command.args(["-o", "-selection", "clipboard"]);
+    let Some(bytes) = bounded_bytes(
+        command,
+        Duration::from_millis(400),
+        MAX_FIELD_CAPTURE_BYTES + 1,
+        false,
+    ) else {
+        return FieldRead::Empty;
+    };
+    if bytes.len() as u64 > MAX_FIELD_CAPTURE_BYTES {
+        let prefix = bytes[..bytes.len().min(LARGE_PREFIX_BYTES)].to_vec();
+        return FieldRead::TooLarge(prefix);
+    }
+    if bytes.is_empty() {
+        return FieldRead::Empty;
+    }
+    FieldRead::Text(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn x11_clipboard_starts_with(prefix: &[u8]) -> bool {
+    let mut command = Command::new("xclip");
+    command.args(["-o", "-selection", "clipboard"]);
+    bounded_bytes(
+        command,
+        Duration::from_millis(300),
+        prefix.len() as u64,
+        false,
+    )
+    .is_some_and(|bytes| bytes == prefix)
+}
+
+fn is_plain_text_target(target: &str) -> bool {
+    matches!(
+        target,
+        "UTF8_STRING"
+            | "STRING"
+            | "TEXT"
+            | "COMPOUND_TEXT"
+            | "text/plain"
+            | "text/plain;charset=utf-8"
+            | "text/plain;charset=UTF-8"
+            | "text/plain;charset=us-ascii"
+    )
+}
+
+fn is_meta_target(target: &str) -> bool {
+    matches!(
+        target,
+        "TARGETS" | "TIMESTAMP" | "MULTIPLE" | "SAVE_TARGETS" | "ATOMS"
+    )
+}
+
+/// Classifies advertised MIME/X11 target names into plain-text-only, PNG-only,
+/// or unsupported/rich (e.g. HTML, copied files, JPEG) so rich clipboards are
+/// never silently downgraded to plain text.
+fn classify_targets(targets: &str) -> TargetKind {
+    let mut saw_text = false;
+    let mut saw_png = false;
+    let mut saw_other = false;
+    for line in targets.lines() {
+        let t = line.trim();
+        if t.is_empty() || is_meta_target(t) {
+            continue;
+        }
+        if is_plain_text_target(t) {
+            saw_text = true;
+        } else if t == "image/png" {
+            saw_png = true;
+        } else {
+            saw_other = true;
+        }
+    }
+    if saw_other || (saw_text && saw_png) {
+        TargetKind::Unsupported
+    } else if saw_text {
+        TargetKind::PlainText
+    } else if saw_png {
+        TargetKind::Png
+    } else {
+        TargetKind::Unsupported
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetKind {
+    PlainText,
+    Png,
+    Unsupported,
+}
+
+/// A bounded snapshot of the user's clipboard for restore after whole-field
+/// operations. Distinguishes confirmed empty clipboards from unsupported,
+/// rich/file, oversized, or unreadable clipboards so destructive operations
+/// never silently drop data that cannot be restored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardSnapshot {
+    Empty,
+    Text(String),
+    Binary { mime: &'static str, bytes: Vec<u8> },
+    Unavailable,
+}
+
+pub fn snapshot_clipboard() -> ClipboardSnapshot {
+    let session = env::var("XDG_SESSION_TYPE").unwrap_or_default();
+    if session == "wayland" && command_exists("wl-paste") {
+        let mut list = Command::new("wl-paste");
+        list.arg("--list-types");
+        let Some(types) = bounded_output(list, Duration::from_millis(300), 64 * 1024, true) else {
+            return ClipboardSnapshot::Unavailable;
+        };
+        return match classify_targets(&types) {
+            TargetKind::PlainText => {
+                let mut cmd = Command::new("wl-paste");
+                cmd.arg("--no-newline");
+                match bounded_bytes(
+                    cmd,
+                    Duration::from_millis(400),
+                    MAX_CLIPBOARD_SNAPSHOT_BYTES + 1,
+                    true,
+                ) {
+                    Some(bytes) if bytes.len() as u64 > MAX_CLIPBOARD_SNAPSHOT_BYTES => {
+                        ClipboardSnapshot::Unavailable
+                    }
+                    Some(bytes) if bytes.is_empty() => ClipboardSnapshot::Empty,
+                    Some(bytes) => {
+                        ClipboardSnapshot::Text(String::from_utf8_lossy(&bytes).into_owned())
+                    }
+                    None => ClipboardSnapshot::Unavailable,
+                }
+            }
+            TargetKind::Png => {
+                let mut cmd = Command::new("wl-paste");
+                cmd.args(["--type", "image/png"]);
+                match bounded_bytes(
+                    cmd,
+                    Duration::from_millis(600),
+                    MAX_CLIPBOARD_SNAPSHOT_BYTES + 1,
+                    true,
+                ) {
+                    Some(bytes)
+                        if !bytes.is_empty()
+                            && bytes.len() as u64 <= MAX_CLIPBOARD_SNAPSHOT_BYTES =>
+                    {
+                        ClipboardSnapshot::Binary {
+                            mime: "image/png",
+                            bytes,
+                        }
+                    }
+                    _ => ClipboardSnapshot::Unavailable,
+                }
+            }
+            TargetKind::Unsupported => ClipboardSnapshot::Unavailable,
+        };
+    }
+    if (session == "x11" || x_display_available()) && command_exists("xclip") {
+        if x11_clipboard_owner() == Some(0) {
+            return ClipboardSnapshot::Empty;
+        }
+        let mut targets_cmd = Command::new("xclip");
+        targets_cmd.args(["-o", "-selection", "clipboard", "-t", "TARGETS"]);
+        let targets = bounded_output(targets_cmd, Duration::from_millis(300), 64 * 1024, true);
+        let read_text = || {
+            let mut cmd = Command::new("xclip");
+            cmd.args(["-o", "-selection", "clipboard"]);
+            match bounded_bytes(
+                cmd,
+                Duration::from_millis(400),
+                MAX_CLIPBOARD_SNAPSHOT_BYTES + 1,
+                true,
+            ) {
+                Some(bytes) if bytes.len() as u64 > MAX_CLIPBOARD_SNAPSHOT_BYTES => {
+                    ClipboardSnapshot::Unavailable
+                }
+                Some(bytes) if bytes.is_empty() => ClipboardSnapshot::Empty,
+                Some(bytes) => {
+                    ClipboardSnapshot::Text(String::from_utf8_lossy(&bytes).into_owned())
+                }
+                None => ClipboardSnapshot::Unavailable,
+            }
+        };
+        if let Some(targets) = targets {
+            return match classify_targets(&targets) {
+                TargetKind::PlainText => read_text(),
+                TargetKind::Png => {
+                    let mut cmd = Command::new("xclip");
+                    cmd.args(["-o", "-selection", "clipboard", "-t", "image/png"]);
+                    match bounded_bytes(
+                        cmd,
+                        Duration::from_millis(600),
+                        MAX_CLIPBOARD_SNAPSHOT_BYTES + 1,
+                        true,
+                    ) {
+                        Some(bytes)
+                            if !bytes.is_empty()
+                                && bytes.len() as u64 <= MAX_CLIPBOARD_SNAPSHOT_BYTES =>
+                        {
+                            ClipboardSnapshot::Binary {
+                                mime: "image/png",
+                                bytes,
+                            }
+                        }
+                        _ => ClipboardSnapshot::Unavailable,
+                    }
+                }
+                TargetKind::Unsupported => ClipboardSnapshot::Unavailable,
+            };
+        }
+        // TARGETS failed: only treat as Empty if a plain read explicitly confirms
+        // zero bytes; unreadable reads remain Unavailable so we never clear them.
+        return read_text();
+    }
+    ClipboardSnapshot::Unavailable
+}
+
+pub fn restore_clipboard(snapshot: &ClipboardSnapshot) -> Result<()> {
+    match snapshot {
+        ClipboardSnapshot::Empty => clear_clipboard(),
+        ClipboardSnapshot::Text(text) => copy_text(text),
+        ClipboardSnapshot::Binary { mime, bytes } => copy_bytes(mime, bytes),
+        ClipboardSnapshot::Unavailable => {
+            bail!("cannot restore an unavailable clipboard snapshot")
+        }
+    }
+}
+
+fn clear_clipboard() -> Result<()> {
+    let session = env::var("XDG_SESSION_TYPE").unwrap_or_default();
+    if session == "wayland" && command_exists("wl-copy") {
+        let status = Command::new("wl-copy")
+            .arg("--clear")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        if !status.success() {
+            bail!("wl-copy --clear failed");
+        }
+        Ok(())
+    } else if command_exists("xclip") {
+        copy_with_args("xclip", &["-selection", "clipboard"], b"")
+    } else {
+        bail!("no supported clipboard command found")
+    }
+}
+
+fn copy_bytes(mime: &str, bytes: &[u8]) -> Result<()> {
+    let session = env::var("XDG_SESSION_TYPE").unwrap_or_default();
+    if session == "wayland" && command_exists("wl-copy") {
+        copy_with_args("wl-copy", &["--type", mime], bytes)
+    } else if command_exists("xclip") {
+        copy_with_args("xclip", &["-selection", "clipboard", "-t", mime], bytes)
+    } else {
+        bail!("no supported clipboard command found")
+    }
+}
+
 /// The title of an X11 window, when available.
 pub fn window_title(window_id: &str) -> Option<String> {
     if !command_exists("xdotool") {
@@ -388,26 +757,27 @@ pub fn copy_text(text: &str) -> Result<()> {
 }
 
 fn copy_with_command(command: &str, text: &str) -> Result<()> {
+    if command == "xclip" {
+        copy_with_args(command, &["-selection", "clipboard"], text.as_bytes())
+    } else {
+        copy_with_args(command, &[], text.as_bytes())
+    }
+}
+
+fn copy_with_args(command: &str, args: &[&str], data: &[u8]) -> Result<()> {
     // A clipboard owner may fork and retain stderr indefinitely. A temporary
     // file lets us inspect failures without waiting for inherited pipe EOF.
     let mut stderr_file = tempfile::tempfile()?;
-    let mut child = if command == "xclip" {
-        Command::new(command)
-            .args(["-selection", "clipboard"])
-            .stdin(Stdio::piped())
-            .stderr(Stdio::from(stderr_file.try_clone()?))
-            .spawn()?
-    } else {
-        Command::new(command)
-            .stdin(Stdio::piped())
-            .stderr(Stdio::from(stderr_file.try_clone()?))
-            .spawn()?
-    };
+    let mut child = Command::new(command)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::from(stderr_file.try_clone()?))
+        .spawn()?;
     child
         .stdin
         .take()
         .context("clipboard stdin unavailable")?
-        .write_all(text.as_bytes())?;
+        .write_all(data)?;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if let Some(status) = child.try_wait()? {
@@ -485,17 +855,43 @@ pub fn is_terminal(target: Option<&FocusTarget>) -> bool {
         })
 }
 
-/// Whether pasting can replace highlighted text in the target. No terminal
-/// can, including xterm and urxvt, which `is_terminal` leaves out.
-pub fn replaces_selection(target: Option<&FocusTarget>) -> bool {
-    let other_terminal = target
+/// Whether the target is any recognised terminal emulator, including xterm-family
+/// and other terminals that `is_terminal` leaves out for Ctrl+Shift+V pasting.
+pub fn is_any_terminal(target: Option<&FocusTarget>) -> bool {
+    if is_terminal(target) {
+        return true;
+    }
+    target
         .and_then(|target| target.app_name.as_deref())
         .is_some_and(|app| {
-            ["XTerm", "UXTerm", "URxvt", "Rxvt"]
-                .iter()
-                .any(|t| app.eq_ignore_ascii_case(t))
-        });
-    !is_terminal(target) && !other_terminal
+            let normalized: String = app.chars().filter(|c| *c != ' ').collect();
+            [
+                "aterm",
+                "contour",
+                "coolretroterm",
+                "eterm",
+                "hyper",
+                "mlterm",
+                "rio",
+                "roxterm",
+                "rxvt",
+                "st",
+                "termite",
+                "tilda",
+                "urxvt",
+                "uxterm",
+                "xterm",
+                "zutty",
+            ]
+            .iter()
+            .any(|name| normalized.eq_ignore_ascii_case(name))
+        })
+}
+
+/// Whether pasting can replace highlighted text in the target. No recognised
+/// terminal can, including xterm and urxvt, which `is_terminal` leaves out.
+pub fn replaces_selection(target: Option<&FocusTarget>) -> bool {
+    !is_any_terminal(target)
 }
 
 /// The X11 paste chord, or None to leave the text on the clipboard. Multi-line
@@ -673,6 +1069,379 @@ fn deliver_with_steps(
         Ok(DeliveryOutcome::Attempted)
     } else {
         Ok(DeliveryOutcome::ManualRequired)
+    }
+}
+
+static PROBE_NONCE: AtomicU64 = AtomicU64::new(1);
+
+fn send_x11_key_chord(key: &str) -> Result<bool> {
+    Ok(Command::new("xdotool")
+        .args(["key", "--clearmodifiers", &format!("ctrl+{key}")])
+        .status()?
+        .success())
+}
+
+fn activate_x11_window(target: &FocusTarget) -> Result<bool> {
+    let mut command = Command::new("xdotool");
+    command.args(["windowactivate", "--sync", &target.window_id]);
+    bounded_status(command, Duration::from_secs(2))
+}
+
+fn x11_window_is_active(target: &FocusTarget) -> bool {
+    let mut command = Command::new("xdotool");
+    command.arg("getactivewindow");
+    quick_output(command, Duration::from_millis(300))
+        .is_some_and(|active| active.trim() == target.window_id)
+}
+
+/// Validates that `target` is an identifiable, non-terminal X11 window before
+/// Mumbl sends destructive whole-field chords (Ctrl+A / Ctrl+C / Ctrl+V).
+pub fn verify_field_target(target: Option<&FocusTarget>) -> Result<&FocusTarget> {
+    let Some(target) = target else {
+        bail!("Whole-field transform requires X11 with an identifiable non-terminal window.");
+    };
+    if !replaces_selection(Some(target)) {
+        bail!("Whole-field transform is unavailable in terminals.");
+    }
+    if x11_window_id(&target.window_id).is_none() {
+        bail!("Cannot identify the focused window.");
+    }
+    if target.app_name.is_none() {
+        bail!("Cannot verify that the focused window is not a terminal.");
+    }
+    Ok(target)
+}
+
+/// Whether `target` is still the active X11 window.
+pub fn is_window_active(target: &FocusTarget) -> bool {
+    env::var("XDG_SESSION_TYPE").ok().as_deref() == Some("x11")
+        && command_exists("xdotool")
+        && x11_window_id(&target.window_id).is_some()
+        && x11_window_is_active(target)
+}
+
+/// Captures the full contents of the focused text field using Ctrl+A / Ctrl+C
+/// and restores the user's prior clipboard immediately afterward. Refuses
+/// Wayland (where focused app identity cannot be verified), terminals (where
+/// Ctrl+C sends SIGINT), and unknown X11 targets.
+pub fn capture_focused_field(
+    target: Option<&FocusTarget>,
+    is_current: impl Fn() -> bool,
+) -> Result<String> {
+    let valid_target = verify_field_target(target)?;
+    if env::var("XDG_SESSION_TYPE").ok().as_deref() != Some("x11") {
+        bail!("Whole-field transform requires an X11 session.");
+    }
+    if !command_exists("xclip") || !command_exists("xdotool") {
+        bail!("Whole-field transform on X11 requires xclip and xdotool.");
+    }
+    let nonce = PROBE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let sentinel = format!("__mumbl_field_probe_{}_{nonce}__", std::process::id());
+    capture_field_with_steps(
+        &sentinel,
+        valid_target,
+        is_current,
+        snapshot_clipboard,
+        copy_text,
+        restore_clipboard,
+        activate_x11_window,
+        x11_window_is_active,
+        || send_x11_key_chord("a"),
+        || thread::sleep(Duration::from_millis(40)),
+        || send_x11_key_chord("c"),
+        read_x11_field_clipboard,
+        x11_clipboard_holds,
+        x11_clipboard_starts_with,
+        x11_clipboard_time,
+        || thread::sleep(Duration::from_millis(25)),
+        16,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_field_with_steps(
+    sentinel: &str,
+    target: &FocusTarget,
+    is_current: impl Fn() -> bool,
+    snapshot: impl FnOnce() -> ClipboardSnapshot,
+    copy: impl FnOnce(&str) -> Result<()>,
+    restore: impl FnOnce(&ClipboardSnapshot) -> Result<()>,
+    activate: impl FnOnce(&FocusTarget) -> Result<bool>,
+    verify_focus: impl Fn(&FocusTarget) -> bool,
+    select_all: impl FnOnce() -> Result<bool>,
+    pause_between_keys: impl FnOnce(),
+    copy_selection: impl FnOnce() -> Result<bool>,
+    mut read_clipboard: impl FnMut() -> FieldRead,
+    clipboard_holds: impl Fn(&str) -> bool,
+    clipboard_starts_with: impl Fn(&[u8]) -> bool,
+    mut read_timestamp: impl FnMut() -> Option<u32>,
+    mut poll_wait: impl FnMut(),
+    max_polls: usize,
+) -> Result<String> {
+    if !is_current() {
+        bail!("Transform cancelled.");
+    }
+    let saved = snapshot();
+    if saved == ClipboardSnapshot::Unavailable {
+        return Err(ClipboardUnavailable.into());
+    }
+    copy(sentinel)?;
+    let sentinel_ts = read_timestamp();
+    let mut restore_slot = Some(restore);
+    let mut restore_matching = |expected: &str,
+                                expected_ts: Option<u32>,
+                                read_ts: &mut dyn FnMut() -> Option<u32>|
+     -> Result<()> {
+        let ts_matches = expected_ts.is_none() || read_ts() == expected_ts;
+        if ts_matches
+            && clipboard_holds(expected)
+            && let Some(restore_fn) = restore_slot.take()
+        {
+            return restore_fn(&saved);
+        }
+        Ok(())
+    };
+    match activate(target) {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = restore_matching(sentinel, sentinel_ts, &mut read_timestamp);
+            bail!("Focused window could not be activated.");
+        }
+        Err(error) => {
+            let _ = restore_matching(sentinel, sentinel_ts, &mut read_timestamp);
+            return Err(error);
+        }
+    }
+    if !verify_focus(target) {
+        let _ = restore_matching(sentinel, sentinel_ts, &mut read_timestamp);
+        bail!("Focused window changed.");
+    }
+    if !is_current() {
+        let _ = restore_matching(sentinel, sentinel_ts, &mut read_timestamp);
+        bail!("Transform cancelled.");
+    }
+    match select_all() {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = restore_matching(sentinel, sentinel_ts, &mut read_timestamp);
+            bail!("Could not select the focused field.");
+        }
+        Err(error) => {
+            let _ = restore_matching(sentinel, sentinel_ts, &mut read_timestamp);
+            return Err(error);
+        }
+    }
+    pause_between_keys();
+    // Recheck focus and cancellation right before Ctrl+C so focus switching
+    // during the 40 ms pause never sends Ctrl+C to another window.
+    if !is_current() {
+        let _ = restore_matching(sentinel, sentinel_ts, &mut read_timestamp);
+        bail!("Transform cancelled.");
+    }
+    if !verify_focus(target) {
+        let _ = restore_matching(sentinel, sentinel_ts, &mut read_timestamp);
+        bail!("Focused window changed.");
+    }
+    match copy_selection() {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = restore_matching(sentinel, sentinel_ts, &mut read_timestamp);
+            bail!("Could not copy the focused field.");
+        }
+        Err(error) => {
+            let _ = restore_matching(sentinel, sentinel_ts, &mut read_timestamp);
+            return Err(error);
+        }
+    }
+    let mut captured = None;
+    let mut too_large = None;
+    for attempt in 0..max_polls {
+        if !is_current() {
+            // If Ctrl+C already replaced the sentinel before cancellation, try
+            // restoring when the current capture still owns the clipboard.
+            match read_clipboard() {
+                FieldRead::Text(text) if text != sentinel => {
+                    let ts = read_timestamp();
+                    let _ = restore_matching(&text, ts, &mut read_timestamp);
+                }
+                _ => {
+                    let _ = restore_matching(sentinel, sentinel_ts, &mut read_timestamp);
+                }
+            }
+            bail!("Transform cancelled.");
+        }
+        match read_clipboard() {
+            FieldRead::TooLarge(prefix) => {
+                too_large = Some((prefix, read_timestamp()));
+                break;
+            }
+            FieldRead::Text(text) if text != sentinel => {
+                captured = Some((text, read_timestamp()));
+                break;
+            }
+            FieldRead::Text(_) | FieldRead::Empty => {}
+        }
+        if attempt + 1 < max_polls {
+            poll_wait();
+        }
+    }
+    if let Some((prefix, large_ts)) = too_large {
+        // Require positive prefix evidence (and matching timestamp when
+        // available) before restoring over an oversized capture.
+        let ts_matches = large_ts.is_none() || read_timestamp() == large_ts;
+        if ts_matches
+            && clipboard_starts_with(&prefix)
+            && let Some(restore_fn) = restore_slot.take()
+        {
+            let _ = restore_fn(&saved);
+        }
+        bail!("Field text is too long.");
+    }
+    let Some((text, captured_ts)) = captured else {
+        let _ = restore_matching(sentinel, sentinel_ts, &mut read_timestamp);
+        bail!("Focused field is empty or could not be copied.");
+    };
+    restore_matching(&text, captured_ts, &mut read_timestamp)
+        .context("restore clipboard after capturing field")?;
+    if text.trim().is_empty() {
+        bail!("Focused field is empty.");
+    }
+    Ok(text)
+}
+
+/// Replaces the entire focused text field using Ctrl+A / Ctrl+V and restores
+/// the user's clipboard after a settle period when automatic paste succeeds.
+/// Refuses unverified targets, Wayland sessions without app identity, and
+/// terminals. Leaves `text` on the clipboard when manual paste is required.
+/// Returns `(outcome, restore_failed)` so callers know when pasting succeeded
+/// even if restoring the previous clipboard failed.
+pub fn replace_focused_field(
+    text: &str,
+    target: Option<&FocusTarget>,
+    is_current: impl Fn() -> bool,
+    can_paste: impl Fn() -> bool,
+) -> Result<(DeliveryOutcome, bool)> {
+    let Ok(valid_target) = verify_field_target(target) else {
+        copy_text(text)?;
+        return Ok((DeliveryOutcome::ManualRequired, false));
+    };
+    if env::var("XDG_SESSION_TYPE").ok().as_deref() != Some("x11")
+        || !command_exists("xclip")
+        || !command_exists("xdotool")
+    {
+        copy_text(text)?;
+        return Ok((DeliveryOutcome::ManualRequired, false));
+    }
+    replace_field_with_steps(
+        text,
+        valid_target,
+        is_current,
+        snapshot_clipboard,
+        copy_text,
+        restore_clipboard,
+        || thread::sleep(Duration::from_millis(80)),
+        activate_x11_window,
+        |target| can_paste() && x11_window_is_active(target),
+        x11_clipboard_holds,
+        || send_x11_key_chord("a"),
+        || thread::sleep(Duration::from_millis(40)),
+        || send_x11_key_chord("v"),
+        || thread::sleep(Duration::from_millis(500)),
+        clipboard_holds_text,
+        x11_clipboard_time,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replace_field_with_steps(
+    text: &str,
+    target: &FocusTarget,
+    is_current: impl Fn() -> bool,
+    snapshot: impl FnOnce() -> ClipboardSnapshot,
+    copy: impl FnOnce(&str) -> Result<()>,
+    restore: impl FnOnce(&ClipboardSnapshot) -> Result<()>,
+    settle_copy: impl FnOnce(),
+    activate: impl FnOnce(&FocusTarget) -> Result<bool>,
+    verify_destination: impl Fn(&FocusTarget) -> bool,
+    clipboard_holds_before_paste: impl Fn(&str) -> bool,
+    select_all: impl FnOnce() -> Result<bool>,
+    pause_between_keys: impl FnOnce(),
+    paste: impl FnOnce() -> Result<bool>,
+    settle_paste: impl FnOnce(),
+    clipboard_holds_after_paste: impl Fn(&str) -> bool,
+    mut read_timestamp: impl FnMut() -> Option<u32>,
+) -> Result<(DeliveryOutcome, bool)> {
+    if !is_current() {
+        return Ok((DeliveryOutcome::Cancelled, false));
+    }
+    let saved = snapshot();
+    if saved == ClipboardSnapshot::Unavailable {
+        return Err(ClipboardUnavailable.into());
+    }
+    copy(text)?;
+    let copied_ts = read_timestamp();
+    settle_copy();
+    let mut restore_slot = Some(restore);
+    let mut restore_if_still = |read_ts: &mut dyn FnMut() -> Option<u32>| -> bool {
+        let ts_matches = copied_ts.is_none() || read_ts() == copied_ts;
+        if ts_matches
+            && clipboard_holds_after_paste(text)
+            && let Some(restore_fn) = restore_slot.take()
+        {
+            return restore_fn(&saved).is_err();
+        }
+        false
+    };
+    if !is_current() {
+        let restore_failed = restore_if_still(&mut read_timestamp);
+        return Ok((DeliveryOutcome::Cancelled, restore_failed));
+    }
+    let mut manual = |known_changed: bool, read_ts: &mut dyn FnMut() -> Option<u32>| {
+        if !is_current() {
+            let restore_failed = restore_if_still(read_ts);
+            Ok((DeliveryOutcome::Cancelled, restore_failed))
+        } else if known_changed || !clipboard_holds_before_paste(text) {
+            Ok((DeliveryOutcome::ClipboardChanged, false))
+        } else {
+            Ok((DeliveryOutcome::ManualRequired, false))
+        }
+    };
+    if !activate(target)? {
+        return manual(false, &mut read_timestamp);
+    }
+    if !clipboard_holds_before_paste(text) {
+        return manual(true, &mut read_timestamp);
+    }
+    if !verify_destination(target) {
+        return manual(false, &mut read_timestamp);
+    }
+    if !is_current() {
+        let restore_failed = restore_if_still(&mut read_timestamp);
+        return Ok((DeliveryOutcome::Cancelled, restore_failed));
+    }
+    if !select_all()? {
+        return Ok((DeliveryOutcome::ManualRequired, false));
+    }
+    pause_between_keys();
+    // Recheck cancellation, clipboard ownership, AND destination focus right
+    // before Ctrl+V so focus switching or user input during the 40 ms pause
+    // never pastes into the wrong window or field.
+    if !is_current() {
+        let restore_failed = restore_if_still(&mut read_timestamp);
+        return Ok((DeliveryOutcome::Cancelled, restore_failed));
+    }
+    if !clipboard_holds_before_paste(text) {
+        return Ok((DeliveryOutcome::ClipboardChanged, false));
+    }
+    if !verify_destination(target) {
+        return Ok((DeliveryOutcome::ManualRequired, false));
+    }
+    if paste()? {
+        settle_paste();
+        let restore_failed = restore_if_still(&mut read_timestamp);
+        Ok((DeliveryOutcome::Attempted, restore_failed))
+    } else {
+        Ok((DeliveryOutcome::ManualRequired, false))
     }
 }
 
@@ -1161,5 +1930,448 @@ mod tests {
         let mut blank = Command::new("sh");
         blank.args(["-c", "printf ' \\n'"]);
         assert!(quick_output(blank, Duration::from_secs(2)).is_none());
+    }
+
+    #[test]
+    fn whole_field_capture_uses_sentinel_and_restores_clipboard() {
+        let target = FocusTarget {
+            window_id: "42".into(),
+            app_name: Some("Firefox".into()),
+        };
+        let apply_restore = |clipboard: &RefCell<String>, snap: &ClipboardSnapshot| -> Result<()> {
+            match snap {
+                ClipboardSnapshot::Empty => clipboard.borrow_mut().clear(),
+                ClipboardSnapshot::Text(t) => *clipboard.borrow_mut() = t.clone(),
+                ClipboardSnapshot::Binary { .. } => {}
+                ClipboardSnapshot::Unavailable => bail!("unavailable"),
+            }
+            Ok(())
+        };
+
+        // Happy path: sentinel replaced by field text, then original clipboard restored.
+        let clipboard = RefCell::new("original clip".to_owned());
+        let captured = capture_field_with_steps(
+            "__sentinel__",
+            &target,
+            || true,
+            || ClipboardSnapshot::Text(clipboard.borrow().clone()),
+            |text| {
+                *clipboard.borrow_mut() = text.to_owned();
+                Ok(())
+            },
+            |snap| apply_restore(&clipboard, snap),
+            |_| Ok(true),
+            |_| true,
+            || Ok(true),
+            || {},
+            || {
+                *clipboard.borrow_mut() = "field draft".into();
+                Ok(true)
+            },
+            || FieldRead::Text(clipboard.borrow().clone()),
+            |expected| *clipboard.borrow() == expected,
+            |prefix| clipboard.borrow().as_bytes().starts_with(prefix),
+            || Some(10),
+            || {},
+            4,
+        )
+        .unwrap();
+        assert_eq!(captured, "field draft");
+        assert_eq!(*clipboard.borrow(), "original clip");
+
+        // Empty original clipboard + empty field clears probe sentinel instead of leaving it behind.
+        let clipboard = RefCell::new(String::new());
+        let err = capture_field_with_steps(
+            "__sentinel__",
+            &target,
+            || true,
+            || ClipboardSnapshot::Empty,
+            |text| {
+                *clipboard.borrow_mut() = text.to_owned();
+                Ok(())
+            },
+            |snap| apply_restore(&clipboard, snap),
+            |_| Ok(true),
+            |_| true,
+            || Ok(true),
+            || {},
+            || Ok(true),
+            || FieldRead::Text(clipboard.borrow().clone()),
+            |expected| *clipboard.borrow() == expected,
+            |prefix| clipboard.borrow().as_bytes().starts_with(prefix),
+            || Some(10),
+            || {},
+            2,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("empty"), "{err}");
+        assert_eq!(*clipboard.borrow(), "");
+
+        // Unavailable snapshot aborts before modifying the clipboard.
+        let clipboard = RefCell::new("binary-jpeg".to_owned());
+        let err = capture_field_with_steps(
+            "__sentinel__",
+            &target,
+            || true,
+            || ClipboardSnapshot::Unavailable,
+            |_| panic!("must not overwrite an unavailable clipboard"),
+            |_| Ok(()),
+            |_| Ok(true),
+            |_| true,
+            || Ok(true),
+            || {},
+            || Ok(true),
+            || FieldRead::Empty,
+            |_| true,
+            |_| true,
+            || None,
+            || {},
+            2,
+        )
+        .unwrap_err();
+        assert!(err.is::<ClipboardUnavailable>(), "{err}");
+        assert_eq!(*clipboard.borrow(), "binary-jpeg");
+
+        // Helper error from activate still restores clipboard.
+        let clipboard = RefCell::new("keep me".to_owned());
+        assert!(
+            capture_field_with_steps(
+                "__sentinel__",
+                &target,
+                || true,
+                || ClipboardSnapshot::Text(clipboard.borrow().clone()),
+                |text| {
+                    *clipboard.borrow_mut() = text.to_owned();
+                    Ok(())
+                },
+                |snap| apply_restore(&clipboard, snap),
+                |_| bail!("xdotool failed"),
+                |_| true,
+                || Ok(true),
+                || {},
+                || Ok(true),
+                || FieldRead::Empty,
+                |expected| *clipboard.borrow() == expected,
+                |_| true,
+                || Some(10),
+                || {},
+                2,
+            )
+            .is_err()
+        );
+        assert_eq!(*clipboard.borrow(), "keep me");
+
+        // Focus lost during the 40 ms pause between Ctrl+A and Ctrl+C stops before Ctrl+C.
+        let clipboard = RefCell::new("keep me".to_owned());
+        let focus_ok = Cell::new(true);
+        assert!(
+            capture_field_with_steps(
+                "__sentinel__",
+                &target,
+                || true,
+                || ClipboardSnapshot::Text(clipboard.borrow().clone()),
+                |text| {
+                    *clipboard.borrow_mut() = text.to_owned();
+                    Ok(())
+                },
+                |snap| apply_restore(&clipboard, snap),
+                |_| Ok(true),
+                |_| focus_ok.get(),
+                || Ok(true),
+                || focus_ok.set(false),
+                || panic!("never send Ctrl+C after focus switched"),
+                || FieldRead::Empty,
+                |expected| *clipboard.borrow() == expected,
+                |_| true,
+                || Some(10),
+                || {},
+                2,
+            )
+            .is_err()
+        );
+        assert_eq!(*clipboard.borrow(), "keep me");
+
+        // Oversized field restores saved clipboard only when clipboard still matches its prefix.
+        let clipboard = RefCell::new("keep me".to_owned());
+        let err = capture_field_with_steps(
+            "__sentinel__",
+            &target,
+            || true,
+            || ClipboardSnapshot::Text(clipboard.borrow().clone()),
+            |text| {
+                *clipboard.borrow_mut() = text.to_owned();
+                Ok(())
+            },
+            |snap| apply_restore(&clipboard, snap),
+            |_| Ok(true),
+            |_| true,
+            || Ok(true),
+            || {},
+            || {
+                *clipboard.borrow_mut() = "huge field payload".into();
+                Ok(true)
+            },
+            || FieldRead::TooLarge(b"huge field".to_vec()),
+            |expected| *clipboard.borrow() == expected,
+            |prefix| clipboard.borrow().as_bytes().starts_with(prefix),
+            || None,
+            || {},
+            2,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("too long"), "{err}");
+        assert_eq!(*clipboard.borrow(), "keep me");
+
+        // Oversized capture with missing timestamp does NOT clobber a newer concurrent user copy.
+        let clipboard = RefCell::new("keep me".to_owned());
+        assert!(
+            capture_field_with_steps(
+                "__sentinel__",
+                &target,
+                || true,
+                || ClipboardSnapshot::Text(clipboard.borrow().clone()),
+                |text| {
+                    *clipboard.borrow_mut() = text.to_owned();
+                    Ok(())
+                },
+                |snap| apply_restore(&clipboard, snap),
+                |_| Ok(true),
+                |_| true,
+                || Ok(true),
+                || {},
+                || {
+                    *clipboard.borrow_mut() = "newer user copy".into();
+                    Ok(true)
+                },
+                || FieldRead::TooLarge(b"huge field".to_vec()),
+                |expected| *clipboard.borrow() == expected,
+                |prefix| clipboard.borrow().as_bytes().starts_with(prefix),
+                || None,
+                || {},
+                2,
+            )
+            .is_err()
+        );
+        assert_eq!(*clipboard.borrow(), "newer user copy");
+
+        // Rich / file TARGETS are rejected as Unsupported instead of downgraded to plain text.
+        assert_eq!(
+            classify_targets("TARGETS\nTIMESTAMP\nUTF8_STRING\ntext/plain\n"),
+            TargetKind::PlainText
+        );
+        assert_eq!(
+            classify_targets("TARGETS\nUTF8_STRING\ntext/html\n"),
+            TargetKind::Unsupported
+        );
+        assert_eq!(
+            classify_targets("TARGETS\nUTF8_STRING\ntext/uri-list\nx-special/gnome-copied-files\n"),
+            TargetKind::Unsupported
+        );
+        assert_eq!(
+            classify_targets("TARGETS\nTIMESTAMP\nimage/png\n"),
+            TargetKind::Png
+        );
+
+        // Terminal, missing (Wayland), and unknown-class targets are always rejected.
+        for term in [
+            "Gnome Terminal",
+            "XTerm",
+            "UXTerm",
+            "URxvt",
+            "Rxvt",
+            "Hyper",
+            "Rio",
+        ] {
+            let terminal = FocusTarget {
+                window_id: "42".into(),
+                app_name: Some(term.into()),
+            };
+            assert!(is_any_terminal(Some(&terminal)), "{term}");
+            assert!(
+                capture_focused_field(Some(&terminal), || true)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("terminal"),
+                "{term}"
+            );
+        }
+        assert!(
+            capture_focused_field(None, || true)
+                .unwrap_err()
+                .to_string()
+                .contains("X11")
+        );
+        let unknown_class = FocusTarget {
+            window_id: "42".into(),
+            app_name: None,
+        };
+        assert!(
+            capture_focused_field(Some(&unknown_class), || true)
+                .unwrap_err()
+                .to_string()
+                .contains("terminal")
+        );
+    }
+
+    #[test]
+    fn whole_field_replace_restores_clipboard_on_paste_and_keeps_on_manual() {
+        let target = FocusTarget {
+            window_id: "42".into(),
+            app_name: Some("Firefox".into()),
+        };
+        let apply_restore = |clipboard: &RefCell<String>, snap: &ClipboardSnapshot| -> Result<()> {
+            match snap {
+                ClipboardSnapshot::Empty => clipboard.borrow_mut().clear(),
+                ClipboardSnapshot::Text(t) => *clipboard.borrow_mut() = t.clone(),
+                ClipboardSnapshot::Binary { .. } => {}
+                ClipboardSnapshot::Unavailable => bail!("unavailable"),
+            }
+            Ok(())
+        };
+
+        // Attempted paste restores user's original clipboard after settle.
+        let clipboard = RefCell::new("user clip".to_owned());
+        let pasted = RefCell::new(None);
+        let (outcome, restore_failed) = replace_field_with_steps(
+            "Rewritten.",
+            &target,
+            || true,
+            || ClipboardSnapshot::Text(clipboard.borrow().clone()),
+            |text| {
+                *clipboard.borrow_mut() = text.to_owned();
+                Ok(())
+            },
+            |snap| apply_restore(&clipboard, snap),
+            || {},
+            |_| Ok(true),
+            |_| true,
+            |expected| *clipboard.borrow() == expected,
+            || Ok(true),
+            || {},
+            || {
+                *pasted.borrow_mut() = Some(clipboard.borrow().clone());
+                Ok(true)
+            },
+            || {},
+            |expected| *clipboard.borrow() == expected,
+            || Some(10),
+        )
+        .unwrap();
+        assert_eq!(outcome, DeliveryOutcome::Attempted);
+        assert!(!restore_failed);
+        assert_eq!(pasted.borrow().as_deref(), Some("Rewritten."));
+        assert_eq!(*clipboard.borrow(), "user clip");
+
+        // Focus lost between Ctrl+A and Ctrl+V stops before Ctrl+V and leaves text on clipboard.
+        let clipboard = RefCell::new("user clip".to_owned());
+        let dest_ok = Cell::new(true);
+        let (outcome, _) = replace_field_with_steps(
+            "Rewritten.",
+            &target,
+            || true,
+            || ClipboardSnapshot::Text(clipboard.borrow().clone()),
+            |text| {
+                *clipboard.borrow_mut() = text.to_owned();
+                Ok(())
+            },
+            |snap| apply_restore(&clipboard, snap),
+            || {},
+            |_| Ok(true),
+            |_| dest_ok.get(),
+            |expected| *clipboard.borrow() == expected,
+            || Ok(true),
+            || dest_ok.set(false),
+            || panic!("never send Ctrl+V after focus switched"),
+            || {},
+            |expected| *clipboard.borrow() == expected,
+            || Some(10),
+        )
+        .unwrap();
+        assert_eq!(outcome, DeliveryOutcome::ManualRequired);
+        assert_eq!(*clipboard.borrow(), "Rewritten.");
+
+        // Cancellation between Ctrl+A and Ctrl+V never pastes and restores clipboard.
+        let clipboard = RefCell::new("user clip".to_owned());
+        let cancelled = Cell::new(false);
+        let (outcome, _) = replace_field_with_steps(
+            "Rewritten.",
+            &target,
+            || !cancelled.get(),
+            || ClipboardSnapshot::Text(clipboard.borrow().clone()),
+            |text| {
+                *clipboard.borrow_mut() = text.to_owned();
+                Ok(())
+            },
+            |snap| apply_restore(&clipboard, snap),
+            || {},
+            |_| Ok(true),
+            |_| true,
+            |expected| *clipboard.borrow() == expected,
+            || Ok(true),
+            || cancelled.set(true),
+            || panic!("never send Ctrl+V after cancel"),
+            || {},
+            |expected| *clipboard.borrow() == expected,
+            || Some(10),
+        )
+        .unwrap();
+        assert_eq!(outcome, DeliveryOutcome::Cancelled);
+        assert_eq!(*clipboard.borrow(), "user clip");
+
+        // If user copied something else during paste settle, do NOT overwrite it.
+        let clipboard = RefCell::new("user clip".to_owned());
+        let (outcome, _) = replace_field_with_steps(
+            "Rewritten.",
+            &target,
+            || true,
+            || ClipboardSnapshot::Text(clipboard.borrow().clone()),
+            |text| {
+                *clipboard.borrow_mut() = text.to_owned();
+                Ok(())
+            },
+            |snap| apply_restore(&clipboard, snap),
+            || {},
+            |_| Ok(true),
+            |_| true,
+            |expected| *clipboard.borrow() == expected,
+            || Ok(true),
+            || {},
+            || Ok(true),
+            || {
+                *clipboard.borrow_mut() = "newer user copy".into();
+            },
+            |expected| *clipboard.borrow() == expected,
+            || Some(10),
+        )
+        .unwrap();
+        assert_eq!(outcome, DeliveryOutcome::Attempted);
+        assert_eq!(*clipboard.borrow(), "newer user copy");
+
+        // ManualRequired keeps the rewritten text on the clipboard for manual paste.
+        let clipboard = RefCell::new("user clip".to_owned());
+        let (outcome, _) = replace_field_with_steps(
+            "Rewritten.",
+            &target,
+            || true,
+            || ClipboardSnapshot::Text(clipboard.borrow().clone()),
+            |text| {
+                *clipboard.borrow_mut() = text.to_owned();
+                Ok(())
+            },
+            |snap| apply_restore(&clipboard, snap),
+            || {},
+            |_| Ok(true),
+            |_| false,
+            |expected| *clipboard.borrow() == expected,
+            || panic!("never select when destination check failed"),
+            || {},
+            || panic!("never paste when destination check failed"),
+            || {},
+            |expected| *clipboard.borrow() == expected,
+            || Some(10),
+        )
+        .unwrap();
+        assert_eq!(outcome, DeliveryOutcome::ManualRequired);
+        assert_eq!(*clipboard.borrow(), "Rewritten.");
     }
 }

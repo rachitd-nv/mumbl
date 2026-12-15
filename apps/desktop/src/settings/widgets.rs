@@ -415,7 +415,7 @@ pub(super) fn icon_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::R
         .on_hover_text(egui::RichText::new(tooltip).size(12.).color(theme::TEXT))
 }
 
-pub(super) fn value_button(
+pub(crate) fn value_button(
     ui: &mut egui::Ui,
     label: &str,
     text: &str,
