@@ -326,7 +326,8 @@ fn render_settings() {
                 capture(&mut app, "Sound cues", size, SessionPhase::Idle);
                 lock(&app.shared.config).sound_effects = false;
             }
-            if page == SettingsPage::Audio && size == MIN {
+            // Below the fold at the minimum size since the Sound cues card.
+            if page == SettingsPage::Audio && size == DEFAULT {
                 app.settings_cache.fixture_models().vad = Some(false);
                 capture(&mut app, "Install Silero", size, SessionPhase::Idle);
             }

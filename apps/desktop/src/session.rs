@@ -275,7 +275,8 @@ impl Shared {
         let _session = lock(&self.session_gate);
         let focus = mumbl_platform::focused_window();
         // A rejected start must not change the target of an in-flight result.
-        let id = lock(&self.machine).start()?;
+        let started = lock(&self.machine).start();
+        let id = started.inspect_err(|_| self.cue(crate::cues::Cue::Error))?;
         if let Some(app) = focus.as_ref().and_then(|f| f.app_name.clone()) {
             *lock(&self.last_app) = Some(app);
         }

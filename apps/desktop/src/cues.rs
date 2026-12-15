@@ -24,14 +24,15 @@ pub(crate) enum Cue {
     Error,
 }
 
-/// (frequency in Hz, milliseconds); 0 Hz is a pause.
+/// (frequency in Hz, milliseconds); 0 Hz is a pause. Start tones are kept
+/// short so most of each lands in the recorder's 150 ms meter warm-up.
 fn notes(cue: Cue, theme: SoundTheme) -> &'static [(f32, u32)] {
     match (theme, cue) {
-        (SoundTheme::Classic, Cue::Start) => &[(660., 60), (880., 80)],
+        (SoundTheme::Classic, Cue::Start) => &[(660., 35), (880., 45)],
         (SoundTheme::Classic, Cue::Stop) => &[(880., 60), (660., 80)],
         (SoundTheme::Classic, Cue::Cancel) => &[(520., 110)],
         (SoundTheme::Classic, Cue::Error) => &[(330., 90), (0., 40), (330., 90)],
-        (SoundTheme::Soft, Cue::Start) => &[(440., 90), (587., 110)],
+        (SoundTheme::Soft, Cue::Start) => &[(440., 40), (587., 50)],
         (SoundTheme::Soft, Cue::Stop) => &[(587., 90), (440., 110)],
         (SoundTheme::Soft, Cue::Cancel) => &[(392., 140)],
         (SoundTheme::Soft, Cue::Error) => &[(262., 120), (0., 50), (262., 120)],
