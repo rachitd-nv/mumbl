@@ -2,10 +2,11 @@
 
 ## Install or upgrade
 
-From the project directory:
+If you built the Debian package locally, install the version from the project directory.
 
 ```bash
-sudo apt install ./target/package/mumbl_0.5.3_amd64.deb
+version=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
+sudo apt install "./target/package/mumbl_${version}_amd64.deb"
 ```
 
 The Debian package stores speech models separately in your user account. To install the default Parakeet Unified English model, run the following command.
@@ -36,6 +37,8 @@ If you already use Whisper, choose **Download** or **Use** under Parakeet Unifie
 Parakeet uses your vocabulary and the same **Transcribe while recording** setting as Whisper. Mumbl recognises completed phrases at pauses and delivers the text when you stop. Turn this setting off to process the entire recording at once. Parakeet skips screen context. Your saved preference applies again with Whisper.
 
 ### Which build am I running?
+
+Merging a feature or a fix updates the next release proposal. The version number changes when the release PR merges. Rebuild and install from its Git tag to see the exact release number.
 
 The Settings sidebar and **Diagnostics → Copy diagnostics** show the build. `v0.6.0` is that release exactly. `v0.6.0-3-g6376b65` is a build 3 commits after v0.6.0, at commit `6376b65`, such as a pull-request test build. Before the first tagged release it reads `v0.5.3 (6376b65)`. A build made without git shows only the version number.
 
