@@ -7,6 +7,23 @@ use std::sync::{Arc, atomic::AtomicBool};
 
 const CONFIRM: Duration = Duration::from_secs(4);
 
+/// A dark popup menu under one of a History entry's icon buttons.
+fn entry_menu<'a>(ui: &Ui, trigger: &'a egui::Response) -> egui::Popup<'a> {
+    egui::Popup::menu(trigger)
+        .style(|style: &mut egui::Style| {
+            apply_settings_style(style);
+            style.spacing.button_padding = egui::vec2(10., 6.);
+            style.visuals.selection.bg_fill = theme::ACCENT.gamma_multiply(0.22);
+        })
+        .frame(
+            egui::Frame::popup(&ui.ctx().style_of(egui::Theme::Dark))
+                .stroke(egui::Stroke::new(1., theme::FIELD_HOVER))
+                .fill(theme::CARD)
+                .inner_margin(7)
+                .corner_radius(9),
+        )
+}
+
 impl MumblApp {
     pub(super) fn settings_history(&mut self, ui: &mut Ui) {
         let mut keep = lock(&self.shared.config).keep_history;
@@ -141,7 +158,7 @@ impl MumblApp {
             let mut matches = entries
                 .iter()
                 .rev()
-                .filter(|e| query.is_empty() || e.text.to_lowercase().contains(&query));
+                .filter(|e| query.is_empty() || e.matches(&query));
             let visible: Vec<_> = matches.by_ref().take(self.history_limit).cloned().collect();
             let total = visible.len() + matches.count();
             (visible, total)
@@ -189,6 +206,30 @@ impl MumblApp {
         }
     }
 
+    fn delete_entry(&mut self, entry: &HistoryEntry) {
+        self.history_clear_armed = None;
+        if let Err(error) = self.shared.delete_history_entry(entry) {
+            self.shared
+                .set_error(format!("Could not delete the transcript. {error:#}"));
+            return;
+        }
+        let at = entry.at;
+        if self
+            .history_rewrite_job
+            .as_ref()
+            .is_some_and(|job| job.at == at)
+        {
+            self.history_rewrite_job = None;
+        }
+        if self
+            .pending_history_rewrite
+            .as_ref()
+            .is_some_and(|(pending, ..)| *pending == at)
+        {
+            self.pending_history_rewrite = None;
+        }
+    }
+
     fn clear_transcripts(&mut self, expected: Option<u64>) {
         self.history_clear_armed = None;
         // Cancel any in-flight or queued History rewrite before clearing so
@@ -214,10 +255,17 @@ impl MumblApp {
             if let Some(app) = &entry.app {
                 meta.push_str(&format!("  ·  {app}"));
             }
+            if let Some(model) = entry
+                .model
+                .as_ref()
+                .filter(|_| entry.matches_model(&self.history_query.trim().to_lowercase()))
+            {
+                meta.push_str(&format!("  ·  {model}"));
+            }
             if keep && entry.memory_only {
                 meta.push_str("  ·  Session only");
             }
-            let actions_width = ICON_BUTTON_SIZE * 2. + ui.spacing().item_spacing.x * 2.;
+            let actions_width = ICON_BUTTON_SIZE * 3. + ui.spacing().item_spacing.x * 3.;
             ui.allocate_ui_with_layout(
                 egui::vec2(
                     (ui.available_width() - actions_width).max(60.),
@@ -236,6 +284,25 @@ impl MumblApp {
                 };
                 self.copy_button(ui, "Copy transcript", &entry.text, target);
                 self.history_rewrite_menu(ui, entry);
+                let more = icon_button(ui, Icon::More, "More actions");
+                entry_menu(ui, &more).show(|ui| {
+                    ui.set_width(160.);
+                    let delete = ui.add(
+                        egui::Button::selectable(
+                            false,
+                            egui::RichText::new("Delete transcript")
+                                .size(13.)
+                                .color(theme::DANGER),
+                        )
+                        .corner_radius(5)
+                        .min_size(egui::vec2(ui.available_width(), 28.)),
+                    );
+                    focus_ring(ui, &delete, 5);
+                    if delete.clicked() {
+                        self.delete_entry(entry);
+                        ui.close();
+                    }
+                });
             });
         });
         let display_text = entry.text.trim();
@@ -279,20 +346,7 @@ impl MumblApp {
             Icon::Sparkle
         };
         let trigger = icon_button(ui, icon, "Copy rewritten…");
-        let popup = egui::Popup::menu(&trigger)
-            .style(|style: &mut egui::Style| {
-                apply_settings_style(style);
-                style.spacing.button_padding = egui::vec2(10., 6.);
-                style.visuals.selection.bg_fill = theme::ACCENT.gamma_multiply(0.22);
-            })
-            .frame(
-                egui::Frame::popup(&ui.ctx().style_of(egui::Theme::Dark))
-                    .stroke(egui::Stroke::new(1., theme::FIELD_HOVER))
-                    .fill(theme::CARD)
-                    .inner_margin(7)
-                    .corner_radius(9),
-            )
-            .width(214.);
+        let popup = entry_menu(ui, &trigger).width(214.);
         popup.show(|ui| {
             ui.set_width(200.);
             ui.spacing_mut().item_spacing.y = 3.;

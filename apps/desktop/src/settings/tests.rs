@@ -121,6 +121,7 @@ fn populate(app: &MumblApp, count: usize) {
             },
             at: 1_735_732_800_000 - i as i64 * 2_700_000,
             app: Some(name.into()),
+            model: None,
             memory_only: true,
         });
     }
@@ -789,7 +790,7 @@ fn failed_opt_out_still_clears_history_and_stops_saving() {
         cleaned: "private".into(),
         raw: "private".into(),
     };
-    app.shared.remember(&transcript, None, true);
+    app.shared.remember(&transcript, None, None, true);
     assert!(std::fs::read_to_string(&path).unwrap().contains("private"));
     std::fs::write(path.with_extension("jsonl.tmp"), "private").unwrap();
     app.set_retention(false);
@@ -804,7 +805,7 @@ fn failed_opt_out_still_clears_history_and_stops_saving() {
             .to_string()
             .contains("no transcript")
     );
-    app.shared.remember(&transcript, None, true);
+    app.shared.remember(&transcript, None, None, true);
     assert!(lock(&app.shared.history)[0].memory_only);
     assert!(!path.exists() && !path.with_extension("jsonl.tmp").exists());
     assert!(
@@ -834,7 +835,7 @@ fn history_confirmation_cannot_clear_a_new_arrival() {
         cleaned: "new arrival".into(),
         raw: "new arrival".into(),
     };
-    app.shared.remember(&transcript, None, false);
+    app.shared.remember(&transcript, None, None, false);
     assert!(app.shared.clear_history(Some(rev)).is_err());
     assert_eq!(lock(&app.shared.history).len(), 1);
     assert!(path.is_file());
@@ -1390,6 +1391,7 @@ fn take(app: &MumblApp, text: &str) {
         text: text.into(),
         raw: String::new(),
         app: None,
+        model: None,
         memory_only: true,
     });
     app.shared.history_revision.fetch_add(1, Ordering::SeqCst);
@@ -1681,4 +1683,32 @@ fn cleanup_preview_follows_the_app_style() {
         output::cleanup_preview(&config, mumbl_core::AppStyle::Prose, "um uh"),
         ""
     );
+}
+
+#[test]
+fn more_menu_deletes_only_that_transcript() {
+    let mut app = fixture(SettingsPage::History, "Studio");
+    populate(&app, 2);
+    let (ctx, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
+    let meta = labels(&out)
+        .find(|(s, _)| s.ends_with("·  Notes"))
+        .unwrap()
+        .1;
+    // Tab order in a row is Copy, Copy rewritten, then More actions.
+    let more = (0..30)
+        .filter_map(|_| {
+            key(&mut app, &ctx, egui::Key::Tab);
+            let focused = ctx.read_response(ctx.memory(|m| m.focused())?)?;
+            (focused.rect.right() > meta.right()
+                && focused.rect.y_range().contains(meta.center().y))
+            .then_some(focused)
+        })
+        .nth(2)
+        .expect("the first transcript's More icon should be reachable by Tab");
+    let menu = click(&mut app, &ctx, more.rect.center());
+    let deleted = lock(&app.shared.history).last().unwrap().at;
+    click(&mut app, &ctx, label(&menu, "Delete transcript").center());
+    let remaining = lock(&app.shared.history).clone();
+    assert_eq!(remaining.len(), 1);
+    assert_ne!(remaining[0].at, deleted);
 }
