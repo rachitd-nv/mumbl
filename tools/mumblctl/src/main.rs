@@ -78,13 +78,7 @@ fn send(command: ControlCommand) -> Result<()> {
         bail!("Mumbl was launched but did not become ready to accept commands")
     }
 
-    let response = exchange(&socket, &command).with_context(|| {
-        format!(
-            "Mumbl is not running. Start it from the application menu, run `mumbl`, or run `mumblctl show` (socket: {})",
-            socket.display()
-        )
-    })?;
-    print_response(response)
+    print_response(exchange(&socket, &command)?)
 }
 
 fn stable_show_exchange(socket: &Path, command: &ControlCommand) -> Result<ControlResponse> {
@@ -94,13 +88,38 @@ fn stable_show_exchange(socket: &Path, command: &ControlCommand) -> Result<Contr
     Ok(response)
 }
 
+/// Longest wait for any command except transforms, which the app itself
+/// bounds by the Ollama timeout.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn exchange(socket: &Path, command: &ControlCommand) -> Result<ControlResponse> {
-    let mut stream = UnixStream::connect(socket)?;
+    let mut stream = UnixStream::connect(socket).with_context(|| {
+        format!(
+            "Mumbl is not running. Start it from the application menu, run `mumbl`, or run `mumblctl show` (socket: {})",
+            socket.display()
+        )
+    })?;
+    if !matches!(
+        command,
+        ControlCommand::TransformSelection | ControlCommand::TransformField
+    ) {
+        stream.set_read_timeout(Some(REPLY_TIMEOUT))?;
+    }
     serde_json::to_writer(&mut stream, &command)?;
     stream.write_all(b"\n")?;
     let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line)?;
-    serde_json::from_str(&line).context("Mumbl closed the control connection without a response")
+    if let Err(error) = BufReader::new(stream).read_line(&mut line) {
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ) {
+            bail!("Mumbl did not answer within 30 seconds. Restart Mumbl if it stays stuck.")
+        }
+        line.clear();
+    }
+    serde_json::from_str(&line).context(
+        "Mumbl closed the control connection without a response. If Mumbl was just updated, restart it.",
+    )
 }
 
 fn print_response(response: ControlResponse) -> Result<()> {
@@ -370,6 +389,23 @@ mod tests {
         assert!(response.ok);
         assert_eq!(response.phase, Some(mumbl_core::SessionPhase::Idle));
         assert_eq!(response.message, "Idle: Ready");
+    }
+
+    #[test]
+    fn cli_explains_an_app_that_closes_without_answering() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        // What a Mumbl from before this change does with a command it lacks.
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).unwrap();
+        });
+        let error = exchange(&socket, &ControlCommand::PasteLast).unwrap_err();
+        server.join().unwrap();
+        assert!(format!("{error:#}").contains("restart it"), "{error:#}");
+        assert!(!format!("{error:#}").contains("not running"), "{error:#}");
     }
 
     #[test]
