@@ -275,6 +275,14 @@ fn request_body(config: &TransformConfig, text: &str) -> serde_json::Value {
     serde_json::json!({"model": config.model.trim(), "stream": false, "think": false, "messages": messages, "options":{"temperature":0.2, "num_predict":4096}})
 }
 
+/// Whether a take is short enough to transform automatically. Longer ones
+/// may not fit the 4096-token reply or Ollama's default context, which can
+/// cut text short without an error, so they are inserted as dictated.
+/// Non-ASCII characters count too, since Chinese and Japanese have no spaces.
+pub(crate) fn fits_auto_apply(text: &str) -> bool {
+    text.split_whitespace().count() + text.chars().filter(|c| !c.is_ascii()).count() <= 1_000
+}
+
 fn response_text(bytes: &[u8]) -> Result<String> {
     let value: serde_json::Value =
         serde_json::from_slice(bytes).context("Ollama returned an invalid response")?;
@@ -1321,10 +1329,13 @@ impl MumblApp {
             .with_always_on_top()
             .with_taskbar(false);
         if let Some(root) = ctx.input(|input| input.viewport().outer_rect) {
-            builder = builder.with_position(egui::pos2(
-                root.center().x - size.x / 2.0,
-                root.top() - size.y + 24.0,
-            ));
+            // Open away from the screen edge the indicator sits on.
+            let y = if self.placed == Some(mumbl_core::IndicatorPosition::Top) {
+                root.bottom()
+            } else {
+                root.top() - size.y + 24.0
+            };
+            builder = builder.with_position(egui::pos2(root.center().x - size.x / 2.0, y));
         }
         let (close, restore_scratchpad) =
             crate::overlay::show_window(self.shared.clone(), ctx, viewport, builder, |ui, _| {
@@ -1509,6 +1520,13 @@ mod tests {
         // X server time wraps after 2^32 ms.
         assert!(selection_cleared(u32::MAX - 5, 10));
         assert!(!selection_cleared(10, u32::MAX - 5));
+    }
+
+    #[test]
+    fn only_takes_up_to_a_thousand_words_are_transformed_automatically() {
+        assert!(fits_auto_apply(&"word ".repeat(1_000)));
+        assert!(!fits_auto_apply(&"word ".repeat(1_001)));
+        assert!(!fits_auto_apply(&"今日は".repeat(400)));
     }
 
     #[test]

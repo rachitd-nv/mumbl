@@ -455,6 +455,17 @@ pub struct WorkerClient {
     backend: String,
 }
 
+/// Two minutes plus the audio's own length: one request covers a whole take
+/// when "Transcribe while recording" is off, up to 30 minutes.
+fn transcribe_timeout(request: &WorkerRequest) -> Duration {
+    let bytes = request
+        .byte_length
+        .or_else(|| fs::metadata(&request.audio_path).ok().map(|m| m.len()))
+        .unwrap_or(0);
+    // 16 kHz mono s16le is 32 bytes per millisecond.
+    Duration::from_secs(120) + Duration::from_millis(bytes / 32)
+}
+
 impl WorkerClient {
     pub fn spawn(worker: &Path, model: &Path) -> Result<Self> {
         let mut command = Command::new(worker);
@@ -554,7 +565,7 @@ impl WorkerClient {
         serde_json::to_writer(&mut self.stdin, request)?;
         self.stdin.write_all(b"\n")?;
         self.stdin.flush()?;
-        let response = self.read_response_checked(Duration::from_secs(120), is_current)?;
+        let response = self.read_response_checked(transcribe_timeout(request), is_current)?;
         if response.id != request.id || response.chunk != request.chunk {
             bail!("inference worker returned a mismatched session")
         }
@@ -698,6 +709,23 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_whole_long_take_gets_its_audio_length_on_top_of_two_minutes() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join("capture.raw");
+        let request = WorkerRequest::whole_file(1, raw.clone(), None);
+        assert_eq!(transcribe_timeout(&request), Duration::from_secs(120));
+        // A sparse 30-minute capture, sent whole as with streaming off.
+        fs::File::create(&raw)
+            .unwrap()
+            .set_len(mumbl_core::MAX_RECORDING_SECONDS * 32_000)
+            .unwrap();
+        assert_eq!(
+            transcribe_timeout(&request),
+            Duration::from_secs(120 + mumbl_core::MAX_RECORDING_SECONDS)
+        );
+    }
 
     fn model_server(body: Vec<u8>, digest: String) -> (String, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

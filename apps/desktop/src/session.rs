@@ -574,7 +574,7 @@ impl Shared {
                 mumbl_core::VoicePromptMatch::None => {}
             }
         }
-        if let Some(vp) = voice_prompt {
+        if let Some(vp) = voice_prompt.filter(|vp| crate::transforms::fits_auto_apply(&vp.body)) {
             lock(&self.machine).transition(id, SessionPhase::Transforming)?;
             self.set_status("Applying voice prompt locally…");
             match crate::transforms::transform_with_instruction(
@@ -599,6 +599,7 @@ impl Shared {
         } else if transforms
             && config.transforms.auto_apply
             && !transcript.cleaned.trim().is_empty()
+            && crate::transforms::fits_auto_apply(&transcript.cleaned)
         {
             lock(&self.machine).transition(id, SessionPhase::Transforming)?;
             self.set_status(format!(
