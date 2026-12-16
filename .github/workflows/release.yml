@@ -1,0 +1,71 @@
+name: Release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version for the next release PR
+        type: choice
+        options: [auto, patch, minor]
+        default: auto
+      draft_pr:
+        description: Optional merged release PR number to tag and draft before checking for more changes
+        type: string
+        required: false
+
+permissions: {}
+
+jobs:
+  draft:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.draft_pr != ''
+    runs-on: ubuntu-24.04
+    concurrency: mumbl-release-draft
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Verify the merge and its CI, tag it and create a draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_PR: ${{ inputs.draft_pr }}
+        run: python3 scripts/release.py draft "$RELEASE_PR"
+
+  propose:
+    needs: draft
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      (needs.draft.result == 'skipped' || needs.draft.result == 'success')
+    runs-on: ubuntu-24.04
+    concurrency: mumbl-release-proposal
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Collect changes since the current release
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUMP: ${{ inputs.bump || 'auto' }}
+        run: python3 scripts/release.py prepare "$BUMP"
+      - uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
+        if: steps.plan.outputs.version != ''
+        with:
+          base: main
+          branch: release/next
+          title: Release v${{ steps.plan.outputs.version }}
+          commit-message: Release v${{ steps.plan.outputs.version }}
+          body-path: ${{ runner.temp }}/release-notes.md
+          add-paths: |
+            Cargo.toml
+            Cargo.lock
