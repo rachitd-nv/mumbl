@@ -7,7 +7,7 @@ pub use text::{
 };
 use thiserror::Error;
 
-pub const MAX_RECORDING_SECONDS: u64 = 120;
+pub const MAX_RECORDING_SECONDS: u64 = 1800;
 pub const PARAKEET_MODEL: &str = "parakeet-unified-en-0.6b";
 pub const DEFAULT_MODEL: &str = PARAKEET_MODEL;
 pub const DEFAULT_TRANSFORM_TIMEOUT_SECS: u64 = 90;
@@ -43,6 +43,26 @@ pub struct Replacement {
     /// Match whole words, ignoring case. Older configs matched substrings.
     #[serde(default)]
     pub whole_word: bool,
+}
+
+/// Where the overlay's recording indicator sits on the active monitor.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum IndicatorPosition {
+    #[default]
+    Bottom,
+    Top,
+}
+
+impl IndicatorPosition {
+    pub const ALL: [Self; 2] = [Self::Bottom, Self::Top];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bottom => "Bottom",
+            Self::Top => "Top",
+        }
+    }
 }
 
 /// How dictated text is finished for a particular application.
@@ -146,6 +166,8 @@ pub struct UserConfig {
     /// Optional short signature appended to dictated text (never in terminals).
     #[serde(default)]
     pub dictation_signature: String,
+    #[serde(default)]
+    pub indicator_position: IndicatorPosition,
 }
 
 fn default_true() -> bool {
@@ -171,6 +193,7 @@ impl Default for UserConfig {
             setup_done: false,
             tap_to_toggle: false,
             dictation_signature: String::new(),
+            indicator_position: IndicatorPosition::Bottom,
         }
     }
 }
@@ -855,11 +878,29 @@ mod tests {
         assert!(config.vocabulary.is_empty() && config.app_profiles.is_empty());
         assert!(config.language.is_none() && !config.screen_context);
         assert!(!config.keep_history);
+        assert_eq!(config.indicator_position, IndicatorPosition::Bottom);
         let opted_in: UserConfig = serde_json::from_str(
             r#"{"microphone":null,"model":"base.en","automatic_delivery":true,"keep_history":true}"#,
         )
         .unwrap();
         assert!(opted_in.keep_history);
+    }
+    #[test]
+    fn long_takes_and_indicator_position_round_trip() {
+        assert_eq!(MAX_RECORDING_SECONDS, 1800);
+        for position in IndicatorPosition::ALL {
+            let config = UserConfig {
+                indicator_position: position,
+                ..UserConfig::default()
+            };
+            let json = serde_json::to_string(&config).unwrap();
+            let loaded: UserConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(loaded.indicator_position, position);
+        }
+        assert_eq!(
+            serde_json::to_string(&IndicatorPosition::Top).unwrap(),
+            r#""top""#
+        );
     }
     #[test]
     fn cleanup_is_conservative_and_ordered() {

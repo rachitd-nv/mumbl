@@ -772,6 +772,37 @@ mod tests {
     }
 
     #[test]
+    fn thirty_minute_take_exports_a_valid_wav() {
+        let dir = tempfile::tempdir().unwrap();
+        let buffer = Arc::new(CaptureBuffer::new_in(dir.path()).unwrap());
+        // 30 minutes of 16 kHz mono s16le, the recording cap; sparse on disk.
+        let bytes = 1800 * SAMPLE_RATE as u64 * 2;
+        fs::File::options()
+            .write(true)
+            .open(buffer.path())
+            .unwrap()
+            .set_len(bytes)
+            .unwrap();
+        let recording = Recording {
+            buffer,
+            duration: Duration::from_secs(1800),
+            bytes,
+        };
+        let wav_path = dir.path().join("long.wav");
+        recording.save_wav(&wav_path).unwrap();
+        let mut header = [0_u8; 44];
+        fs::File::open(&wav_path)
+            .unwrap()
+            .read_exact(&mut header)
+            .unwrap();
+        assert_eq!(
+            u32::from_le_bytes(header[40..44].try_into().unwrap()) as u64,
+            bytes
+        );
+        assert_eq!(fs::metadata(&wav_path).unwrap().len(), 44 + bytes);
+    }
+
+    #[test]
     fn wav_export_preserves_samples_and_survives_recording_cleanup() {
         let dir = tempfile::tempdir().unwrap();
         let buffer = Arc::new(CaptureBuffer::new_in(dir.path()).unwrap());
