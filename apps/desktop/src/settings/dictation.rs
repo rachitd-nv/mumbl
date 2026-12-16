@@ -53,28 +53,6 @@ impl MumblApp {
             );
             rule(ui);
             self.microphone_row(ui);
-            rule(ui);
-            let current = lock(&self.shared.config).indicator_position;
-            let mut next = current;
-            row(
-                ui,
-                Some(Icon::Indicator),
-                "Indicator",
-                "Where the dash sits on the screen.",
-                110.,
-                |ui| {
-                    let response = value_button(ui, "Indicator", current.label(), Icon::Down);
-                    picker(
-                        &response,
-                        150.,
-                        &mut next,
-                        mumbl_core::IndicatorPosition::ALL.map(|p| (p, p.label())),
-                    );
-                },
-            );
-            if next != current {
-                self.edit_config(|c| c.indicator_position = next);
-            }
         });
         ui.add_space(20.);
         section(ui, "Recognition");

@@ -6,7 +6,7 @@ use crate::session::{Shared, lock};
 use crate::settings::{SettingsCache, SettingsPage};
 use eframe::{egui, emath};
 use mumbl_audio::Recorder;
-use mumbl_core::{IndicatorPosition, SessionPhase};
+use mumbl_core::SessionPhase;
 use std::{
     sync::{Arc, atomic::Ordering},
     thread,
@@ -96,8 +96,6 @@ pub(crate) struct MumblApp {
     pub(crate) monitor: Option<mumbl_platform::MonitorRect>,
     /// When the window was last asked to return to `OVERLAY_WINDOW_SIZE`.
     pub(crate) resize_requested_at: Option<Instant>,
-    /// The indicator position the window was last moved for.
-    pub(crate) placed: Option<IndicatorPosition>,
 }
 
 /// Duration of the idle ⇄ recording morph.
@@ -469,11 +467,6 @@ impl eframe::App for MumblApp {
         };
         if mode != self.overlay_mode {
             self.set_overlay_mode(&ctx, mode);
-        }
-        let position = lock(&self.shared.config).indicator_position;
-        if self.placed != Some(position) {
-            self.placed = Some(position);
-            self.place_window(Duration::ZERO);
         }
         self.enforce_window_size(ui);
         if self.shared.onboarding_active.load(Ordering::SeqCst) {
@@ -903,23 +896,13 @@ impl MumblApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(wanted));
         ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(wanted));
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(wanted));
-        self.place_window(Duration::from_millis(150));
-        ctx.request_repaint_after(Duration::from_millis(200));
-    }
-
-    fn place_window(&self, delay: Duration) {
         if let Some(monitor) = self.monitor {
-            let shared = self.shared.clone();
             thread::spawn(move || {
-                thread::sleep(delay);
-                // One move at a time, each reading the setting as it starts, so a
-                // late move never undoes a newer choice.
-                static PLACING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-                let _placing = lock(&PLACING);
-                let top = lock(&shared.config).indicator_position == IndicatorPosition::Top;
-                mumbl_platform::position_overlay(monitor, top);
+                thread::sleep(Duration::from_millis(150));
+                mumbl_platform::position_overlay(monitor);
             });
         }
+        ctx.request_repaint_after(Duration::from_millis(200));
     }
 }
 

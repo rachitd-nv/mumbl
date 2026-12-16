@@ -161,7 +161,11 @@ impl Shared {
         )
     }
 
-    fn from_files(config_path: PathBuf, history_path: PathBuf, snippet: Option<PathBuf>) -> Self {
+    pub(crate) fn from_files(
+        config_path: PathBuf,
+        history_path: PathBuf,
+        snippet: Option<PathBuf>,
+    ) -> Self {
         let (mut config, failure) = match load_config(&config_path) {
             Ok(config) => (config, None),
             Err(error) => (
@@ -531,6 +535,7 @@ impl Shared {
         let style = mumbl_core::style_for(&config.app_profiles, app.as_deref());
         let mut cleanup_options = style.options(&config.text_cleanup);
         cleanup_options.vocabulary = config.vocabulary.clone();
+        cleanup_options.sounds_like = config.sounds_like_replacements();
         // Require clipboard-splice permission at recording start, before the
         // read, AND after the read completes so revocation mid-read takes effect.
         let mut splice_allowed = cleanup_options.english
@@ -574,7 +579,7 @@ impl Shared {
                 mumbl_core::VoicePromptMatch::None => {}
             }
         }
-        if let Some(vp) = voice_prompt.filter(|vp| crate::transforms::fits_auto_apply(&vp.body)) {
+        if let Some(vp) = voice_prompt {
             lock(&self.machine).transition(id, SessionPhase::Transforming)?;
             self.set_status("Applying voice prompt locally…");
             match crate::transforms::transform_with_instruction(
@@ -599,7 +604,6 @@ impl Shared {
         } else if transforms
             && config.transforms.auto_apply
             && !transcript.cleaned.trim().is_empty()
-            && crate::transforms::fits_auto_apply(&transcript.cleaned)
         {
             lock(&self.machine).transition(id, SessionPhase::Transforming)?;
             self.set_status(format!(

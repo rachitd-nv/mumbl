@@ -1482,8 +1482,7 @@ pub fn active_monitor() -> Option<MonitorRect> {
     monitors.into_iter().next()
 }
 
-/// Moves the overlay to the bottom or top centre of `monitor`.
-pub fn position_overlay(monitor: MonitorRect, top: bool) {
+pub fn position_overlay(monitor: MonitorRect) {
     if !x_display_available() || !command_exists("xdotool") {
         return;
     }
@@ -1496,7 +1495,8 @@ pub fn position_overlay(monitor: MonitorRect, top: bool) {
             && let Some(window_id) = String::from_utf8_lossy(&search.stdout).lines().next()
             && let Some(window) = window_geometry(window_id)
         {
-            let (x, y) = overlay_origin(monitor, window, top);
+            let x = monitor.x + (monitor.width - window.width) / 2;
+            let y = monitor.y + monitor.height - window.height - 48;
             let _ = Command::new("xdotool")
                 .args(["windowmove", window_id, &x.to_string(), &y.to_string()])
                 .status();
@@ -1504,18 +1504,6 @@ pub fn position_overlay(monitor: MonitorRect, top: bool) {
         }
         thread::sleep(Duration::from_millis(50));
     }
-}
-
-fn overlay_origin(monitor: MonitorRect, window: MonitorRect, top: bool) -> (i32, i32) {
-    let x = monitor.x + (monitor.width - window.width) / 2;
-    // The pill is drawn in the bottom of the window, with the hover toolbar
-    // above it, so a top window sits just under the edge.
-    let y = if top {
-        monitor.y + 8
-    } else {
-        monitor.y + monitor.height - window.height - 48
-    };
-    (x, y)
 }
 
 fn window_geometry(window_id: &str) -> Option<MonitorRect> {
@@ -1590,24 +1578,6 @@ mod tests {
             .expect("monitor geometry");
         assert_eq!(monitor.x, -1920);
         assert_eq!(monitor.y, 0);
-    }
-
-    #[test]
-    fn overlay_sits_at_the_bottom_or_top_centre_of_its_monitor() {
-        let monitor = MonitorRect {
-            x: 1920,
-            y: 100,
-            width: 2560,
-            height: 1440,
-        };
-        let window = MonitorRect {
-            x: 0,
-            y: 0,
-            width: 196,
-            height: 94,
-        };
-        assert_eq!(overlay_origin(monitor, window, false), (3102, 1398));
-        assert_eq!(overlay_origin(monitor, window, true), (3102, 108));
     }
 
     #[test]

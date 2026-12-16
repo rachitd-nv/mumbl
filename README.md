@@ -59,7 +59,7 @@ Open **History** to search or copy recent transcripts. By default, they disappea
 
 ## Safety behavior
 
-- One active recording; it stops automatically at 30 minutes and what you said is still transcribed.
+- One active recording; it stops automatically at 120 seconds and what you said is still transcribed.
 - Selectable microphone with live recording-level feedback.
 - New profiles use [Parakeet Unified English](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf) (731 MB), which runs locally with [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp). For other languages, choose Whisper Turbo Q5 under **Dictation → Speech model**. Upgrades preserve your saved model and language.
 - Ordered literal phrase replacements while retaining the raw transcript.

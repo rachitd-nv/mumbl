@@ -19,7 +19,20 @@ impl MumblApp {
             .map(str::to_owned)
             .collect();
         if lock(&self.shared.config).vocabulary != terms
-            && let Err(error) = self.shared.update_config(|c| c.vocabulary = terms)
+            && let Err(error) = self.shared.update_config(|c| {
+                // Spellings follow their term, even if only its case changed,
+                // and go with a removed one.
+                for (old, aliases) in std::mem::take(&mut c.vocabulary_sounds_like) {
+                    let old = old.to_lowercase();
+                    if let Some(term) = terms.iter().find(|t| t.to_lowercase() == old) {
+                        c.vocabulary_sounds_like
+                            .entry(term.clone())
+                            .or_default()
+                            .extend(aliases);
+                    }
+                }
+                c.vocabulary = terms;
+            })
         {
             self.shared
                 .set_error(format!("Could not save vocabulary. {error:#}"));
@@ -105,19 +118,44 @@ impl MumblApp {
                 muted("Add names and specialist terms, one per line or separated by commas.")
                     .size(12.),
             );
-            let draft = self
-                .vocabulary_draft
-                .get_or_insert_with(|| lock(&self.shared.config).vocabulary.join("\n"));
+            // Keep a draft only once edited, so a `mumblctl vocabulary`
+            // change shows here and an unedited page never writes it back.
+            let (mut text, spellings) = {
+                let config = lock(&self.shared.config);
+                let spellings: Vec<String> = config
+                    .vocabulary_entries()
+                    .into_iter()
+                    .filter(|v| !v.sounds_like.is_empty())
+                    .map(|v| format!("{} ← {}", v.term, v.sounds_like.join(", ")))
+                    .collect();
+                let text = self
+                    .vocabulary_draft
+                    .clone()
+                    .unwrap_or_else(|| config.vocabulary.join("\n"));
+                (text, spellings)
+            };
             let response = ui.add(
-                egui::TextEdit::multiline(draft)
+                egui::TextEdit::multiline(&mut text)
                     .id(egui::Id::new("settings-vocabulary"))
                     .hint_text("Kubernetes\nNeMo\nMumbl")
                     .desired_rows(4)
                     .desired_width(f32::INFINITY)
                     .margin(egui::Margin::symmetric(10, 8)),
             );
+            if response.changed() {
+                self.vocabulary_draft = Some(text);
+            }
             if response.lost_focus() {
                 self.flush_vocabulary();
+            }
+            if !spellings.is_empty() {
+                ui.label(
+                    muted(format!(
+                        "Misheard spellings, set with mumblctl vocabulary: {}",
+                        spellings.join("; ")
+                    ))
+                    .size(12.),
+                );
             }
             let (mut context, parakeet) = {
                 let config = lock(&self.shared.config);
@@ -369,9 +407,12 @@ pub(super) fn cleanup_preview(
     style: mumbl_core::AppStyle,
     input: &str,
 ) -> String {
+    let mut options = style.options(&config.text_cleanup);
+    options.vocabulary = config.vocabulary.clone();
+    options.sounds_like = config.sounds_like_replacements();
     style.finish(mumbl_core::clean_text_with_options(
         input,
         &config.replacements,
-        &style.options(&config.text_cleanup),
+        &options,
     ))
 }

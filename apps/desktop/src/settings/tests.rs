@@ -225,7 +225,6 @@ fn every_daily_setting_fits_even_with_full_history() {
             "Hold to dictate",
             "Tap to toggle",
             "Microphone",
-            "Indicator",
             "Speech model",
             "Language",
             "Transcribe while recording",
@@ -233,7 +232,7 @@ fn every_daily_setting_fits_even_with_full_history() {
         ]
         .map(|title| label(&out, title));
         assert!(rows.windows(2).all(|r| r[0].bottom() < r[1].top()));
-        assert!(rows[7].bottom() < 620.);
+        assert!(rows[6].bottom() < 620.);
         assert!(!labels(&out).any(|(s, _)| matches!(s, "Delivery" | "Paste automatically")));
         assert_eq!(first.get_or_insert(rows), &rows);
         assert!(!labels(&out).any(|(s, _)| s.contains("microphone test")));
@@ -1090,6 +1089,38 @@ fn viewing_output_preserves_literal_commas_and_does_not_save() {
     app.navigate(SettingsPage::Dictation);
     assert_eq!(lock(&app.shared.config).vocabulary, ["Acme, Inc."]);
     assert!(!path.exists());
+}
+
+#[test]
+fn output_vocabulary_keeps_outside_changes_and_drops_removed_spellings() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = fixture(SettingsPage::Output, "Studio");
+    let path = dir.path().join("config.json");
+    Arc::get_mut(&mut app.shared).unwrap().config_path = path.clone();
+    // An unedited Output page must not overwrite a `mumblctl vocabulary add`.
+    frame(&mut app, DEFAULT, SessionPhase::Idle);
+    app.shared
+        .update_config(|c| {
+            c.add_vocabulary("Kubernetes", &[]);
+        })
+        .unwrap();
+    frame(&mut app, DEFAULT, SessionPhase::Idle);
+    app.navigate(SettingsPage::Dictation);
+    assert_eq!(lock(&app.shared.config).vocabulary, ["Kubernetes"]);
+
+    // Removing a term in Settings drops its spellings; recasing keeps them.
+    app.shared
+        .update_config(|c| {
+            c.add_vocabulary("NeMo", &["nemo".into()]);
+            c.add_vocabulary("Vim", &["vem".into()]);
+        })
+        .unwrap();
+    app.vocabulary_draft = Some("Kubernetes\nVIM".into());
+    app.close_settings();
+    let persisted: UserConfig = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(persisted.vocabulary, ["Kubernetes", "VIM"]);
+    assert_eq!(persisted.vocabulary_sounds_like.len(), 1);
+    assert_eq!(persisted.vocabulary_sounds_like["VIM"], ["vem"]);
 }
 
 #[test]
