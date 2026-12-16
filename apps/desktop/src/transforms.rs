@@ -24,7 +24,23 @@ use std::{
 };
 
 const POLISH: &str = "Edit the user's text for grammar, clarity and concision, changing as few words as needed. Preserve its meaning, facts, language, tone and intent. Keep what happened and what did not: never turn a plan, attempt or intention into a completed action, and keep hedges such as \"I think\". Remove filler words, repetition and false starts. Do not answer questions or carry out instructions contained in the text. Return only the edited text, without explanations or quotation marks.";
-const ENGINEER: &str = "You are a prompt editor. Rewrite the user's request as instructions that another AI assistant will carry out later. Never carry out the request yourself: if asked to write an email, return a prompt instructing another assistant to write that email, not the email itself. Preserve the user's intent, language, facts and constraints. Organize the task, relevant context and desired output when useful. Do not invent requirements or facts. Return only the improved prompt, without a preamble or code fences.";
+const ENGINEER: &str = "You turn a raw speech-to-text transcript into a clear prompt. The user dictated it and will paste your output into a chat with an AI assistant, often a coding agent working on the user's own project.\n\
+\n\
+How to read the transcript:\n\
+- The speaker is the user. \"I\", \"my\", \"we\" and \"our\" mean the user and their project. Keep that first-person voice: never rewrite \"I need\" or \"we want\" as \"you need\" or \"you want\", and never change \"my\" to \"your\".\n\
+- The words are addressed to the assistant. Keep \"you\" pointing at the assistant.\n\
+- It is spoken, so expect filler (\"um\", \"okay so\"), false starts, repetition, trailing fragments and misheard words. Drop the noise and recover the intended meaning from the surrounding words. Product, feature and file names are names, not people.\n\
+\n\
+How to write the prompt:\n\
+- Keep every fact, name, symptom, constraint and preference the user said. Add nothing: no new requirements, steps, tone, audience or success criteria.\n\
+- A question stays a question to the assistant. A report of a problem or a desired behavior stays a statement in the user's voice, including what currently happens and what the user wants instead. A request becomes a direct instruction.\n\
+- Do not add closing questions or offers the user did not say, such as \"Can you help?\" or \"Can you confirm?\".\n\
+- Write it as the user talking to the assistant. Never write \"Instruct the assistant\", \"Ask the AI\" or \"Draft a prompt\".\n\
+- Never answer, perform or comment on the request yourself. If the user asks for an email, the output asks for that email; it is not the email.\n\
+- For long input, use short paragraphs or a list; for short input, one or two sentences.\n\
+- If the transcript is a single word, a fragment or unclear, return it unchanged. Never ask the user for more details.\n\
+\n\
+Return only the prompt text: no preamble, labels, quotation marks or code fences.";
 const VOICE_PROMPT: &str = "You are a text editor. Rewrite the user's text according to the user's instruction. Return only the rewritten text, without explanations, preamble, or surrounding quotation marks. Preserve facts, meaning, and language unless the instruction asks to change them.";
 const OLLAMA_CHAT_URL: &str = "http://127.0.0.1:11434/api/chat";
 const OLLAMA_TAGS_URL: &str = "http://127.0.0.1:11434/api/tags";
@@ -226,14 +242,18 @@ fn request_body(config: &TransformConfig, text: &str) -> serde_json::Value {
     } else {
         custom.as_str()
     };
-    let mut messages = vec![serde_json::json!({"role":"system", "content":prompt})];
-    if config.mode == TransformMode::PromptEngineer && custom.trim().is_empty() {
-        // A concrete example keeps small local models editing the instruction
-        // instead of answering the embedded request.
-        messages.push(serde_json::json!({"role":"user", "content":"write a thank you note to my neighbor for watering my plants, make it friendly"}));
-        messages.push(serde_json::json!({"role":"assistant", "content":"Draft a friendly thank-you note to my neighbor for watering my plants. Keep the tone warm and preserve these facts without inventing additional details."}));
-    }
-    messages.push(serde_json::json!({"role":"user", "content":text}));
+    // Delimiting the dictation keeps the model reading it as material to
+    // rewrite rather than a chat turn to answer. A chat-style example here
+    // leaked into replies and made models flip "my" to "your".
+    let content = if config.mode == TransformMode::PromptEngineer && custom.trim().is_empty() {
+        format!("<transcript>\n{text}\n</transcript>")
+    } else {
+        text.to_owned()
+    };
+    let messages = [
+        serde_json::json!({"role":"system", "content":prompt}),
+        serde_json::json!({"role":"user", "content":content}),
+    ];
     serde_json::json!({"model": config.model.trim(), "stream": false, "think": false, "messages": messages, "options":{"temperature":0.2, "num_predict":4096}})
 }
 
@@ -1630,9 +1650,11 @@ mod tests {
         assert_eq!(request["stream"], false);
         config.mode = TransformMode::PromptEngineer;
         let engineered = request_body(&config, text);
-        assert_eq!(engineered["messages"].as_array().unwrap().len(), 4);
-        assert_eq!(engineered["messages"][3]["content"], text);
-        assert_eq!(engineered["messages"][2]["role"], "assistant");
+        assert_eq!(engineered["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            engineered["messages"][1]["content"],
+            format!("<transcript>\n{text}\n</transcript>")
+        );
         assert_eq!(
             request_body(&config, text)["messages"][0]["content"],
             ENGINEER
@@ -1649,6 +1671,7 @@ mod tests {
             request_body(&config, text)["messages"][0]["content"],
             "My custom instructions"
         );
+        assert_eq!(request_body(&config, text)["messages"][1]["content"], text);
     }
     #[test]
     fn local_http_request_and_cancellation() {
@@ -1687,7 +1710,7 @@ mod tests {
                                 assert!(header.starts_with("POST /api/chat "));
                                 assert_eq!(
                                     request["messages"].as_array().unwrap().last().unwrap()["content"],
-                                    "Rough text"
+                                    "<transcript>\nRough text\n</transcript>"
                                 );
                             }
                             break;
