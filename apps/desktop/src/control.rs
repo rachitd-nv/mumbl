@@ -40,7 +40,18 @@ pub(crate) fn start_control_server(shared: Arc<Shared>, socket: &Path) -> Result
 pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Result<()> {
     let mut line = String::new();
     BufReader::new(stream.try_clone()?).read_line(&mut line)?;
-    let command: ControlCommand = serde_json::from_str(&line)?;
+    let Ok(command) = serde_json::from_str::<ControlCommand>(&line) else {
+        // A newer mumblctl after an upgrade, talking to the copy still running.
+        let response = ControlResponse {
+            ok: false,
+            message: "This Mumbl does not know that command. Restart Mumbl to finish updating."
+                .into(),
+            phase: Some(lock(&shared.machine).phase()),
+        };
+        serde_json::to_writer(&mut stream, &response)?;
+        stream.write_all(b"\n")?;
+        return Ok(());
+    };
     let mut message = None;
     let result = match command {
         ControlCommand::Toggle => shared.toggle(),
@@ -183,6 +194,25 @@ mod tests {
         BufReader::new(client).read_line(&mut line).unwrap();
         handler.join().unwrap().unwrap();
         serde_json::from_str(&line).unwrap()
+    }
+
+    #[test]
+    fn unknown_command_asks_for_a_restart() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let handler = thread::spawn(move || handle_client(server, Arc::new(Shared::new())));
+        client
+            .write_all(b"\"CommandFromANewerMumblctl\"\n")
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(client).read_line(&mut line).unwrap();
+        handler.join().unwrap().unwrap();
+        let response: ControlResponse = serde_json::from_str(&line).unwrap();
+        assert!(!response.ok);
+        assert!(
+            response.message.contains("Restart Mumbl"),
+            "{}",
+            response.message
+        );
     }
 
     #[test]

@@ -92,7 +92,7 @@ Core modules:
 
 State flow: `Idle → Recording → Finalizing → Transcribing → Transforming → Ready → DeliveryAttempted → Idle`. Error and cancellation terminate that session. Retain a completed result independently from active-session state. Ignore all events whose session ID is stale. Reject a new recording while processing initially, rather than introducing an unbounded queue.
 
-Initial resource policies: maximum 120 seconds per recording; bounded audio buffer; no always-listening pre-roll; no VAD-based early stop while the user intentionally holds recording; optional silence detection prevents obviously empty submissions. Make worker and network timeouts explicit configuration constants. Select exact timeout and model-memory budgets after the first hardware benchmark.
+Initial resource policies: maximum 30 minutes per recording; bounded audio buffer; no always-listening pre-roll; no VAD-based early stop while the user intentionally holds recording; optional silence detection prevents obviously empty submissions. Make worker and network timeouts explicit configuration constants. Select exact timeout and model-memory budgets after the first hardware benchmark.
 
 Delivery must never synthesize Enter. Terminal/literal mode requires explicit user selection where application detection is unavailable and defaults to review. Do not claim universal password-field detection, focus restoration or exactly-once delivery into third-party applications. Release held synthetic modifiers during cancellation/error handling. Clipboard restoration is best effort and must not overwrite newer user content.
 
