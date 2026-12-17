@@ -65,6 +65,39 @@ impl IndicatorPosition {
     }
 }
 
+/// Which inference worker runs speech recognition.
+/// `MUMBL_ASR_BACKEND`, when set, overrides it.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputeDevice {
+    /// The GPU worker when an NVIDIA GPU is present, otherwise the CPU.
+    #[default]
+    Auto,
+    Gpu,
+    Cpu,
+}
+
+impl ComputeDevice {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Gpu, Self::Cpu];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Automatic",
+            Self::Gpu => "GPU",
+            Self::Cpu => "CPU",
+        }
+    }
+
+    /// The matching `MUMBL_ASR_BACKEND` value.
+    pub fn backend(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Gpu => "gpu",
+            Self::Cpu => "cpu",
+        }
+    }
+}
+
 /// How dictated text is finished for a particular application.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -168,6 +201,8 @@ pub struct UserConfig {
     pub dictation_signature: String,
     #[serde(default)]
     pub indicator_position: IndicatorPosition,
+    #[serde(default)]
+    pub compute_device: ComputeDevice,
 }
 
 fn default_true() -> bool {
@@ -194,6 +229,7 @@ impl Default for UserConfig {
             tap_to_toggle: false,
             dictation_signature: String::new(),
             indicator_position: IndicatorPosition::Bottom,
+            compute_device: ComputeDevice::Auto,
         }
     }
 }
@@ -879,6 +915,7 @@ mod tests {
         assert!(config.language.is_none() && !config.screen_context);
         assert!(!config.keep_history);
         assert_eq!(config.indicator_position, IndicatorPosition::Bottom);
+        assert_eq!(config.compute_device, ComputeDevice::Auto);
         let opted_in: UserConfig = serde_json::from_str(
             r#"{"microphone":null,"model":"base.en","automatic_delivery":true,"keep_history":true}"#,
         )

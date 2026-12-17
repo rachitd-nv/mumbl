@@ -1,7 +1,7 @@
 pub mod worker;
 
 use anyhow::{Context, Result, bail};
-pub use mumbl_core::{DEFAULT_MODEL, PARAKEET_MODEL};
+pub use mumbl_core::{ComputeDevice, DEFAULT_MODEL, PARAKEET_MODEL};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -527,14 +527,14 @@ impl WorkerClient {
         &self.backend
     }
 
-    pub fn spawn_preferred(model: &Path) -> Result<Self> {
+    pub fn spawn_preferred(model: &Path, device: ComputeDevice) -> Result<Self> {
         verify_model_path(model, 500_000)?;
-        Self::spawn_from_candidates(model, sibling_workers_for(model)?, false)
+        Self::spawn_from_candidates(model, sibling_workers_for(model, device)?, false)
     }
 
-    pub fn spawn_for_retry(model: &Path) -> Result<Self> {
+    pub fn spawn_for_retry(model: &Path, device: ComputeDevice) -> Result<Self> {
         verify_model_path(model, 500_000)?;
-        Self::spawn_from_candidates(model, sibling_workers_for(model)?, true)
+        Self::spawn_from_candidates(model, sibling_workers_for(model, device)?, true)
     }
 
     fn spawn_from_candidates(model: &Path, mut workers: Vec<PathBuf>, retry: bool) -> Result<Self> {
@@ -674,31 +674,40 @@ fn worker_names(model: &Path) -> (&'static str, &'static str) {
     }
 }
 
-fn sibling_workers_for(model: &Path) -> Result<Vec<PathBuf>> {
+fn sibling_workers_for(model: &Path, device: ComputeDevice) -> Result<Vec<PathBuf>> {
     let exe = std::env::current_exe()?;
     let directory = exe.parent().context("executable has no parent")?;
     let (cpu, gpu) = worker_names(model);
-    let cpu = directory.join(cpu);
-    let gpu = directory.join(gpu);
-    match std::env::var("MUMBL_ASR_BACKEND").as_deref() {
-        Ok("cpu") => Ok(vec![cpu]),
-        Ok("gpu") | Ok("cuda") | Ok("vulkan") => Ok(vec![gpu]),
-        Ok("auto") | Err(_) => {
-            let gpu_available = gpu.is_file()
+    let override_ = std::env::var("MUMBL_ASR_BACKEND").ok();
+    workers_for_backend(
+        override_.as_deref().unwrap_or(device.backend()),
+        directory.join(cpu),
+        directory.join(gpu),
+        |gpu| {
+            gpu.is_file()
                 && Command::new("nvidia-smi")
                     .arg("-L")
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status()
-                    .is_ok_and(|status| status.success());
-            let mut workers = Vec::new();
-            if gpu_available {
-                workers.push(gpu);
-            }
-            workers.push(cpu);
-            Ok(workers)
-        }
-        Ok(value) => {
+                    .is_ok_and(|status| status.success())
+        },
+    )
+}
+
+/// Workers to try in order for a backend name (`MUMBL_ASR_BACKEND` or config).
+fn workers_for_backend(
+    backend: &str,
+    cpu: PathBuf,
+    gpu: PathBuf,
+    gpu_available: impl FnOnce(&Path) -> bool,
+) -> Result<Vec<PathBuf>> {
+    match backend {
+        "cpu" => Ok(vec![cpu]),
+        "gpu" | "cuda" | "vulkan" => Ok(vec![gpu]),
+        "auto" if gpu_available(&gpu) => Ok(vec![gpu, cpu]),
+        "auto" => Ok(vec![cpu]),
+        value => {
             bail!("invalid MUMBL_ASR_BACKEND '{value}'; expected auto, gpu, cuda, vulkan, or cpu")
         }
     }
@@ -709,6 +718,29 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn the_compute_setting_picks_workers_unless_the_environment_overrides_it() {
+        let pick = |backend, gpu| {
+            workers_for_backend(backend, "cpu".into(), "gpu".into(), |_| gpu).map(|workers| {
+                workers
+                    .iter()
+                    .map(|w| w.display().to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
+        // The setting alone.
+        assert_eq!(pick(ComputeDevice::Cpu.backend(), true).unwrap(), ["cpu"]);
+        assert_eq!(pick(ComputeDevice::Gpu.backend(), false).unwrap(), ["gpu"]);
+        assert_eq!(
+            pick(ComputeDevice::Auto.backend(), true).unwrap(),
+            ["gpu", "cpu"]
+        );
+        assert_eq!(pick(ComputeDevice::Auto.backend(), false).unwrap(), ["cpu"]);
+        // An environment value is passed in its place and keeps its aliases.
+        assert_eq!(pick("vulkan", false).unwrap(), ["gpu"]);
+        assert!(pick("tpu", true).is_err());
+    }
 
     #[test]
     fn a_whole_long_take_gets_its_audio_length_on_top_of_two_minutes() {

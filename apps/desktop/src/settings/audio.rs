@@ -23,6 +23,37 @@ impl MumblApp {
                     self.go_to(Destination::Timing);
                 }
             });
+            rule(ui);
+            let current = lock(&self.shared.config).compute_device;
+            let mut next = current;
+            let detail = if std::env::var_os("MUMBL_ASR_BACKEND").is_some() {
+                "MUMBL_ASR_BACKEND overrides this setting."
+            } else {
+                "Automatic uses an NVIDIA GPU when present."
+            };
+            control_row(ui, "Compute", detail, 120., |ui| {
+                let busy = phase_busy(lock(&self.shared.machine).phase());
+                let response = ui
+                    .add_enabled_ui(!busy, |ui| {
+                        value_button(ui, "Compute", current.label(), Icon::Down)
+                    })
+                    .inner;
+                picker(
+                    &response,
+                    140.,
+                    &mut next,
+                    mumbl_core::ComputeDevice::ALL.map(|d| (d, d.label())),
+                );
+            });
+            if next != current {
+                let shared = self.shared.clone();
+                thread::spawn(move || {
+                    if let Err(error) = shared.set_compute_device(next) {
+                        shared.set_error(format!("Could not change Compute. {error:#}"));
+                    }
+                    shared.repaint();
+                });
+            }
         });
         ui.add_space(24.);
         section(ui, "Silence detection");

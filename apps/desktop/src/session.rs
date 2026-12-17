@@ -388,10 +388,11 @@ impl Shared {
             bail!("session was cancelled");
         }
         let start_worker = |retry| {
+            let device = lock(&self.config).compute_device;
             let result = if retry {
-                WorkerClient::spawn_for_retry(model)
+                WorkerClient::spawn_for_retry(model, device)
             } else {
-                WorkerClient::spawn_preferred(model)
+                WorkerClient::spawn_preferred(model, device)
             };
             self.model_load_failed
                 .store(result.is_err(), Ordering::SeqCst);
@@ -967,7 +968,10 @@ impl Shared {
     pub(crate) fn prewarm_worker(self: &Arc<Self>) {
         let shared = self.clone();
         let generation = self.worker_generation.load(Ordering::SeqCst);
-        let selected = lock(&self.config).model.clone();
+        let (selected, device) = {
+            let config = lock(&self.config);
+            (config.model.clone(), config.compute_device)
+        };
         thread::spawn(move || {
             let model = mumbl_asr::model_path(&selected);
             if !model.is_file() {
@@ -980,7 +984,7 @@ impl Shared {
             if shared.worker_generation.load(Ordering::SeqCst) != generation || slot.is_some() {
                 return;
             }
-            let result = WorkerClient::spawn_preferred(&model);
+            let result = WorkerClient::spawn_preferred(&model, device);
             shared
                 .model_load_failed
                 .store(result.is_err(), Ordering::SeqCst);
@@ -1004,14 +1008,35 @@ impl Shared {
         if !mumbl_asr::model_path(model).is_file() {
             bail!("model '{model}' is not installed")
         }
+        self.reload_worker("Finish dictating, then choose Use in All models.", |c| {
+            c.model = model.to_owned()
+        })
+    }
+
+    /// Switch between GPU and CPU inference, reloading the model on the new worker.
+    pub(crate) fn set_compute_device(
+        self: &Arc<Self>,
+        device: mumbl_core::ComputeDevice,
+    ) -> Result<()> {
+        self.reload_worker("Finish dictating, then change Compute.", |c| {
+            c.compute_device = device
+        })
+    }
+
+    fn reload_worker(
+        self: &Arc<Self>,
+        busy: &str,
+        change: impl FnOnce(&mut UserConfig),
+    ) -> Result<()> {
         // A cancelled pump can still be waiting for worker startup. Never
         // hold the recording gate while waiting for it to release the slot.
         let mut slot = lock(&self.worker);
         let session = lock(&self.session_gate);
         if phase_busy(lock(&self.machine).phase()) {
-            bail!("Finish dictating, then choose Use in All models.")
+            bail!("{busy}")
         }
-        self.update_config(|c| c.model = model.to_owned())?;
+        self.update_config(change)?;
+        let model = lock(&self.config).model.clone();
         self.worker_generation.fetch_add(1, Ordering::SeqCst);
         self.model_load_failed.store(false, Ordering::SeqCst);
         let old = slot.take();
