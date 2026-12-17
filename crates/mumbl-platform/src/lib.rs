@@ -959,6 +959,14 @@ fn deliver(
         text
     };
     let keys = x11_paste_keys(terminal, text);
+    // A restore still settling would race this copy or be snapshotted as the user's.
+    let pending = PENDING_RESTORE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(pending) = pending {
+        let _ = pending.join();
+    }
     // Only a paste may take the clipboard back; a copy-only result must stay.
     let saved = if restore && ((x11 && keys.is_some()) || wayland) {
         snapshot_clipboard_for_restore()
@@ -1018,11 +1026,12 @@ fn deliver(
     )?;
     if outcome == DeliveryOutcome::Attempted && saved != ClipboardSnapshot::Unavailable {
         // Off the delivery path, so the session finishes and a new take can start.
-        // shortcut: a second paste inside the settle snapshots this transcript and
-        // later restores it; serialize restores if back-to-back pastes get that fast.
         let text = text.to_owned();
         let copied_at = copied_at.get();
-        thread::spawn(move || {
+        let mut pending = PENDING_RESTORE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *pending = Some(thread::spawn(move || {
             restore_after_paste(
                 &text,
                 outcome,
@@ -1037,19 +1046,45 @@ fn deliver(
                 },
                 restore_clipboard,
             )
-        });
+        }));
     }
     Ok(outcome)
 }
 
-/// Like `snapshot_clipboard`, but a rich clipboard that also offers plain
-/// text keeps that text: after a paste, losing formatting beats losing the copy.
+/// A web-page style copy: HTML plus plain text, and no files or images.
+fn html_with_text(targets: &str) -> bool {
+    let targets: Vec<&str> = targets.lines().map(str::trim).collect();
+    targets.contains(&"text/html")
+        && targets.iter().any(|t| is_plain_text_target(t))
+        && !targets
+            .iter()
+            .any(|t| *t == "text/uri-list" || t.contains("copied-files") || t.starts_with("image/"))
+}
+
+/// The last automatic paste's clipboard restore, while it settles.
+static PENDING_RESTORE: std::sync::Mutex<Option<thread::JoinHandle<()>>> =
+    std::sync::Mutex::new(None);
+
+/// Like `snapshot_clipboard`, but formatted (HTML) text keeps its plain
+/// text: after a paste, losing formatting beats losing the copy. Files and
+/// other formats stay unrestorable.
 fn snapshot_clipboard_for_restore() -> ClipboardSnapshot {
     let snapshot = snapshot_clipboard();
     if snapshot != ClipboardSnapshot::Unavailable {
         return snapshot;
     }
-    let command = if env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland") {
+    let wayland = env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland");
+    let mut list = Command::new(if wayland { "wl-paste" } else { "xclip" });
+    if wayland {
+        list.arg("--list-types");
+    } else {
+        list.args(["-o", "-selection", "clipboard", "-t", "TARGETS"]);
+    }
+    let targets = bounded_output(list, Duration::from_millis(300), 64 * 1024, true);
+    if !targets.is_some_and(|targets| html_with_text(&targets)) {
+        return ClipboardSnapshot::Unavailable;
+    }
+    let command = if wayland {
         let mut command = Command::new("wl-paste");
         command.args(["--no-newline", "--type", "text"]);
         command
@@ -1850,6 +1885,18 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn only_formatted_text_falls_back_to_plain_text() {
+        assert!(html_with_text(
+            "TARGETS\ntext/html\nUTF8_STRING\ntext/plain"
+        ));
+        assert!(!html_with_text(
+            "x-special/gnome-copied-files\ntext/uri-list\nUTF8_STRING"
+        ));
+        assert!(!html_with_text("text/html\nUTF8_STRING\nimage/png"));
+        assert!(!html_with_text("text/html"));
     }
 
     #[test]
