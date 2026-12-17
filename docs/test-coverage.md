@@ -12,7 +12,7 @@
 |---|---|---|
 | GNOME and KDE text delivery | Exact intended insertion, wrong-target and duplicate detection across native apps, browsers, Electron editors, and terminals with multiline clipboard fallback. Include focus and clipboard changes during processing. | Procedure and recording table in [compatibility.md](compatibility.md); certification cells remain untested. |
 | Shortcuts and permissions | Physical press/release, multi-keyboard changes, lock/unlock, revoke/regrant, restart, and reboot on X11 and Wayland. | Pure Wayland chord tracking is unit tested; compositor and device behavior are not certified. |
-| Real microphone quality | Device selection, mute, disconnect, Bluetooth, suspend/resume, accents, noise, names, and numbers. | Fake capture lifecycle and synthetic segmenter tests pass; the real audio fixture test is manual. |
+| Real microphone quality | Device selection, mute, disconnect, Bluetooth, suspend/resume, accents, noise, names, and numbers. | Fake capture lifecycle and synthetic segmenter tests pass. `MUMBL_AUDIO_FIXTURE=<raw s16le 16 kHz mono file>` replaces the microphone in real time for the app and for the ignored `audio_fixture_env_replaces_the_microphone` test; real microphones are still checked by hand. |
 | Install and upgrade | User-local install and `.deb` install, upgrade, and removal on fresh supported images; check runtime libraries and user-data preservation. | Package contents are tested; clean-system behavior is pending. |
 | Latency and resource budget | Release-to-text p95, cold/warm model load, memory, idle CPU, and model-specific quality on reference hardware. | Cleanup microbenchmark is manual; no published end-to-end distributions. |
 

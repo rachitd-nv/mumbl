@@ -22,7 +22,6 @@ use eframe::egui;
 use std::{
     fs,
     sync::{Arc, atomic::Ordering},
-    thread,
 };
 
 fn main() -> Result<()> {
@@ -67,6 +66,13 @@ fn main() -> Result<()> {
             .with_active(false)
             .with_window_type(egui::X11WindowType::Dock)
             .with_always_on_top(),
+        // Settings draws inside the overlay's frame, so with vsync each of the
+        // two windows waits for its own vblank and both drop to half the
+        // refresh rate. Frames are paced in `overlay::pace_frame` instead.
+        glow_options: eframe::egui_glow::GlowConfiguration {
+            vsync: false,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let result = eframe::run_native(
@@ -77,9 +83,6 @@ fn main() -> Result<()> {
             shared.set_context(cc.egui_ctx.clone());
             start_push_to_talk(shared.clone());
             shared.prewarm_worker();
-            if let Some(monitor) = monitor {
-                thread::spawn(move || mumbl_platform::position_overlay(monitor));
-            }
             Ok(Box::new(MumblApp::new(
                 shared,
                 InputShape::new(cc),
@@ -102,6 +105,7 @@ impl MumblApp {
             input_shape,
             monitor,
             resize_requested_at: None,
+            placed: None,
             shared,
             replacement_from: String::new(),
             replacement_to: String::new(),
@@ -109,6 +113,8 @@ impl MumblApp {
             replacement_whole_word: true,
             profile_app: String::new(),
             profile_style: mumbl_core::AppStyle::Chat,
+            try_input: String::new(),
+            try_style: mumbl_core::AppStyle::Prose,
             history_query: String::new(),
             history_limit: overlay::HISTORY_PAGE,
             history_clear_armed: None,

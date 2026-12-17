@@ -19,7 +19,20 @@ impl MumblApp {
             .map(str::to_owned)
             .collect();
         if lock(&self.shared.config).vocabulary != terms
-            && let Err(error) = self.shared.update_config(|c| c.vocabulary = terms)
+            && let Err(error) = self.shared.update_config(|c| {
+                // Spellings follow their term, even if only its case changed,
+                // and go with a removed one.
+                for (old, aliases) in std::mem::take(&mut c.vocabulary_sounds_like) {
+                    let old = old.to_lowercase();
+                    if let Some(term) = terms.iter().find(|t| t.to_lowercase() == old) {
+                        c.vocabulary_sounds_like
+                            .entry(term.clone())
+                            .or_default()
+                            .extend(aliases);
+                    }
+                }
+                c.vocabulary = terms;
+            })
         {
             self.shared
                 .set_error(format!("Could not save vocabulary. {error:#}"));
@@ -105,19 +118,44 @@ impl MumblApp {
                 muted("Add names and specialist terms, one per line or separated by commas.")
                     .size(12.),
             );
-            let draft = self
-                .vocabulary_draft
-                .get_or_insert_with(|| lock(&self.shared.config).vocabulary.join("\n"));
+            // Keep a draft only once edited, so a `mumblctl vocabulary`
+            // change shows here and an unedited page never writes it back.
+            let (mut text, spellings) = {
+                let config = lock(&self.shared.config);
+                let spellings: Vec<String> = config
+                    .vocabulary_entries()
+                    .into_iter()
+                    .filter(|v| !v.sounds_like.is_empty())
+                    .map(|v| format!("{} ← {}", v.term, v.sounds_like.join(", ")))
+                    .collect();
+                let text = self
+                    .vocabulary_draft
+                    .clone()
+                    .unwrap_or_else(|| config.vocabulary.join("\n"));
+                (text, spellings)
+            };
             let response = ui.add(
-                egui::TextEdit::multiline(draft)
+                egui::TextEdit::multiline(&mut text)
                     .id(egui::Id::new("settings-vocabulary"))
                     .hint_text("Kubernetes\nNeMo\nMumbl")
                     .desired_rows(4)
                     .desired_width(f32::INFINITY)
                     .margin(egui::Margin::symmetric(10, 8)),
             );
+            if response.changed() {
+                self.vocabulary_draft = Some(text);
+            }
             if response.lost_focus() {
                 self.flush_vocabulary();
+            }
+            if !spellings.is_empty() {
+                ui.label(
+                    muted(format!(
+                        "Misheard spellings, set with mumblctl vocabulary: {}",
+                        spellings.join("; ")
+                    ))
+                    .size(12.),
+                );
             }
             let (mut context, parakeet) = {
                 let config = lock(&self.shared.config);
@@ -171,8 +209,73 @@ impl MumblApp {
             }
         });
         ui.add_space(24.);
+        section(ui, "Clipboard");
+        group(ui, |ui| {
+            let mut keep = lock(&self.shared.config).keep_on_clipboard;
+            if switch_row(
+                ui,
+                "Keep on clipboard",
+                "Leave dictated text on the clipboard after it is pasted. Off puts back what you had copied.",
+                &mut keep,
+            ) {
+                self.edit_config(|c| c.keep_on_clipboard = keep);
+            }
+        });
+        ui.add_space(24.);
         section(ui, "Phrase replacements");
         card(ui, |ui| self.phrase_rules(ui));
+        ui.add_space(24.);
+        section(ui, "Try it");
+        card(ui, |ui| self.try_cleanup(ui));
+    }
+
+    /// Previews cleanup and replacements locally; never transforms, saves or copies.
+    fn try_cleanup(&mut self, ui: &mut Ui) {
+        ui.label(
+            muted("Type a sentence the way you would say it, such as “um see you tuesday I mean wednesday”, to preview a new dictation.")
+                .size(12.),
+        );
+        let compact = ui.available_width() < 390.;
+        let hint = "Sample sentence";
+        if compact {
+            text_field(ui, &mut self.try_input, hint, ui.available_width());
+        }
+        ui.horizontal(|ui| {
+            if !compact {
+                text_field(ui, &mut self.try_input, hint, ui.available_width() - 96.);
+            }
+            let response = value_button(ui, "Preview style", self.try_style.label(), Icon::Down);
+            dictation::picker(
+                &response,
+                150.,
+                &mut self.try_style,
+                mumbl_core::AppStyle::ALL.map(|style| (style, style.label())),
+            );
+        });
+        if self.try_input.trim().is_empty() {
+            return;
+        }
+        let (preview, transforms) = {
+            let config = lock(&self.shared.config);
+            (
+                cleanup_preview(&config, self.try_style, &self.try_input),
+                config.transforms.enabled && config.transforms.auto_apply,
+            )
+        };
+        rule(ui);
+        let text = preview.trim_end_matches(['\n', '\r']);
+        if preview.is_empty() {
+            ui.label(muted("Nothing would be inserted.").size(13.));
+        } else if !text.is_empty() {
+            ui.label(egui::RichText::new(text).size(13.));
+        }
+        // A spoken "new line" is invisible as a trailing label line.
+        if text.len() != preview.len() {
+            ui.label(muted("Then a line break.").size(12.));
+        }
+        if transforms {
+            ui.label(muted("Transforms then rewrite this before it is inserted.").size(12.));
+        }
     }
 
     fn app_styles(&mut self, ui: &mut Ui) {
@@ -309,4 +412,20 @@ impl MumblApp {
             }
         }
     }
+}
+
+/// The text a dictation of `input` would insert into an app with `style`.
+pub(super) fn cleanup_preview(
+    config: &mumbl_core::UserConfig,
+    style: mumbl_core::AppStyle,
+    input: &str,
+) -> String {
+    let mut options = style.options(&config.text_cleanup);
+    options.vocabulary = config.vocabulary.clone();
+    options.sounds_like = config.sounds_like_replacements();
+    style.finish(mumbl_core::clean_text_with_options(
+        input,
+        &config.replacements,
+        &options,
+    ))
 }

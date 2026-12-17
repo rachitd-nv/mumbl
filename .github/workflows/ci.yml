@@ -1,6 +1,7 @@
 name: CI
 on:
   push:
+    branches: [main]
   pull_request:
 
 jobs:
@@ -15,6 +16,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: for script in scripts/*.sh; do bash -n "$script"; done
+      - run: python3 -B scripts/test_release.py
       - run: ./scripts/test-install-user.sh
       - run: ./scripts/test-package.sh
 

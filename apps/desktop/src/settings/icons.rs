@@ -22,6 +22,7 @@ pub(crate) enum Icon {
     Copy,
     Copied,
     Close,
+    Indicator,
 }
 
 pub(super) fn draw(painter: &Painter, center: Pos2, icon: Icon, color: Color32) {
@@ -98,6 +99,10 @@ pub(super) fn draw(painter: &Painter, center: Pos2, icon: Icon, color: Color32) 
                 ring(6.25);
             }
             path(&[(0, -4), (0, 0), (3, 2)]);
+        }
+        Icon::Indicator => {
+            rect(16., 11., 2, 0.);
+            path(&[(-3, 3), (3, 3)]);
         }
         Icon::Pulse => {
             path(&[(-8, 0), (-4, 0), (-2, -6), (2, 6), (4, 0), (8, 0)]);

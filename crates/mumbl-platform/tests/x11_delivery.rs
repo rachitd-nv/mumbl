@@ -66,8 +66,9 @@ fi
         fs::remove_file("trace").unwrap();
         calls
     };
-    let automatic =
-        |target: Option<&FocusTarget>| deliver_text_to_checked("text", target, || true).unwrap();
+    let automatic = |target: Option<&FocusTarget>| {
+        deliver_text_to_checked("text", target, || true, false).unwrap()
+    };
     for (window, failed) in [
         ("", true),
         ("42\n", true), // An error can still leave plausible stdout.
@@ -108,7 +109,7 @@ fi
     assert_eq!(trace(), "copy text\n");
 
     assert_eq!(
-        deliver_text_to_checked("cancelled", None, || false).unwrap(),
+        deliver_text_to_checked("cancelled", None, || false, false).unwrap(),
         DeliveryOutcome::Cancelled
     );
     assert!(!std::path::Path::new("trace").exists());

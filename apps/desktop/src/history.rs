@@ -117,6 +117,15 @@ fn local(ms: i64) -> libc::tm {
     }
 }
 
+/// Minutes after local midnight, right now.
+pub(crate) fn local_minutes_now() -> f64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let tm = local(now.as_millis() as i64);
+    f64::from(tm.tm_hour * 60 + tm.tm_min) + f64::from(tm.tm_sec) / 60.
+}
+
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];

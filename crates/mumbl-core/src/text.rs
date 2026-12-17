@@ -24,6 +24,10 @@ pub struct TextCleanupOptions {
     /// term such as "GitHub" wins. Stored in `UserConfig`, not here.
     #[serde(skip)]
     pub vocabulary: Vec<String>,
+    /// Vocabulary "sounds like" replacements, set per recording and applied
+    /// after the phrase replacements. Stored in `UserConfig`, not here.
+    #[serde(skip)]
+    pub sounds_like: Vec<Replacement>,
 }
 impl Default for TextCleanupOptions {
     fn default() -> Self {
@@ -38,6 +42,7 @@ impl Default for TextCleanupOptions {
             spoken_clipboard_splice: false,
             experimental_prompt_bias: false,
             vocabulary: Vec::new(),
+            sounds_like: Vec::new(),
         }
     }
 }
@@ -975,7 +980,13 @@ fn clean_tokens(
         return String::new();
     }
     let (output, protected_ranges) = format_tokens(&ts, options.smart_punctuation);
-    apply_replacements_preserving(&output, &protected_ranges, replacements)
+    // Sounds-like spellings run last and never suppress built-in term casing.
+    let replacements: Vec<Replacement> = replacements
+        .iter()
+        .chain(&options.sounds_like)
+        .cloned()
+        .collect();
+    apply_replacements_preserving(&output, &protected_ranges, &replacements)
 }
 
 /// Applies ordered phrase replacements only outside `protected_ranges` so

@@ -130,6 +130,12 @@ pub(crate) struct Shared {
     pub(crate) show_settings_requested: AtomicBool,
     /// Open Settings on the first-run setup rather than Dictation.
     pub(crate) show_setup_requested: AtomicBool,
+    /// The first-run onboarding is open; its practice dictation skips local
+    /// transforms.
+    pub(crate) onboarding_active: AtomicBool,
+    /// The transform shortcut, pressed while the onboarding is open: it
+    /// polishes the onboarding's selected example instead of a real selection.
+    pub(crate) onboarding_transform: AtomicBool,
     /// The selected transform is rewriting highlighted text.
     pub(crate) selection_busy: AtomicBool,
     /// The last take ended without speech-level audio, so the overlay skips
@@ -155,7 +161,11 @@ impl Shared {
         )
     }
 
-    fn from_files(config_path: PathBuf, history_path: PathBuf, snippet: Option<PathBuf>) -> Self {
+    pub(crate) fn from_files(
+        config_path: PathBuf,
+        history_path: PathBuf,
+        snippet: Option<PathBuf>,
+    ) -> Self {
         let (mut config, failure) = match load_config(&config_path) {
             Ok(config) => (config, None),
             Err(error) => (
@@ -226,6 +236,8 @@ impl Shared {
             last_deselect_input: AtomicU32::new(0),
             show_settings_requested: AtomicBool::new(false),
             show_setup_requested: AtomicBool::new(false),
+            onboarding_active: AtomicBool::new(false),
+            onboarding_transform: AtomicBool::new(false),
             selection_busy: AtomicBool::new(false),
             silent_take: AtomicBool::new(false),
             selection_note: Mutex::new(None),
@@ -546,6 +558,7 @@ impl Shared {
         let style = mumbl_core::style_for(&config.app_profiles, app.as_deref());
         let mut cleanup_options = style.options(&config.text_cleanup);
         cleanup_options.vocabulary = config.vocabulary.clone();
+        cleanup_options.sounds_like = config.sounds_like_replacements();
         // Require clipboard-splice permission at recording start, before the
         // read, AND after the read completes so revocation mid-read takes effect.
         let mut splice_allowed = cleanup_options.english
@@ -575,7 +588,9 @@ impl Shared {
             return Err(NoSpeechDetected.into());
         }
         let mut voice_prompt = None;
-        if config.transforms.enabled && config.transforms.voice_prompt {
+        let transforms =
+            config.transforms.enabled && !self.onboarding_active.load(Ordering::SeqCst);
+        if transforms && config.transforms.voice_prompt {
             match mumbl_core::extract_voice_prompt(&transcript.cleaned) {
                 mumbl_core::VoicePromptMatch::Prompt(vp) => voice_prompt = Some(vp),
                 mumbl_core::VoicePromptMatch::Escaped(unescaped) => {
@@ -587,7 +602,7 @@ impl Shared {
                 mumbl_core::VoicePromptMatch::None => {}
             }
         }
-        if let Some(vp) = voice_prompt {
+        if let Some(vp) = voice_prompt.filter(|vp| crate::transforms::fits_auto_apply(&vp.body)) {
             lock(&self.machine).transition(id, SessionPhase::Transforming)?;
             self.set_status("Applying voice prompt locally…");
             match crate::transforms::transform_with_instruction(
@@ -609,9 +624,10 @@ impl Shared {
                     return Err(error);
                 }
             }
-        } else if config.transforms.enabled
+        } else if transforms
             && config.transforms.auto_apply
             && !transcript.cleaned.trim().is_empty()
+            && crate::transforms::fits_auto_apply(&transcript.cleaned)
         {
             lock(&self.machine).transition(id, SessionPhase::Transforming)?;
             self.set_status(format!(
@@ -649,10 +665,13 @@ impl Shared {
         }
         if self.automatic_paste_allowed() {
             let target = lock(&self.focus_target).take();
+            // The live setting: it may change while a take records.
+            let restore = !lock(&self.config).keep_on_clipboard;
             match mumbl_platform::deliver_text_to_checked(
                 &transcript.cleaned,
                 target.as_ref(),
                 is_current,
+                restore,
             )? {
                 mumbl_platform::DeliveryOutcome::Attempted => {
                     *lock(&self.last_delivery) = Some(Delivered {
@@ -859,18 +878,73 @@ impl Shared {
         // Preserve the CLI contract: a fresh process has no last dictation,
         // even if it restored older entries for the History page.
         if self.history_revision.load(Ordering::SeqCst) == 0 {
-            bail!("there is no transcript to copy");
+            bail!("there is no transcript yet");
         }
         history
             .last()
             .map(|entry| entry.text.clone())
-            .context("there is no transcript to copy")
+            .context("there is no transcript yet")
     }
 
     pub(crate) fn copy_last(&self) -> Result<()> {
         let text = self.last_text()?;
         self.copy_manually(&text)?;
         self.set_status("Last transcript copied.");
+        Ok(())
+    }
+
+    /// Recover a missed paste: deliver the last transcript into whichever
+    /// window has focus now, with the same terminal and clipboard checks.
+    pub(crate) fn paste_last(&self) -> Result<()> {
+        // Ready is a take still being delivered; pasting it too would double it.
+        let (session, revision) = {
+            let machine = lock(&self.machine);
+            if phase_busy(machine.phase()) || machine.phase() == SessionPhase::Ready {
+                bail!("Finish dictating first.");
+            }
+            (machine.id(), self.history_revision.load(Ordering::SeqCst))
+        };
+        let text = self.last_text()?;
+        // The window focused when asked, not one switched to during the wait.
+        let target = mumbl_platform::focused_window();
+        // shortcut: a fixed wait for the Ctrl+Alt+V chord to be released, so the
+        // paste key is not swallowed or modifiers left held; poll the keymap if it misses.
+        thread::sleep(Duration::from_millis(400));
+        // A new take or Clear History meanwhile cancels this paste.
+        let idle = || {
+            lock(&self.machine).id() == session
+                && self.history_revision.load(Ordering::SeqCst) == revision
+        };
+        let _delivery = self.begin_delivery();
+        if !idle() {
+            bail!("Dictation started or History was cleared.");
+        }
+        let outcome = if self.automatic_paste_allowed() {
+            let restore = !lock(&self.config).keep_on_clipboard;
+            mumbl_platform::deliver_text_to_checked(&text, target.as_ref(), idle, restore)?
+        } else {
+            mumbl_platform::copy_text(&text)?;
+            mumbl_platform::DeliveryOutcome::ManualRequired
+        };
+        self.set_status(match outcome {
+            mumbl_platform::DeliveryOutcome::Attempted => {
+                *lock(&self.last_delivery) = Some(Delivered {
+                    window: target.map(|t| t.window_id),
+                    at: Instant::now(),
+                    text,
+                });
+                "Paste attempted. Check the field."
+            }
+            mumbl_platform::DeliveryOutcome::ManualRequired => {
+                "Automatic paste is unavailable here. The last transcript is on the clipboard."
+            }
+            mumbl_platform::DeliveryOutcome::ClipboardChanged => {
+                bail!("Paste skipped: the clipboard changed. Try again.")
+            }
+            mumbl_platform::DeliveryOutcome::Cancelled => {
+                bail!("Dictation started or History was cleared.")
+            }
+        });
         Ok(())
     }
 

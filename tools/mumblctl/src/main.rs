@@ -44,15 +44,38 @@ fn main() -> Result<()> {
         Some("setup") => send(ControlCommand::Setup)?,
         Some("status") => send(ControlCommand::Status)?,
         Some("copy-last") => send(ControlCommand::CopyLast)?,
+        Some("paste-last") => send(ControlCommand::PasteLast)?,
         Some("transform") => send(ControlCommand::TransformSelection)?,
         Some("transform-field") => send(ControlCommand::TransformField)?,
+        Some("vocabulary") => send(vocabulary_command(&args[2..])?)?,
         _ => {
             println!(
-                "mumblctl <doctor [--json]|install-model [NAME|parakeet|silero-vad]|bind-gnome|test-insert TEXT|toggle|start|stop|cancel|show|setup|status|copy-last|transform|transform-field>"
+                "mumblctl <doctor [--json]|install-model [NAME|parakeet|silero-vad]|bind-gnome|test-insert TEXT|toggle|start|stop|cancel|show|setup|status|copy-last|paste-last|transform|transform-field|vocabulary list|vocabulary add TERM [--sounds-like A,B]|vocabulary remove TERM>"
             );
         }
     }
     Ok(())
+}
+
+fn vocabulary_command(args: &[String]) -> Result<ControlCommand> {
+    const USAGE: &str =
+        "usage: mumblctl vocabulary list | add TERM [--sounds-like A,B] | remove TERM";
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    Ok(match args.as_slice() {
+        ["list"] => ControlCommand::VocabularyList,
+        ["add", term] => ControlCommand::VocabularyAdd {
+            term: (*term).to_owned(),
+            sounds_like: Vec::new(),
+        },
+        ["add", term, "--sounds-like", aliases] => ControlCommand::VocabularyAdd {
+            term: (*term).to_owned(),
+            sounds_like: aliases.split(',').map(|a| a.trim().to_owned()).collect(),
+        },
+        ["remove", term] => ControlCommand::VocabularyRemove {
+            term: (*term).to_owned(),
+        },
+        _ => bail!(USAGE),
+    })
 }
 
 fn send(command: ControlCommand) -> Result<()> {
@@ -77,13 +100,7 @@ fn send(command: ControlCommand) -> Result<()> {
         bail!("Mumbl was launched but did not become ready to accept commands")
     }
 
-    let response = exchange(&socket, &command).with_context(|| {
-        format!(
-            "Mumbl is not running. Start it from the application menu, run `mumbl`, or run `mumblctl show` (socket: {})",
-            socket.display()
-        )
-    })?;
-    print_response(response)
+    print_response(exchange(&socket, &command)?)
 }
 
 fn stable_show_exchange(socket: &Path, command: &ControlCommand) -> Result<ControlResponse> {
@@ -93,17 +110,45 @@ fn stable_show_exchange(socket: &Path, command: &ControlCommand) -> Result<Contr
     Ok(response)
 }
 
+/// Longest wait for any command except transforms, which the app itself
+/// bounds by the Ollama timeout.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn exchange(socket: &Path, command: &ControlCommand) -> Result<ControlResponse> {
-    let mut stream = UnixStream::connect(socket)?;
+    let mut stream = UnixStream::connect(socket).with_context(|| {
+        format!(
+            "Mumbl is not running. Start it from the application menu, run `mumbl`, or run `mumblctl show` (socket: {})",
+            socket.display()
+        )
+    })?;
+    if !matches!(
+        command,
+        ControlCommand::TransformSelection | ControlCommand::TransformField
+    ) {
+        stream.set_read_timeout(Some(REPLY_TIMEOUT))?;
+    }
     serde_json::to_writer(&mut stream, &command)?;
     stream.write_all(b"\n")?;
     let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line)?;
-    serde_json::from_str(&line).context("Mumbl closed the control connection without a response")
+    if let Err(error) = BufReader::new(stream).read_line(&mut line) {
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ) {
+            bail!("Mumbl did not answer within 30 seconds. Restart Mumbl if it stays stuck.")
+        }
+        line.clear();
+    }
+    serde_json::from_str(&line).context(
+        "Mumbl closed the control connection without a response. If Mumbl was just updated, restart it.",
+    )
 }
 
 fn print_response(response: ControlResponse) -> Result<()> {
-    println!("{}", response.message);
+    // An empty vocabulary lists nothing.
+    if !response.message.is_empty() {
+        println!("{}", response.message);
+    }
     if !response.ok {
         bail!("command failed")
     }
@@ -183,9 +228,14 @@ fn bind_gnome() -> Result<()> {
     // That listing leaves out custom shortcuts, so read those one by one.
     let paths = gsettings_output(&["get", MEDIA_KEYS, "custom-keybindings"])?;
     for path in custom_shortcut_paths(&paths) {
-        if path.ends_with("/mumbl/")
-            || path.ends_with("/mumbl-transform/")
-            || path.ends_with("/mumbl-transform-field/")
+        if [
+            "/mumbl/",
+            "/mumbl-transform/",
+            "/mumbl-transform-field/",
+            "/mumbl-paste-last/",
+        ]
+        .iter()
+        .any(|ours| path.ends_with(ours))
         {
             continue;
         }
@@ -223,8 +273,30 @@ fn bind_gnome() -> Result<()> {
         &format!("{} transform-field", shell_quote(&mumblctl)),
         "<Shift><Super>r",
     )?;
+    // Optional: a taken Ctrl+Alt+V must not cost the three main shortcuts.
+    // GNOME may spell Ctrl as <Primary> or <Ctrl>, in either order.
+    let owner = ["<Control>", "<Primary>", "<Ctrl>"]
+        .iter()
+        .find_map(|ctrl| {
+            binding_owner(&settings, &format!("{ctrl}<Alt>v"))
+                .or_else(|| binding_owner(&settings, &format!("<Alt>{ctrl}v")))
+        });
+    let paste_last = match owner {
+        Some(owner) => {
+            format!("  Paste last dictation was not added: Ctrl+Alt+V is used by {owner}.\n")
+        }
+        None => {
+            bind_gnome_shortcut(
+                "mumbl-paste-last",
+                "Mumbl: paste last dictation",
+                &format!("{} paste-last", shell_quote(&mumblctl)),
+                "<Control><Alt>v",
+            )?;
+            "  Ctrl+Alt+V           paste the last dictation again\n".to_owned()
+        }
+    };
     println!(
-        "Shortcuts added:\n  Windows key+T        start/stop dictation\n  Windows key+R        transform highlighted text (selected Polish/Prompt Engineer mode)\n  Windows key+Shift+R  clean and transform the entire focused field\nChange them in GNOME Settings → Keyboard → Custom Shortcuts."
+        "Shortcuts added:\n  Windows key+T        start/stop dictation\n  Windows key+R        transform highlighted text (selected Polish/Prompt Engineer mode)\n  Windows key+Shift+R  clean and transform the entire focused field\n{paste_last}Change them in GNOME Settings → Keyboard → Custom Shortcuts."
     );
     Ok(())
 }
@@ -342,6 +414,45 @@ mod tests {
         assert!(response.ok);
         assert_eq!(response.phase, Some(mumbl_core::SessionPhase::Idle));
         assert_eq!(response.message, "Idle: Ready");
+    }
+
+    #[test]
+    fn cli_explains_an_app_that_closes_without_answering() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        // What a Mumbl from before this change does with a command it lacks.
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).unwrap();
+        });
+        let error = exchange(&socket, &ControlCommand::PasteLast).unwrap_err();
+        server.join().unwrap();
+        assert!(format!("{error:#}").contains("restart it"), "{error:#}");
+        assert!(!format!("{error:#}").contains("not running"), "{error:#}");
+    }
+
+    #[test]
+    fn parses_vocabulary_subcommands() {
+        let parse = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|&a| a.into()).collect();
+            vocabulary_command(&args).map(|c| serde_json::to_string(&c).unwrap())
+        };
+        assert_eq!(
+            parse(&["list"]).unwrap(),
+            r#"{"command":"vocabulary_list"}"#
+        );
+        assert_eq!(
+            parse(&["add", "NeMo", "--sounds-like", "nemo, neemo"]).unwrap(),
+            r#"{"command":"vocabulary_add","term":"NeMo","sounds_like":["nemo","neemo"]}"#
+        );
+        assert_eq!(
+            parse(&["remove", "NeMo"]).unwrap(),
+            r#"{"command":"vocabulary_remove","term":"NeMo"}"#
+        );
+        assert!(parse(&["add"]).is_err());
+        assert!(parse(&["add", "NeMo", "--sounds-like"]).is_err());
     }
 
     #[test]
