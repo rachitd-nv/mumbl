@@ -1041,7 +1041,8 @@ fn deliver(
                 // A newer X11 owner, even of the same text, is the user's copy.
                 // shortcut: Wayland has no owner time; a same-text copy there is overwritten.
                 |text| {
-                    (copied_at.is_none() || x11_clipboard_time() == copied_at)
+                    // Without a readable X11 owner time, ownership is unknown: keep it.
+                    (!x11 || (copied_at.is_some() && x11_clipboard_time() == copied_at))
                         && clipboard_holds_text(text)
                 },
                 restore_clipboard,
