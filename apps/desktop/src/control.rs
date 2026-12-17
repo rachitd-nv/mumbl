@@ -7,13 +7,29 @@ use mumbl_core::{ControlCommand, ControlResponse};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
-    os::unix::net::{UnixListener, UnixStream},
+    os::unix::{
+        fs::OpenOptionsExt,
+        net::{UnixListener, UnixStream},
+    },
     path::Path,
     sync::{Arc, atomic::Ordering},
     thread,
 };
 
 pub(crate) fn start_control_server(shared: Arc<Shared>, socket: &Path) -> Result<()> {
+    // Two launches can both find a stale socket; this lock lets only one
+    // replace it. It is held until the process exits, and close-on-exec
+    // keeps worker processes from inheriting it.
+    let instance = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(socket.with_extension("lock"))?;
+    if instance.try_lock().is_err() {
+        bail!("another Mumbl instance is already running")
+    }
+    std::mem::forget(instance);
     if socket.exists() {
         if UnixStream::connect(socket).is_ok() {
             bail!("another Mumbl instance is already running")
@@ -215,6 +231,27 @@ mod tests {
             "{}",
             response.message
         );
+    }
+
+    #[test]
+    fn a_second_instance_cannot_take_over_even_a_stale_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        let shared = || {
+            Arc::new(Shared::from_parts(
+                Default::default(),
+                dir.path().join("history.jsonl"),
+                Vec::new(),
+                None,
+                "Idle",
+            ))
+        };
+        start_control_server(shared(), &socket).unwrap();
+        // Simulate the race: the second launch sees no live socket at all.
+        fs::remove_file(&socket).unwrap();
+        let error = start_control_server(shared(), &socket).unwrap_err();
+        assert!(error.to_string().contains("already running"), "{error}");
+        assert!(!socket.exists(), "the loser must not bind a socket");
     }
 
     #[test]

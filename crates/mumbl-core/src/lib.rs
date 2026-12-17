@@ -66,6 +66,39 @@ impl IndicatorPosition {
     }
 }
 
+/// Which inference worker runs speech recognition.
+/// `MUMBL_ASR_BACKEND`, when set, overrides it.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputeDevice {
+    /// The GPU worker when an NVIDIA GPU is present, otherwise the CPU.
+    #[default]
+    Auto,
+    Gpu,
+    Cpu,
+}
+
+impl ComputeDevice {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Gpu, Self::Cpu];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Automatic",
+            Self::Gpu => "GPU",
+            Self::Cpu => "CPU",
+        }
+    }
+
+    /// The matching `MUMBL_ASR_BACKEND` value.
+    pub fn backend(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Gpu => "gpu",
+            Self::Cpu => "cpu",
+        }
+    }
+}
+
 /// A vocabulary term, spelled as it should appear, and misheard spellings
 /// that are replaced with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,6 +229,8 @@ pub struct UserConfig {
     /// Set only by [`UserConfig::raw`] for one take; never saved.
     #[serde(skip)]
     pub raw_take: bool,
+    #[serde(default)]
+    pub compute_device: ComputeDevice,
     /// Leave dictated text on the clipboard after an automatic paste instead
     /// of restoring what the user had copied.
     #[serde(default)]
@@ -313,6 +348,7 @@ impl Default for UserConfig {
             dictation_signature: String::new(),
             indicator_position: IndicatorPosition::Bottom,
             raw_take: false,
+            compute_device: ComputeDevice::Auto,
             keep_on_clipboard: false,
         }
     }
@@ -1052,6 +1088,7 @@ mod tests {
         assert!(config.language.is_none() && !config.screen_context);
         assert!(!config.keep_history);
         assert_eq!(config.indicator_position, IndicatorPosition::Bottom);
+        assert_eq!(config.compute_device, ComputeDevice::Auto);
         assert!(!config.keep_on_clipboard);
         let opted_in: UserConfig = serde_json::from_str(
             r#"{"microphone":null,"model":"base.en","automatic_delivery":true,"keep_history":true}"#,
