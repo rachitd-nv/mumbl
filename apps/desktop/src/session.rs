@@ -289,6 +289,12 @@ impl Shared {
     }
 
     pub(crate) fn start_recording_with_id(self: &Arc<Self>) -> Result<u64> {
+        self.start_take(false)
+    }
+
+    /// `raw` skips cleanup, phrase replacements, Transforms and the signature
+    /// for this take only.
+    pub(crate) fn start_take(self: &Arc<Self>, raw: bool) -> Result<u64> {
         let _session = lock(&self.session_gate);
         let focus = mumbl_platform::focused_window();
         // A rejected start must not change the target of an in-flight result.
@@ -297,7 +303,10 @@ impl Shared {
             *lock(&self.last_app) = Some(app);
         }
         *lock(&self.focus_target) = focus;
-        let config = lock(&self.config).clone();
+        let mut config = lock(&self.config).clone();
+        if raw {
+            config = config.raw();
+        }
         match Recorder::start_with(
             config.microphone.as_deref(),
             SegmenterConfig::streaming(config.streaming),
@@ -319,7 +328,8 @@ impl Shared {
                     .context("start chunk transcription")?;
                 *lock(&self.pump) = Some(pump);
                 *lock(&self.recorder) = Some(recorder);
-                self.set_status(format!("Recording (session {id})…"));
+                let kind = if raw { "Recording raw" } else { "Recording" };
+                self.set_status(format!("{kind} (session {id})…"));
                 Ok(id)
             }
             Err(error) => {
@@ -580,7 +590,12 @@ impl Shared {
             previous.as_deref(),
             clipboard_splice.as_deref(),
         )?;
-        transcript.cleaned = style.finish(transcript.cleaned);
+        transcript.cleaned = if config.raw_take {
+            // The words as heard: no spacing rules, and no join to the last take.
+            transcript.raw.trim().to_owned()
+        } else {
+            style.finish(transcript.cleaned)
+        };
         if transcript.cleaned.is_empty() {
             return Err(NoSpeechDetected.into());
         }
@@ -944,12 +959,12 @@ impl Shared {
         Ok(())
     }
 
-    pub(crate) fn toggle(self: &Arc<Self>) -> Result<()> {
+    pub(crate) fn toggle(self: &Arc<Self>, raw: bool) -> Result<()> {
         let phase = lock(&self.machine).phase();
         if phase == SessionPhase::Recording {
             self.stop_recording()
         } else {
-            self.start_recording()
+            self.start_take(raw).map(|_| ())
         }
     }
 
@@ -1768,7 +1783,7 @@ mod tests {
             config.text_cleanup.spoken_clipboard_splice = true;
             config.dictation_signature = "— Voice".into();
         }
-        let run = |speech: &str, app_name: Option<&str>| {
+        let run = |speech: &str, app_name: Option<&str>, raw: bool| {
             let id = lock(&shared.machine).start().unwrap();
             lock(&shared.machine)
                 .transition(id, SessionPhase::Finalizing)
@@ -1784,7 +1799,11 @@ mod tests {
                 duration: Duration::from_secs(1),
                 bytes: 6400,
             };
-            let (text, config) = (speech.to_owned(), lock(&shared.config).clone());
+            let mut config = lock(&shared.config).clone();
+            if raw {
+                config = config.raw();
+            }
+            let text = speech.to_owned();
             let pump = thread::spawn(move || {
                 (
                     Ok(vec![SpokenPiece {
@@ -1802,8 +1821,12 @@ mod tests {
         };
 
         fs::write(&clipboard, "error E0425").unwrap();
-        let delivered = run("please inspect my clipboard today", Some("Firefox"));
+        let delivered = run("please inspect my clipboard today", Some("Firefox"), false);
         assert_eq!(delivered, "Please inspect \"error E0425\" today. — Voice");
+        // A raw take, right after that one in the same window, keeps the words
+        // exactly as heard: no splice, signature, capitals, spacing or join.
+        let delivered = run("[ -f my clipboard ] um", Some("Firefox"), true);
+        assert_eq!(delivered, "[ -f my clipboard ] um");
 
         // Revoking spoken_clipboard_splice mid-recording prevents reading the clipboard at completion.
         fs::write(&clipboard, "secret-token").unwrap();
@@ -1844,7 +1867,7 @@ mod tests {
 
         // All recognised terminals (including xterm-family) never receive the dictation signature.
         for terminal in ["Gnome Terminal", "XTerm", "UXTerm", "URxvt", "Rxvt"] {
-            let term = run("git status", Some(terminal));
+            let term = run("git status", Some(terminal), false);
             assert_eq!(term, "Git status.", "{terminal}");
         }
     }

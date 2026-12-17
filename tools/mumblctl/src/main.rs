@@ -36,7 +36,9 @@ fn main() -> Result<()> {
             std::thread::sleep(std::time::Duration::from_secs(3));
             println!("Delivery result: {:?}", mumbl_platform::deliver_text(text)?);
         }
+        Some("toggle") if raw(&args) => send(ControlCommand::ToggleRaw)?,
         Some("toggle") => send(ControlCommand::Toggle)?,
+        Some("start") if raw(&args) => send(ControlCommand::StartRaw)?,
         Some("start") => send(ControlCommand::Start)?,
         Some("stop") => send(ControlCommand::Stop)?,
         Some("cancel") => send(ControlCommand::Cancel)?,
@@ -50,11 +52,16 @@ fn main() -> Result<()> {
         Some("vocabulary") => send(vocabulary_command(&args[2..])?)?,
         _ => {
             println!(
-                "mumblctl <doctor [--json]|install-model [NAME|parakeet|silero-vad]|bind-gnome|test-insert TEXT|toggle|start|stop|cancel|show|setup|status|copy-last|paste-last|transform|transform-field|vocabulary list|vocabulary add TERM [--sounds-like A,B]|vocabulary remove TERM>"
+                "mumblctl <doctor [--json]|install-model [NAME|parakeet|silero-vad]|bind-gnome|test-insert TEXT|toggle [--raw]|start [--raw]|stop|cancel|show|setup|status|copy-last|paste-last|transform|transform-field|vocabulary list|vocabulary add TERM [--sounds-like A,B]|vocabulary remove TERM>"
             );
         }
     }
     Ok(())
+}
+
+/// `--raw` dictates one take without cleanup, replacements or Transforms.
+fn raw(args: &[String]) -> bool {
+    args.iter().skip(2).any(|a| a == "--raw")
 }
 
 fn vocabulary_command(args: &[String]) -> Result<ControlCommand> {

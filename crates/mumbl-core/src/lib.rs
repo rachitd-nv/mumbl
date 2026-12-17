@@ -226,6 +226,9 @@ pub struct UserConfig {
     pub dictation_signature: String,
     #[serde(default)]
     pub indicator_position: IndicatorPosition,
+    /// Set only by [`UserConfig::raw`] for one take; never saved.
+    #[serde(skip)]
+    pub raw_take: bool,
     #[serde(default)]
     pub compute_device: ComputeDevice,
     /// Leave dictated text on the clipboard after an automatic paste instead
@@ -239,6 +242,23 @@ fn default_true() -> bool {
 }
 
 impl UserConfig {
+    /// This configuration for one raw take: recognition settings stay, while
+    /// cleanup, app styles, phrase replacements, Transforms and the signature are off.
+    pub fn raw(mut self) -> Self {
+        // `english` gates every word rule; without smart punctuation the
+        // recognised text is only joined and spaced.
+        self.text_cleanup.english = false;
+        self.text_cleanup.smart_punctuation = false;
+        self.text_cleanup.spoken_clipboard_splice = false;
+        self.replacements.clear();
+        // Chat style would drop a final period the model wrote.
+        self.app_profiles.clear();
+        self.transforms.enabled = false;
+        self.dictation_signature.clear();
+        self.raw_take = true;
+        self
+    }
+
     /// The vocabulary with each term's misheard spellings.
     pub fn vocabulary_entries(&self) -> Vec<VocabularyEntry> {
         self.vocabulary
@@ -327,6 +347,7 @@ impl Default for UserConfig {
             tap_to_toggle: false,
             dictation_signature: String::new(),
             indicator_position: IndicatorPosition::Bottom,
+            raw_take: false,
             compute_device: ComputeDevice::Auto,
             keep_on_clipboard: false,
         }
@@ -612,6 +633,10 @@ pub fn join_pieces(pieces: &[SpokenPiece]) -> String {
 pub enum ControlCommand {
     Toggle,
     Start,
+    /// Like `Toggle` and `Start`, for one take without cleanup, phrase
+    /// replacements, Transforms or the signature.
+    ToggleRaw,
+    StartRaw,
     Stop,
     Cancel,
     Show,
@@ -1013,6 +1038,44 @@ mod tests {
             "git status"
         );
     }
+    #[test]
+    fn a_raw_take_skips_cleanup_replacements_transforms_and_signature() {
+        let mut config = UserConfig::default();
+        config.replacements.push(Replacement {
+            from: "hello".into(),
+            to: "bye".into(),
+            whole_word: true,
+        });
+        config.transforms.enabled = true;
+        config.transforms.auto_apply = true;
+        config.dictation_signature = "— sent by voice".into();
+        config.vocabulary.push("Mumbl".into());
+        config.app_profiles.push(AppProfile {
+            app: "Slack".into(),
+            style: AppStyle::Chat,
+        });
+        let raw = config.clone().raw();
+        let said = "um hello comma new line scratch that two dollars";
+        let clean =
+            |c: &UserConfig| clean_text_with_options(said, &c.replacements, &c.text_cleanup);
+        assert_ne!(clean(&config), said);
+        assert_eq!(clean(&raw), said);
+        assert!(!raw.transforms.enabled && raw.dictation_signature.is_empty());
+        assert!(raw.app_profiles.is_empty() && raw.raw_take && !config.raw_take);
+        // mumblctl and the running app agree on these names.
+        let wire = |c| serde_json::to_string(&c).unwrap();
+        assert_eq!(wire(ControlCommand::StartRaw), r#"{"command":"start_raw"}"#);
+        assert_eq!(
+            wire(ControlCommand::ToggleRaw),
+            r#"{"command":"toggle_raw"}"#
+        );
+        // Recognition settings stay.
+        assert_eq!(
+            (raw.model, raw.vocabulary),
+            (config.model, config.vocabulary)
+        );
+    }
+
     #[test]
     fn older_configs_load_with_new_defaults() {
         let config: UserConfig = serde_json::from_str(
