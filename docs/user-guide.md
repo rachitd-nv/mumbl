@@ -73,7 +73,7 @@ The installed app starts automatically when you sign in. Select **Quit Mumbl** i
 
 - **Dictation** controls the shortcut, microphone, model, language and transcription timing. **System default** follows the desktop input. Choosing a device pins that microphone. Select the speech model to compare options. If the selected model fails to load, choose **Verify / repair**.
 - **Audio** shows silence detection and manages audio snippets. **Change microphone** returns to the input picker.
-- **Output** controls cleanup, spoken clipboard splice, vocabulary, screen context, app styles, dictation signature and phrase replacements.
+- **Output** controls cleanup, spoken clipboard splice, vocabulary, screen context, app styles, dictation signature, whether pasted text stays on the clipboard, and phrase replacements.
 - **Transforms** discovers installed local Ollama models, configures the mode, timeout, inline voice prompt and instructions.
 - **History** lets you search, compare raw vs. final diffs, copy or copy rewritten transcripts, and clear or keep them after quitting.
 - **Diagnostics** shows desktop capabilities, storage paths and helper commands. Select **Refresh** after reconnecting a microphone. **Copy diagnostics** includes the build and local paths. Review it before sharing.
@@ -237,6 +237,8 @@ must be running.
 ## Automatic paste
 
 Mumbl copies each completed dictation and sends a paste shortcut where supported. This also applies if you turned off automatic paste in an earlier version. Applications rarely confirm receipt, so check the target field. If the text is missing, copy it from **History** and paste it manually.
+
+After an automatic paste, Mumbl puts back what you had copied before, once the paste has had a second to land. It restores plain text, PNG images and an empty X11 clipboard. Formatted text, such as a copy from a web page, comes back as plain text. Copied files, very large clipboards and an empty Wayland clipboard are left holding the transcript. If you copied something new in the meantime, Mumbl keeps your copy. When Mumbl only copies the transcript and does not paste it, the transcript stays on the clipboard. If a paste missed, use `mumblctl paste-last` or **History** rather than `Ctrl` + `V`. To keep every dictation on the clipboard after it is pasted, turn on **Keep on clipboard** under **Settings → Output**.
 
 If a paste missed, focus the right field and press `Ctrl` + `Alt` + `V` (added by `mumblctl bind-gnome`), or bind your own shortcut to `mumblctl paste-last`. It pastes the last transcript, the same text `mumblctl copy-last` copies, into the window that has focus now. It refuses while you are dictating and after History is cleared. Where automatic paste is unavailable, such as multi-line text in a terminal, it leaves the transcript on the clipboard.
 

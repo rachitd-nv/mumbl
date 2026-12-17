@@ -171,6 +171,19 @@ impl MumblApp {
             }
         });
         ui.add_space(24.);
+        section(ui, "Clipboard");
+        group(ui, |ui| {
+            let mut keep = lock(&self.shared.config).keep_on_clipboard;
+            if switch_row(
+                ui,
+                "Keep on clipboard",
+                "Leave dictated text on the clipboard after it is pasted. Off puts back what you had copied.",
+                &mut keep,
+            ) {
+                self.edit_config(|c| c.keep_on_clipboard = keep);
+            }
+        });
+        ui.add_space(24.);
         section(ui, "Phrase replacements");
         card(ui, |ui| self.phrase_rules(ui));
         ui.add_space(24.);
