@@ -996,6 +996,10 @@ impl Shared {
                         "Ready for offline dictation ({backend} inference)."
                     ));
                 }
+                Err(error) if std::env::var_os("MUMBL_ASR_BACKEND").is_some() => {
+                    shared.set_error(format!("Could not load {selected} with the backend MUMBL_ASR_BACKEND asks for. Change or unset it and restart Mumbl. {error:#}"));
+                    shared.set_status("Model unavailable. Check MUMBL_ASR_BACKEND.");
+                }
                 Err(error) if device != mumbl_core::ComputeDevice::Auto => {
                     shared.set_error(format!("Could not load {selected} on the {}. Set Settings → Audio → Compute to Automatic, or open Dictation → All models to repair it. {error:#}", device.label()));
                     shared.set_status("Model unavailable. Check Settings → Audio → Compute.");
