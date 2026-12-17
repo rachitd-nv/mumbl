@@ -26,13 +26,17 @@ impl MumblApp {
             rule(ui);
             let current = lock(&self.shared.config).compute_device;
             let mut next = current;
-            let detail = if std::env::var_os("MUMBL_ASR_BACKEND").is_some() {
+            let overridden = std::env::var_os("MUMBL_ASR_BACKEND").is_some();
+            let detail = if overridden {
                 "MUMBL_ASR_BACKEND overrides this setting."
             } else {
                 "Automatic uses an NVIDIA GPU when present."
             };
             control_row(ui, "Compute", detail, 120., |ui| {
-                let busy = phase_busy(lock(&self.shared.machine).phase());
+                // One change at a time, so the last pick is the one applied.
+                let busy = overridden
+                    || phase_busy(lock(&self.shared.machine).phase())
+                    || self.shared.model_installing.load(Ordering::SeqCst);
                 let response = ui
                     .add_enabled_ui(!busy, |ui| {
                         value_button(ui, "Compute", current.label(), Icon::Down)
@@ -45,12 +49,13 @@ impl MumblApp {
                     mumbl_core::ComputeDevice::ALL.map(|d| (d, d.label())),
                 );
             });
-            if next != current {
+            if next != current && !self.shared.model_installing.swap(true, Ordering::SeqCst) {
                 let shared = self.shared.clone();
                 thread::spawn(move || {
                     if let Err(error) = shared.set_compute_device(next) {
                         shared.set_error(format!("Could not change Compute. {error:#}"));
                     }
+                    shared.model_installing.store(false, Ordering::SeqCst);
                     shared.repaint();
                 });
             }

@@ -674,13 +674,27 @@ fn worker_names(model: &Path) -> (&'static str, &'static str) {
     }
 }
 
+/// Whether the GPU worker for `model` ships beside the application.
+/// Release builds without GPU support leave it out.
+pub fn gpu_worker_installed(model: &Path) -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.join(worker_names(model).1)))
+        .is_some_and(|gpu| gpu.is_file())
+}
+
+/// `MUMBL_ASR_BACKEND`, when set, wins over the Compute setting.
+fn backend_name(env: Option<&str>, device: ComputeDevice) -> &str {
+    env.unwrap_or(device.backend())
+}
+
 fn sibling_workers_for(model: &Path, device: ComputeDevice) -> Result<Vec<PathBuf>> {
     let exe = std::env::current_exe()?;
     let directory = exe.parent().context("executable has no parent")?;
     let (cpu, gpu) = worker_names(model);
-    let override_ = std::env::var("MUMBL_ASR_BACKEND").ok();
+    let env = std::env::var("MUMBL_ASR_BACKEND").ok();
     workers_for_backend(
-        override_.as_deref().unwrap_or(device.backend()),
+        backend_name(env.as_deref(), device),
         directory.join(cpu),
         directory.join(gpu),
         |gpu| {
@@ -737,7 +751,10 @@ mod tests {
             ["gpu", "cpu"]
         );
         assert_eq!(pick(ComputeDevice::Auto.backend(), false).unwrap(), ["cpu"]);
-        // An environment value is passed in its place and keeps its aliases.
+        // The environment wins, even when it asks for auto.
+        assert_eq!(backend_name(Some("auto"), ComputeDevice::Cpu), "auto");
+        assert_eq!(backend_name(Some("vulkan"), ComputeDevice::Cpu), "vulkan");
+        assert_eq!(backend_name(None, ComputeDevice::Gpu), "gpu");
         assert_eq!(pick("vulkan", false).unwrap(), ["gpu"]);
         assert!(pick("tpu", true).is_err());
     }

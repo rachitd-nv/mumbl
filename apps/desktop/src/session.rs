@@ -996,6 +996,10 @@ impl Shared {
                         "Ready for offline dictation ({backend} inference)."
                     ));
                 }
+                Err(error) if device != mumbl_core::ComputeDevice::Auto => {
+                    shared.set_error(format!("Could not load {selected} on the {}. Set Settings → Audio → Compute to Automatic, or open Dictation → All models to repair it. {error:#}", device.label()));
+                    shared.set_status("Model unavailable. Check Settings → Audio → Compute.");
+                }
                 Err(error) => {
                     shared.set_error(format!("Could not load {selected}. Open Dictation → All models to repair it. {error:#}"));
                     shared.set_status("Model unavailable. Open Dictation → All models.");
@@ -1018,6 +1022,10 @@ impl Shared {
         self: &Arc<Self>,
         device: mumbl_core::ComputeDevice,
     ) -> Result<()> {
+        let model = mumbl_asr::model_path(&lock(&self.config).model);
+        if device == mumbl_core::ComputeDevice::Gpu && !mumbl_asr::gpu_worker_installed(&model) {
+            bail!("This Mumbl was installed without GPU support.")
+        }
         self.reload_worker("Finish dictating, then change Compute.", |c| {
             c.compute_device = device
         })
@@ -1043,8 +1051,11 @@ impl Shared {
         drop(slot);
         drop(session);
         drop(old);
-        self.set_status(format!("Loading {model} for offline dictation…"));
-        self.prewarm_worker();
+        // A missing model keeps its own status; it loads once installed.
+        if mumbl_asr::model_path(&model).is_file() {
+            self.set_status(format!("Loading {model} for offline dictation…"));
+            self.prewarm_worker();
+        }
         Ok(())
     }
 }
