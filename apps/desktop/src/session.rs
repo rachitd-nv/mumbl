@@ -996,7 +996,7 @@ impl Shared {
                         "Ready for offline dictation ({backend} inference)."
                     ));
                 }
-                Err(error) if std::env::var_os("MUMBL_ASR_BACKEND").is_some() => {
+                Err(error) if std::env::var("MUMBL_ASR_BACKEND").is_ok() => {
                     shared.set_error(format!("Could not load {selected} with the backend MUMBL_ASR_BACKEND asks for. Change or unset it and restart Mumbl. {error:#}"));
                     shared.set_status("Model unavailable. Check MUMBL_ASR_BACKEND.");
                 }

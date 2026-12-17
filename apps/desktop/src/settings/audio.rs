@@ -26,7 +26,7 @@ impl MumblApp {
             rule(ui);
             let current = lock(&self.shared.config).compute_device;
             let mut next = current;
-            let overridden = std::env::var_os("MUMBL_ASR_BACKEND").is_some();
+            let overridden = std::env::var("MUMBL_ASR_BACKEND").is_ok();
             let detail = if overridden {
                 "MUMBL_ASR_BACKEND overrides this setting."
             } else {
