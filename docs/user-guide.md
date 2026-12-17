@@ -236,7 +236,7 @@ must be running.
 
 ## Raw dictation
 
-`mumblctl toggle --raw` and `mumblctl start --raw` record one take that skips text cleanup, phrase replacements, auto-applied Transforms, voice prompts and the dictation signature. You get the words as the speech model heard them, which helps for code, commands and names that cleanup would change. The speech model, language and vocabulary still apply, and the take is delivered and kept in **History** as usual. Bind either command to its own shortcut, for example a second GNOME or KDE custom shortcut beside `mumblctl toggle`. `mumblctl stop` ends a raw take like any other.
+`mumblctl toggle --raw` and `mumblctl start --raw` record one take that skips text cleanup, app styles, phrase replacements, auto-applied Transforms, voice prompts and the dictation signature. You get the words exactly as the speech model wrote them, without the space Mumbl normally adds to continue your previous dictation, which helps for code, commands and names that cleanup would change. The speech model, language and vocabulary still apply, and the take is delivered and kept in **History** as usual. Bind either command to its own shortcut, for example a second GNOME or KDE custom shortcut beside `mumblctl toggle`. `mumblctl stop` ends a raw take like any other. Raw takes need both the running app and `mumblctl` from this version or later: an older `mumblctl` ignores `--raw` and starts an ordinary take.
 
 ## Automatic paste
 
@@ -296,6 +296,7 @@ Useful controls:
 ```bash
 mumblctl status
 mumblctl toggle
+mumblctl toggle --raw
 mumblctl cancel
 mumblctl copy-last
 mumblctl paste-last

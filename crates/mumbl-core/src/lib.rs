@@ -168,6 +168,9 @@ pub struct UserConfig {
     pub dictation_signature: String,
     #[serde(default)]
     pub indicator_position: IndicatorPosition,
+    /// Set only by [`UserConfig::raw`] for one take; never saved.
+    #[serde(skip)]
+    pub raw_take: bool,
 }
 
 fn default_true() -> bool {
@@ -188,6 +191,7 @@ impl UserConfig {
         self.app_profiles.clear();
         self.transforms.enabled = false;
         self.dictation_signature.clear();
+        self.raw_take = true;
         self
     }
 }
@@ -212,6 +216,7 @@ impl Default for UserConfig {
             tap_to_toggle: false,
             dictation_signature: String::new(),
             indicator_position: IndicatorPosition::Bottom,
+            raw_take: false,
         }
     }
 }
@@ -912,7 +917,14 @@ mod tests {
         assert_ne!(clean(&config), said);
         assert_eq!(clean(&raw), said);
         assert!(!raw.transforms.enabled && raw.dictation_signature.is_empty());
-        assert!(raw.app_profiles.is_empty());
+        assert!(raw.app_profiles.is_empty() && raw.raw_take && !config.raw_take);
+        // mumblctl and the running app agree on these names.
+        let wire = |c| serde_json::to_string(&c).unwrap();
+        assert_eq!(wire(ControlCommand::StartRaw), r#"{"command":"start_raw"}"#);
+        assert_eq!(
+            wire(ControlCommand::ToggleRaw),
+            r#"{"command":"toggle_raw"}"#
+        );
         // Recognition settings stay.
         assert_eq!(
             (raw.model, raw.vocabulary),
