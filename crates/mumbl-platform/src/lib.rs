@@ -961,16 +961,23 @@ fn deliver(
     let keys = x11_paste_keys(terminal, text);
     // Only a paste may take the clipboard back; a copy-only result must stay.
     let saved = if restore && ((x11 && keys.is_some()) || wayland) {
-        snapshot_clipboard()
+        snapshot_clipboard_for_restore()
     } else {
         ClipboardSnapshot::Unavailable
     };
+    let copied_at = std::cell::Cell::new(None);
     let outcome = deliver_with_steps(
         text,
         // A copy-only result leaves focus where the user put it.
         if x11 && keys.is_some() { target } else { None },
         is_current,
-        copy_text,
+        |text| {
+            copy_text(text)?;
+            if x11 && saved != ClipboardSnapshot::Unavailable {
+                copied_at.set(x11_clipboard_time());
+            }
+            Ok(())
+        },
         || thread::sleep(Duration::from_millis(80)),
         |target| {
             let mut command = Command::new("xdotool");
@@ -1009,16 +1016,58 @@ fn deliver(
             }
         },
     )?;
-    restore_after_paste(
-        text,
-        outcome,
-        &saved,
-        // Long enough for the target app to read the transcript it was pasted.
-        || thread::sleep(Duration::from_millis(500)),
-        clipboard_holds_text,
-        restore_clipboard,
-    );
+    if outcome == DeliveryOutcome::Attempted && saved != ClipboardSnapshot::Unavailable {
+        // Off the delivery path, so the session finishes and a new take can start.
+        // shortcut: a second paste inside the settle snapshots this transcript and
+        // later restores it; serialize restores if back-to-back pastes get that fast.
+        let text = text.to_owned();
+        let copied_at = copied_at.get();
+        thread::spawn(move || {
+            restore_after_paste(
+                &text,
+                outcome,
+                &saved,
+                // Long enough for a busy app to read the transcript it was pasted.
+                || thread::sleep(Duration::from_secs(1)),
+                // A newer X11 owner, even of the same text, is the user's copy.
+                |text| {
+                    (copied_at.is_none() || x11_clipboard_time() == copied_at)
+                        && clipboard_holds_text(text)
+                },
+                restore_clipboard,
+            )
+        });
+    }
     Ok(outcome)
+}
+
+/// Like `snapshot_clipboard`, but a rich clipboard that also offers plain
+/// text keeps that text: after a paste, losing formatting beats losing the copy.
+fn snapshot_clipboard_for_restore() -> ClipboardSnapshot {
+    let snapshot = snapshot_clipboard();
+    if snapshot != ClipboardSnapshot::Unavailable {
+        return snapshot;
+    }
+    let command = if env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland") {
+        let mut command = Command::new("wl-paste");
+        command.args(["--no-newline", "--type", "text"]);
+        command
+    } else {
+        let mut command = Command::new("xclip");
+        command.args(["-o", "-selection", "clipboard", "-t", "UTF8_STRING"]);
+        command
+    };
+    match bounded_bytes(
+        command,
+        Duration::from_millis(400),
+        MAX_CLIPBOARD_SNAPSHOT_BYTES + 1,
+        true,
+    ) {
+        Some(bytes) if !bytes.is_empty() && bytes.len() as u64 <= MAX_CLIPBOARD_SNAPSHOT_BYTES => {
+            String::from_utf8(bytes).map_or(ClipboardSnapshot::Unavailable, ClipboardSnapshot::Text)
+        }
+        _ => ClipboardSnapshot::Unavailable,
+    }
 }
 
 /// Put the user's clipboard back after an automatic paste, unless something
@@ -1035,8 +1084,6 @@ fn restore_after_paste(
         return;
     }
     settle();
-    // shortcut: compares content only; a user copy of identical text is overwritten
-    // by the older snapshot. Compare X11 TIMESTAMP like whole-field replace if it matters.
     if clipboard_holds(text)
         && let Err(error) = restore(saved)
     {
