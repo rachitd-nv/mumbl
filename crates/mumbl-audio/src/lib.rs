@@ -328,8 +328,12 @@ impl Recorder {
         }
     }
 
-    fn stop_capture(&mut self) -> Result<()> {
+    /// Returns parec's own exit status if it ended before we stopped it,
+    /// which it does only when it could not open or keep the source.
+    fn stop_capture(&mut self) -> Result<Option<std::process::ExitStatus>> {
+        let mut exited_early = None;
         if let Some(child) = self.child.as_mut() {
+            exited_early = child.try_wait().ok().flatten();
             let _ = child.kill();
             child.wait().context("finish microphone capture")?;
             self.child = None;
@@ -338,16 +342,22 @@ impl Recorder {
             stop.store(true, Ordering::SeqCst);
             let _ = writer.join();
         }
-        Ok(())
+        Ok(exited_early)
     }
 
     pub fn stop(mut self) -> Result<Recording> {
-        self.stop_capture()?;
+        let exited_early = self.stop_capture()?;
         // The capture is complete on disk; let the segmenter flush its tail chunk.
         self.finish_segmenter();
         let buffer = self.buffer.take().context("capture buffer is missing")?;
         let bytes = buffer.file.metadata()?.len();
         if bytes < 3_200 {
+            if let Some(status) = exited_early.filter(|status| !status.success()) {
+                bail!(
+                    "the microphone stopped recording ({status}); it may be unplugged or busy. \
+                     Check the microphone in Settings → Dictation"
+                )
+            }
             return Err(RecordingTooShort.into());
         }
         Ok(Recording {
@@ -853,6 +863,39 @@ mod tests {
         assert!(captured.len() > audio.len(), "{} bytes", captured.len());
         assert_eq!(&captured[..audio.len()], &audio[..]);
         assert!(captured[audio.len()..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn unavailable_microphone_is_an_error_not_a_short_take() {
+        let dir = tempfile::tempdir().unwrap();
+        let capture = dir.path().join("fake-parec");
+        // Like `parec --device=<unplugged>`: "Stream error: No such entity", exit 1.
+        fs::write(&capture, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&capture, fs::Permissions::from_mode(0o700)).unwrap();
+        let recorder = Recorder::start_with_capture(
+            None,
+            SegmenterConfig::streaming(false),
+            Capture::Process(&capture),
+            dir.path(),
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(200));
+        let error = recorder.stop().err().unwrap();
+        assert!(!error.is::<RecordingTooShort>());
+        assert!(error.to_string().contains("microphone"), "{error}");
+
+        // A take stopped by us before any audio is still just too short.
+        let capture = dir.path().join("silent-parec");
+        fs::write(&capture, "#!/bin/sh\nexec sleep 10\n").unwrap();
+        fs::set_permissions(&capture, fs::Permissions::from_mode(0o700)).unwrap();
+        let recorder = Recorder::start_with_capture(
+            None,
+            SegmenterConfig::streaming(false),
+            Capture::Process(&capture),
+            dir.path(),
+        )
+        .unwrap();
+        assert!(recorder.stop().err().unwrap().is::<RecordingTooShort>());
     }
 
     #[test]

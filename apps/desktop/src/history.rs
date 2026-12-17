@@ -81,8 +81,19 @@ pub(crate) fn rewrite_to(path: &Path, entries: &[HistoryEntry]) -> Result<()> {
     for entry in entries.iter().filter(|entry| !entry.memory_only) {
         writeln!(file, "{}", serde_json::to_string(entry)?)?;
     }
+    replace_file(file, &temporary, path)
+}
+
+/// Publish a fully written temporary file over `path` so a crash or power
+/// loss leaves either the old or the new contents, never an empty file.
+pub(crate) fn replace_file(file: fs::File, temporary: &Path, path: &Path) -> Result<()> {
+    file.sync_all()?;
     drop(file);
     fs::rename(temporary, path)?;
+    if let Some(parent) = path.parent() {
+        // Some filesystems refuse to sync a directory; the rename already landed.
+        let _ = fs::File::open(parent).and_then(|directory| directory.sync_all());
+    }
     Ok(())
 }
 

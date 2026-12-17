@@ -8,6 +8,8 @@ use mumbl_audio::{Chunk, Recorder, RecordingTooShort, SegmenterConfig};
 use mumbl_core::{SessionMachine, SessionPhase, SpokenPiece, UserConfig};
 use std::{
     fs,
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -91,6 +93,8 @@ pub(crate) struct Shared {
     /// Failed startup for the configured model, even after its error banner was dismissed.
     pub(crate) model_load_failed: AtomicBool,
     config_load_failed: bool,
+    /// The settings file as loaded; keys this build doesn't know are written back.
+    saved_config: serde_json::Map<String, serde_json::Value>,
     config_write: Mutex<()>,
     pub(crate) config_path: PathBuf,
     /// Native clipboard ownership is independent of cancellation. Delivery
@@ -166,16 +170,29 @@ impl Shared {
         history_path: PathBuf,
         snippet: Option<PathBuf>,
     ) -> Self {
-        let (mut config, failure) = match load_config(&config_path) {
-            Ok(config) => (config, None),
+        let (loaded, failure) = match load_config(&config_path) {
+            Ok(loaded) => (loaded, None),
             Err(error) => (
-                UserConfig::default(),
+                LoadedConfig::default(),
                 Some(format!(
                     "Could not read {}. Automatic paste is off. Fix the file and restart Mumbl to save changes. {error:#}",
                     config_path.display()
                 )),
             ),
         };
+        let LoadedConfig {
+            mut config,
+            saved,
+            reset,
+        } = loaded;
+        let notice = (!reset.is_empty()).then(|| {
+            format!(
+                "Some settings in {} could not be read and were reset to their defaults: {}. The original file was kept as {}.",
+                config_path.display(),
+                reset.join(", "),
+                config_path.with_extension("json.unreadable").display()
+            )
+        });
         if config.model == "parakeet" {
             config.model = mumbl_asr::PARAKEET_MODEL.into();
         }
@@ -192,7 +209,8 @@ impl Shared {
         let mut shared = Self::from_parts(config, history_path, history, snippet, initial_status);
         shared.config_path = config_path;
         shared.config_load_failed = failure.is_some();
-        *lock(&shared.error) = failure;
+        shared.saved_config = saved;
+        *lock(&shared.error) = failure.or(notice);
         shared
     }
 
@@ -212,6 +230,7 @@ impl Shared {
             worker_generation: AtomicU64::new(0),
             model_load_failed: AtomicBool::new(false),
             config_load_failed: false,
+            saved_config: serde_json::Map::new(),
             config_write: Mutex::new(()),
             config_path: mumbl_platform::config_path(),
             clipboard: Mutex::new(()),
@@ -961,7 +980,7 @@ impl Shared {
                 next.text_cleanup.spoken_clipboard_splice;
             revoked
         };
-        if let Err(error) = save_config(&self.config_path, &next) {
+        if let Err(error) = save_config(&self.config_path, &next, &self.saved_config) {
             if revoked {
                 return Err(error.context(
                     "Disabled for this session. Check this preference after restarting.",
@@ -1258,6 +1277,42 @@ mod tests {
         shared.mark_dictated();
         assert!(shared.update_config(|c| c.tap_to_toggle = true).is_err());
         assert_eq!(fs::read(path).unwrap(), b"{invalid");
+    }
+
+    #[test]
+    fn one_unreadable_setting_resets_only_itself_and_newer_keys_survive_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        // As a newer build might write it: an unknown mode and an unknown key.
+        let original = br#"{"model":"tiny.en","vocabulary":["Mumbl"],"tap_to_toggle":true,
+            "transforms":{"mode":"future_mode"},"future_setting":{"on":true}}"#;
+        fs::write(&path, original).unwrap();
+        let load = || Shared::from_files(path.clone(), dir.path().join("history.jsonl"), None);
+        let shared = load();
+        assert!(shared.automatic_paste_allowed());
+        let notice = lock(&shared.error).clone().unwrap();
+        assert!(notice.contains("transforms"), "{notice}");
+        {
+            let config = lock(&shared.config);
+            assert_eq!(config.model, "tiny.en");
+            assert_eq!(config.vocabulary, ["Mumbl"]);
+            assert!(config.tap_to_toggle);
+        }
+        let backup = path.with_extension("json.unreadable");
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        assert_eq!(
+            fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        shared.update_config(|c| c.has_dictated = true).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["future_setting"]["on"], true);
+        assert_eq!(saved["has_dictated"], true);
+        // The next launch reads the repaired file cleanly, and the backup is reused.
+        let reloaded = load();
+        assert!(lock(&reloaded.error).is_none());
+        assert!(lock(&reloaded.config).tap_to_toggle);
     }
 
     #[test]
@@ -1774,15 +1829,89 @@ pub(crate) fn is_soft_failure(error: &anyhow::Error) -> bool {
         .any(|cause| cause.is::<RecordingTooShort>() || cause.is::<NoSpeechDetected>())
 }
 
-fn load_config(path: &Path) -> Result<UserConfig> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(UserConfig::default()),
-        Err(error) => Err(error.into()),
-    }
+#[derive(Default)]
+struct LoadedConfig {
+    config: UserConfig,
+    /// Everything the file held, so keys from a newer build survive a save.
+    saved: serde_json::Map<String, serde_json::Value>,
+    /// Settings this build could not read and reset to their defaults.
+    reset: Vec<String>,
 }
 
-fn save_config(path: &Path, config: &UserConfig) -> Result<()> {
+fn load_config(path: &Path) -> Result<LoadedConfig> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LoadedConfig::default());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let serde_json::Value::Object(saved) = serde_json::from_slice(&bytes)? else {
+        bail!("the settings file is not a JSON object")
+    };
+    if let Ok(config) = serde_json::from_value(serde_json::Value::Object(saved.clone())) {
+        return Ok(LoadedConfig {
+            config,
+            saved,
+            reset: Vec::new(),
+        });
+    }
+    // One unreadable setting (say, written by a newer build) must not reset
+    // the rest: keep every key that still parses, default the others.
+    let serde_json::Value::Object(mut candidate) = serde_json::to_value(UserConfig::default())?
+    else {
+        bail!("default settings are not a JSON object")
+    };
+    let mut reset = Vec::new();
+    for (key, value) in &saved {
+        let previous = candidate.insert(key.clone(), value.clone());
+        let parses =
+            serde_json::from_value::<UserConfig>(serde_json::Value::Object(candidate.clone()))
+                .is_ok();
+        if !parses {
+            match previous {
+                Some(previous) => candidate.insert(key.clone(), previous),
+                None => candidate.remove(key),
+            };
+            reset.push(key.clone());
+        }
+    }
+    let config = serde_json::from_value(serde_json::Value::Object(candidate))?;
+    // Keep the original before any save replaces the unreadable values.
+    let backup = path.with_extension("json.unreadable");
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&backup)
+    {
+        Ok(file) => {
+            let mut file = file;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if fs::read(&backup)? != bytes {
+                bail!(
+                    "{} already holds an older unreadable copy",
+                    backup.display()
+                )
+            }
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(LoadedConfig {
+        config,
+        saved,
+        reset,
+    })
+}
+
+fn save_config(
+    path: &Path,
+    config: &UserConfig,
+    saved: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
     // Older builds reject the whole file without this key. Keep it on disk
     // for downgrades, outside the preferences we read or let users change.
     #[derive(serde::Serialize)]
@@ -1791,15 +1920,25 @@ fn save_config(path: &Path, config: &UserConfig) -> Result<()> {
         config: &'a UserConfig,
         automatic_delivery: bool,
     }
-    let saved = SavedConfig {
+    let saved_config = SavedConfig {
         config,
         automatic_delivery: true,
     };
+    let serde_json::Value::Object(mut output) = serde_json::to_value(&saved_config)? else {
+        bail!("settings are not a JSON object")
+    };
+    // shortcut: only top-level unknown keys survive; nested ones in known
+    // sections are dropped. Upgrade if a newer build adds nested settings.
+    for (key, value) in saved {
+        if !output.contains_key(key) {
+            output.insert(key.clone(), value.clone());
+        }
+    }
     fs::create_dir_all(path.parent().context("config path has no parent")?)?;
     let temporary = path.with_extension("json.tmp");
-    fs::write(&temporary, serde_json::to_vec_pretty(&saved)?)?;
-    fs::rename(temporary, path)?;
-    Ok(())
+    let mut file = fs::File::create(&temporary)?;
+    file.write_all(&serde_json::to_vec_pretty(&output)?)?;
+    crate::history::replace_file(file, &temporary, path)
 }
 
 fn save_snippet(recording: &mumbl_audio::Recording, id: u64) -> Result<PathBuf> {
