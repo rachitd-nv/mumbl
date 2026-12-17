@@ -284,6 +284,20 @@ impl Shared {
         self.repaint();
     }
 
+    pub(crate) fn cue(&self, cue: crate::cues::Cue) {
+        let (on, theme, volume) = {
+            let config = lock(&self.config);
+            (
+                config.sound_effects,
+                config.sound_theme,
+                config.sound_effect_volume,
+            )
+        };
+        if on {
+            crate::cues::play(cue, theme, volume);
+        }
+    }
+
     pub(crate) fn start_recording(self: &Arc<Self>) -> Result<()> {
         self.start_recording_with_id().map(|_| ())
     }
@@ -298,7 +312,8 @@ impl Shared {
         let _session = lock(&self.session_gate);
         let focus = mumbl_platform::focused_window();
         // A rejected start must not change the target of an in-flight result.
-        let id = lock(&self.machine).start()?;
+        let started = lock(&self.machine).start();
+        let id = started.inspect_err(|_| self.cue(crate::cues::Cue::Error))?;
         if let Some(app) = focus.as_ref().and_then(|f| f.app_name.clone()) {
             *lock(&self.last_app) = Some(app);
         }
@@ -330,11 +345,13 @@ impl Shared {
                 *lock(&self.recorder) = Some(recorder);
                 let kind = if raw { "Recording raw" } else { "Recording" };
                 self.set_status(format!("{kind} (session {id})…"));
+                self.cue(crate::cues::Cue::Start);
                 Ok(id)
             }
             Err(error) => {
                 *lock(&self.focus_target) = None;
                 let _ = lock(&self.machine).fail(id);
+                self.cue(crate::cues::Cue::Error);
                 Err(error)
             }
         }
@@ -485,7 +502,10 @@ impl Shared {
         thread::spawn(move || {
             // No duration check here: the overlay's auto-stop fires at the cap, so
             // the stopped length is always slightly over it (issue #7).
-            let result = shared.finish_recording(id, recorder.stop(), pump);
+            let recording = recorder.stop();
+            // After capture ends, so the tone is not in the take.
+            shared.cue(crate::cues::Cue::Stop);
+            let result = shared.finish_recording(id, recording, pump);
             if let Err(error) = result {
                 let current = lock(&shared.machine).id();
                 if current != id {
@@ -498,7 +518,10 @@ impl Shared {
                     let _ = lock(&shared.machine).discard(id);
                     shared.set_status("Nothing to transcribe; no text was inserted.");
                 } else {
-                    let _ = lock(&shared.machine).fail(id);
+                    // A cancel that won the race already played its own cue.
+                    if lock(&shared.machine).fail(id).is_ok() {
+                        shared.cue(crate::cues::Cue::Error);
+                    }
                     shared.set_error(format!("{error:#}"));
                     shared.set_status("Dictation failed; no text was inserted.");
                 }
@@ -762,6 +785,7 @@ impl Shared {
             active.then_some(id)
         };
         if let Some(id) = cancelled_id {
+            self.cue(crate::cues::Cue::Cancel);
             let mut snippet = lock(&self.last_snippet);
             if snippet
                 .as_ref()

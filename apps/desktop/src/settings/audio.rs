@@ -61,6 +61,9 @@ impl MumblApp {
             }
         });
         ui.add_space(24.);
+        section(ui, "Sound cues");
+        group(ui, |ui| self.sound_cues(ui));
+        ui.add_space(24.);
         section(ui, "Silence detection");
         group(ui, |ui| {
             let (value, detail, color) = match self.settings_cache.models().vad {
@@ -112,6 +115,67 @@ impl MumblApp {
                 self.audio_snippet_controls(ui);
             });
             ui.add_space(12.);
+        });
+    }
+
+    fn sound_cues(&mut self, ui: &mut egui::Ui) {
+        use crate::cues::Cue;
+        let (mut on, mut volume, mut theme) = {
+            let config = lock(&self.shared.config);
+            (
+                config.sound_effects,
+                config.sound_effect_volume.clamp(0., 1.),
+                config.sound_theme,
+            )
+        };
+        if switch_row(
+            ui,
+            "Play sound cues",
+            "Short tones when recording starts, stops, is cancelled or fails. Needs paplay.",
+            &mut on,
+        ) && self.edit_config(|c| c.sound_effects = on)
+            && on
+        {
+            crate::cues::play(Cue::Start, theme, volume);
+        }
+        ui.add_enabled_ui(on, |ui| {
+            rule(ui);
+            control_row(ui, "Sound", "", 120., |ui| {
+                let response = value_button(ui, "Sound", theme.label(), Icon::Down);
+                let before = theme;
+                dictation::picker(
+                    &response,
+                    150.,
+                    &mut theme,
+                    mumbl_core::SoundTheme::ALL.map(|t| (t, t.label())),
+                );
+                if theme != before && self.edit_config(|c| c.sound_theme = theme) {
+                    crate::cues::play(Cue::Start, theme, volume);
+                }
+            });
+            rule(ui);
+            control_row(ui, "Volume", "", 180., |ui| {
+                // Save and preview once the slider settles, not on every frame of a drag.
+                let draft = egui::Id::new("sound-volume-draft");
+                if let Some(value) = ui.data(|d| d.get_temp::<f32>(draft)) {
+                    volume = value;
+                }
+                let response = ui.add(
+                    egui::Slider::new(&mut volume, 0.0..=1.0)
+                        .show_value(false)
+                        .step_by(0.05)
+                        .trailing_fill(true)
+                        .handle_shape(egui::style::HandleShape::Circle),
+                );
+                if response.dragged() {
+                    ui.data_mut(|d| d.insert_temp(draft, volume));
+                } else if response.drag_stopped() || response.changed() {
+                    ui.data_mut(|d| d.remove::<f32>(draft));
+                    if self.edit_config(|c| c.sound_effect_volume = volume) {
+                        crate::cues::play(Cue::Start, theme, volume);
+                    }
+                }
+            });
         });
     }
 
