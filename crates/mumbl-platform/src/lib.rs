@@ -1030,6 +1030,7 @@ fn deliver(
                 // Long enough for a busy app to read the transcript it was pasted.
                 || thread::sleep(Duration::from_secs(1)),
                 // A newer X11 owner, even of the same text, is the user's copy.
+                // shortcut: Wayland has no owner time; a same-text copy there is overwritten.
                 |text| {
                     (copied_at.is_none() || x11_clipboard_time() == copied_at)
                         && clipboard_holds_text(text)

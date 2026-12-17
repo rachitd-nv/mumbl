@@ -637,11 +637,13 @@ impl Shared {
         }
         if self.automatic_paste_allowed() {
             let target = lock(&self.focus_target).take();
+            // The live setting: it may change while a take records.
+            let restore = !lock(&self.config).keep_on_clipboard;
             match mumbl_platform::deliver_text_to_checked(
                 &transcript.cleaned,
                 target.as_ref(),
                 is_current,
-                !config.keep_on_clipboard,
+                restore,
             )? {
                 mumbl_platform::DeliveryOutcome::Attempted => {
                     *lock(&self.last_delivery) = Some(Delivered {
