@@ -665,10 +665,17 @@ fn transform_highlighted(
     } else {
         // Copying and restoring focus can also take seconds. Check again
         // before the paste key, with the result already on the clipboard.
-        mumbl_platform::deliver_text_with_paste_check(&text, target.as_ref(), idle, || {
-            moved = selection_changed();
-            !moved
-        })?
+        let restore = !lock(&shared.config).keep_on_clipboard;
+        mumbl_platform::deliver_text_with_paste_check(
+            &text,
+            target.as_ref(),
+            idle,
+            || {
+                moved = selection_changed();
+                !moved
+            },
+            restore,
+        )?
     };
     match outcome {
         DeliveryOutcome::Attempted => {

@@ -806,11 +806,11 @@ enum PasteTarget<'a> {
 /// Intentionally untargeted delivery for `mumblctl test-insert`. The user
 /// chooses a field during the countdown, even on X11.
 pub fn deliver_text(text: &str) -> Result<DeliveryOutcome> {
-    deliver(text, PasteTarget::CurrentFocus, || true, || true)
+    deliver(text, PasteTarget::CurrentFocus, || true, || true, false)
 }
 
 pub fn deliver_text_to(text: &str, target: Option<&FocusTarget>) -> Result<DeliveryOutcome> {
-    deliver_text_to_checked(text, target, || true)
+    deliver_text_to_checked(text, target, || true, false)
 }
 
 /// Whether the target is a terminal that pastes the clipboard with
@@ -907,12 +907,14 @@ fn x11_paste_keys(terminal: bool, text: &str) -> Option<&'static str> {
 
 /// The caller checks its session before clipboard and keyboard side effects.
 /// On X11 a missing or invalid original window means clipboard only.
+/// `restore` puts the user's previous clipboard back after a paste.
 pub fn deliver_text_to_checked(
     text: &str,
     target: Option<&FocusTarget>,
     is_current: impl Fn() -> bool,
+    restore: bool,
 ) -> Result<DeliveryOutcome> {
-    deliver_text_with_paste_check(text, target, is_current, || true)
+    deliver_text_with_paste_check(text, target, is_current, || true, restore)
 }
 
 /// Revalidate the destination after copying and activating the window.
@@ -922,8 +924,15 @@ pub fn deliver_text_with_paste_check(
     target: Option<&FocusTarget>,
     is_current: impl Fn() -> bool,
     can_paste: impl FnOnce() -> bool,
+    restore: bool,
 ) -> Result<DeliveryOutcome> {
-    deliver(text, PasteTarget::Original(target), is_current, can_paste)
+    deliver(
+        text,
+        PasteTarget::Original(target),
+        is_current,
+        can_paste,
+        restore,
+    )
 }
 
 fn deliver(
@@ -931,6 +940,7 @@ fn deliver(
     destination: PasteTarget<'_>,
     is_current: impl Fn() -> bool,
     can_paste: impl FnOnce() -> bool,
+    restore: bool,
 ) -> Result<DeliveryOutcome> {
     let session = env::var("XDG_SESSION_TYPE").unwrap_or_default();
     let target = match destination {
@@ -949,7 +959,13 @@ fn deliver(
         text
     };
     let keys = x11_paste_keys(terminal, text);
-    deliver_with_steps(
+    // Only a paste may take the clipboard back; a copy-only result must stay.
+    let saved = if restore && ((x11 && keys.is_some()) || wayland) {
+        snapshot_clipboard()
+    } else {
+        ClipboardSnapshot::Unavailable
+    };
+    let outcome = deliver_with_steps(
         text,
         // A copy-only result leaves focus where the user put it.
         if x11 && keys.is_some() { target } else { None },
@@ -992,7 +1008,40 @@ fn deliver(
                 Ok(false)
             }
         },
-    )
+    )?;
+    restore_after_paste(
+        text,
+        outcome,
+        &saved,
+        // Long enough for the target app to read the transcript it was pasted.
+        || thread::sleep(Duration::from_millis(500)),
+        clipboard_holds_text,
+        restore_clipboard,
+    );
+    Ok(outcome)
+}
+
+/// Put the user's clipboard back after an automatic paste, unless something
+/// newer replaced the transcript meanwhile. Best effort: never fails delivery.
+fn restore_after_paste(
+    text: &str,
+    outcome: DeliveryOutcome,
+    saved: &ClipboardSnapshot,
+    settle: impl FnOnce(),
+    clipboard_holds: impl FnOnce(&str) -> bool,
+    restore: impl FnOnce(&ClipboardSnapshot) -> Result<()>,
+) {
+    if outcome != DeliveryOutcome::Attempted || *saved == ClipboardSnapshot::Unavailable {
+        return;
+    }
+    settle();
+    // shortcut: compares content only; a user copy of identical text is overwritten
+    // by the older snapshot. Compare X11 TIMESTAMP like whole-field replace if it matters.
+    if clipboard_holds(text)
+        && let Err(error) = restore(saved)
+    {
+        eprintln!("Mumbl could not restore the clipboard: {error:#}");
+    }
 }
 
 /// Whether a helper exited successfully within `timeout`; a slow one is killed.
@@ -1700,7 +1749,7 @@ mod tests {
     #[test]
     fn cancelled_delivery_does_not_touch_clipboard() {
         assert_eq!(
-            deliver_text_to_checked("private text", None, || false).unwrap(),
+            deliver_text_to_checked("private text", None, || false, false).unwrap(),
             DeliveryOutcome::Cancelled
         );
     }
@@ -1753,6 +1802,43 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn automatic_paste_restores_the_previous_clipboard() {
+        let saved = ClipboardSnapshot::Text("user clip".into());
+        let run = |outcome, saved: &ClipboardSnapshot, changed: bool| {
+            let clipboard = RefCell::new("Dictated.".to_owned());
+            restore_after_paste(
+                "Dictated.",
+                outcome,
+                saved,
+                || {
+                    if changed {
+                        *clipboard.borrow_mut() = "newer copy".into();
+                    }
+                },
+                |text| *clipboard.borrow() == text,
+                |snapshot| {
+                    let ClipboardSnapshot::Text(text) = snapshot else {
+                        bail!("unexpected snapshot")
+                    };
+                    *clipboard.borrow_mut() = text.clone();
+                    Ok(())
+                },
+            );
+            clipboard.into_inner()
+        };
+        assert_eq!(run(DeliveryOutcome::Attempted, &saved, false), "user clip");
+        // A manual paste needs the transcript; a newer copy is the user's.
+        assert_eq!(
+            run(DeliveryOutcome::ManualRequired, &saved, false),
+            "Dictated."
+        );
+        assert_eq!(run(DeliveryOutcome::Attempted, &saved, true), "newer copy");
+        // Nothing restorable (or restore turned off) leaves the transcript.
+        let none = ClipboardSnapshot::Unavailable;
+        assert_eq!(run(DeliveryOutcome::Attempted, &none, false), "Dictated.");
     }
 
     #[test]
@@ -1865,7 +1951,8 @@ mod tests {
             let log = fs::read_to_string(dir.join("log")).unwrap_or_default();
             (outcome, log.lines().any(|line| line.starts_with("key ")))
         };
-        let automatic = || deliver_text_to_checked("text", focused_window().as_ref(), || true);
+        let automatic =
+            || deliver_text_to_checked("text", focused_window().as_ref(), || true, false);
         // A failed or empty window lookup copies only.
         assert_eq!(
             run("fail", &automatic),

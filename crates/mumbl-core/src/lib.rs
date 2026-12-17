@@ -168,6 +168,10 @@ pub struct UserConfig {
     pub dictation_signature: String,
     #[serde(default)]
     pub indicator_position: IndicatorPosition,
+    /// Leave dictated text on the clipboard after an automatic paste instead
+    /// of restoring what the user had copied.
+    #[serde(default)]
+    pub keep_on_clipboard: bool,
 }
 
 fn default_true() -> bool {
@@ -194,6 +198,7 @@ impl Default for UserConfig {
             tap_to_toggle: false,
             dictation_signature: String::new(),
             indicator_position: IndicatorPosition::Bottom,
+            keep_on_clipboard: false,
         }
     }
 }
@@ -879,6 +884,7 @@ mod tests {
         assert!(config.language.is_none() && !config.screen_context);
         assert!(!config.keep_history);
         assert_eq!(config.indicator_position, IndicatorPosition::Bottom);
+        assert!(!config.keep_on_clipboard);
         let opted_in: UserConfig = serde_json::from_str(
             r#"{"microphone":null,"model":"base.en","automatic_delivery":true,"keep_history":true}"#,
         )

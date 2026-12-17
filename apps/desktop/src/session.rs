@@ -641,6 +641,7 @@ impl Shared {
                 &transcript.cleaned,
                 target.as_ref(),
                 is_current,
+                !config.keep_on_clipboard,
             )? {
                 mumbl_platform::DeliveryOutcome::Attempted => {
                     *lock(&self.last_delivery) = Some(Delivered {
@@ -888,7 +889,8 @@ impl Shared {
             bail!("Dictation started or History was cleared.");
         }
         let outcome = if self.automatic_paste_allowed() {
-            mumbl_platform::deliver_text_to_checked(&text, target.as_ref(), idle)?
+            let restore = !lock(&self.config).keep_on_clipboard;
+            mumbl_platform::deliver_text_to_checked(&text, target.as_ref(), idle, restore)?
         } else {
             mumbl_platform::copy_text(&text)?;
             mumbl_platform::DeliveryOutcome::ManualRequired
