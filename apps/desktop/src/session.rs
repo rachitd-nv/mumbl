@@ -266,6 +266,12 @@ impl Shared {
     }
 
     pub(crate) fn start_recording_with_id(self: &Arc<Self>) -> Result<u64> {
+        self.start_take(false)
+    }
+
+    /// `raw` skips cleanup, phrase replacements, Transforms and the signature
+    /// for this take only.
+    pub(crate) fn start_take(self: &Arc<Self>, raw: bool) -> Result<u64> {
         let _session = lock(&self.session_gate);
         let focus = mumbl_platform::focused_window();
         // A rejected start must not change the target of an in-flight result.
@@ -274,7 +280,10 @@ impl Shared {
             *lock(&self.last_app) = Some(app);
         }
         *lock(&self.focus_target) = focus;
-        let config = lock(&self.config).clone();
+        let mut config = lock(&self.config).clone();
+        if raw {
+            config = config.raw();
+        }
         match Recorder::start_with(
             config.microphone.as_deref(),
             SegmenterConfig::streaming(config.streaming),
@@ -296,7 +305,8 @@ impl Shared {
                     .context("start chunk transcription")?;
                 *lock(&self.pump) = Some(pump);
                 *lock(&self.recorder) = Some(recorder);
-                self.set_status(format!("Recording (session {id})…"));
+                let kind = if raw { "Recording raw" } else { "Recording" };
+                self.set_status(format!("{kind} (session {id})…"));
                 Ok(id)
             }
             Err(error) => {
@@ -915,12 +925,12 @@ impl Shared {
         Ok(())
     }
 
-    pub(crate) fn toggle(self: &Arc<Self>) -> Result<()> {
+    pub(crate) fn toggle(self: &Arc<Self>, raw: bool) -> Result<()> {
         let phase = lock(&self.machine).phase();
         if phase == SessionPhase::Recording {
             self.stop_recording()
         } else {
-            self.start_recording()
+            self.start_take(raw).map(|_| ())
         }
     }
 

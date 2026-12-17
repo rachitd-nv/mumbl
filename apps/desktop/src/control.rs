@@ -54,8 +54,10 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
     };
     let mut message = None;
     let result = match command {
-        ControlCommand::Toggle => shared.toggle(),
+        ControlCommand::Toggle => shared.toggle(false),
+        ControlCommand::ToggleRaw => shared.toggle(true),
         ControlCommand::Start => shared.start_recording(),
+        ControlCommand::StartRaw => shared.start_take(true).map(|_| ()),
         ControlCommand::Stop => shared.stop_recording(),
         ControlCommand::Cancel => {
             shared.cancel();

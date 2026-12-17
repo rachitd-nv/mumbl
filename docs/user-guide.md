@@ -234,6 +234,10 @@ Add a second shortcut running `/usr/bin/mumblctl transform` to transform the
 highlighted text. Choose key combinations that are not already assigned. Mumbl
 must be running.
 
+## Raw dictation
+
+`mumblctl toggle --raw` and `mumblctl start --raw` record one take that skips text cleanup, phrase replacements, auto-applied Transforms, voice prompts and the dictation signature. You get the words as the speech model heard them, which helps for code, commands and names that cleanup would change. The speech model, language and vocabulary still apply, and the take is delivered and kept in **History** as usual. Bind either command to its own shortcut, for example a second GNOME or KDE custom shortcut beside `mumblctl toggle`. `mumblctl stop` ends a raw take like any other.
+
 ## Automatic paste
 
 Mumbl copies each completed dictation and sends a paste shortcut where supported. This also applies if you turned off automatic paste in an earlier version. Applications rarely confirm receipt, so check the target field. If the text is missing, copy it from **History** and paste it manually.
