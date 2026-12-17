@@ -1,5 +1,6 @@
 mod text;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::time::Instant;
 pub use text::{
     TextCleanupOptions, clean_text, clean_text_after, clean_text_after_with_clipboard,
@@ -36,7 +37,7 @@ pub struct Transcript {
     pub cleaned: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Replacement {
     pub from: String,
     pub to: String,
@@ -63,6 +64,26 @@ impl IndicatorPosition {
             Self::Top => "Top",
         }
     }
+}
+
+/// A vocabulary term, spelled as it should appear, and misheard spellings
+/// that are replaced with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VocabularyEntry {
+    pub term: String,
+    pub sounds_like: Vec<String>,
+}
+
+/// Lines such as `NeMo = nemo, neemo`, for display.
+pub fn vocabulary_text(vocabulary: &[VocabularyEntry]) -> String {
+    vocabulary
+        .iter()
+        .map(|v| match v.sounds_like.as_slice() {
+            [] => v.term.clone(),
+            aliases => format!("{} = {}", v.term, aliases.join(", ")),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// How dictated text is finished for a particular application.
@@ -139,6 +160,10 @@ pub struct UserConfig {
     /// Names and terms to bias recognition toward, spelled as they should appear.
     #[serde(default)]
     pub vocabulary: Vec<String>,
+    /// Misheard spellings of vocabulary terms, keyed by the term. Kept apart
+    /// from `vocabulary` so older builds still load the file.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vocabulary_sounds_like: BTreeMap<String, Vec<String>>,
     /// Recognition language code; `None` detects it. English-only models ignore it.
     #[serde(default)]
     pub language: Option<String>,
@@ -171,6 +196,10 @@ pub struct UserConfig {
     /// Set only by [`UserConfig::raw`] for one take; never saved.
     #[serde(skip)]
     pub raw_take: bool,
+    /// Leave dictated text on the clipboard after an automatic paste instead
+    /// of restoring what the user had copied.
+    #[serde(default)]
+    pub keep_on_clipboard: bool,
 }
 
 fn default_true() -> bool {
@@ -194,6 +223,72 @@ impl UserConfig {
         self.raw_take = true;
         self
     }
+
+    /// The vocabulary with each term's misheard spellings.
+    pub fn vocabulary_entries(&self) -> Vec<VocabularyEntry> {
+        self.vocabulary
+            .iter()
+            .map(|term| VocabularyEntry {
+                term: term.clone(),
+                sounds_like: self
+                    .vocabulary_sounds_like
+                    .get(term)
+                    .cloned()
+                    .unwrap_or_default(),
+            })
+            .collect()
+    }
+
+    /// One whole-word replacement per misheard spelling, in vocabulary order.
+    /// shortcut: each runs on the previous one's output, like phrase
+    /// replacements, so "Claude = cloud" also hits a "Cloud Run" written by an
+    /// earlier spelling; switch to one longest-match pass if users report it.
+    pub fn sounds_like_replacements(&self) -> Vec<Replacement> {
+        self.vocabulary_entries()
+            .into_iter()
+            .flat_map(|v| {
+                v.sounds_like.into_iter().map(move |from| Replacement {
+                    from,
+                    to: v.term.clone(),
+                    whole_word: true,
+                })
+            })
+            .collect()
+    }
+
+    /// Adds `term`, or merges `sounds_like` into the term already spelled
+    /// that way, ignoring case and duplicates. True when the term is new.
+    pub fn add_vocabulary(&mut self, term: &str, sounds_like: &[String]) -> bool {
+        let same = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
+        let term = term.trim();
+        let existing = self.vocabulary.iter().find(|v| same(v, term)).cloned();
+        let added = existing.is_none();
+        let term = existing.unwrap_or_else(|| {
+            self.vocabulary.push(term.to_owned());
+            term.to_owned()
+        });
+        for alias in sounds_like
+            .iter()
+            .map(|a| a.trim())
+            .filter(|a| !a.is_empty())
+        {
+            let aliases = self.vocabulary_sounds_like.entry(term.clone()).or_default();
+            if !aliases.iter().any(|s| same(s, alias)) {
+                aliases.push(alias.to_owned());
+            }
+        }
+        added
+    }
+
+    /// Removes `term` and its spellings, ignoring case; false when absent.
+    pub fn remove_vocabulary(&mut self, term: &str) -> bool {
+        let term = term.trim().to_lowercase();
+        let before = self.vocabulary.len();
+        self.vocabulary.retain(|v| v.to_lowercase() != term);
+        self.vocabulary_sounds_like
+            .retain(|v, _| v.to_lowercase() != term);
+        self.vocabulary.len() != before
+    }
 }
 
 impl Default for UserConfig {
@@ -206,6 +301,7 @@ impl Default for UserConfig {
             save_audio_snippets: false,
             replacements: Vec::new(),
             vocabulary: Vec::new(),
+            vocabulary_sounds_like: BTreeMap::new(),
             language: None,
             app_profiles: Vec::new(),
             screen_context: false,
@@ -217,6 +313,7 @@ impl Default for UserConfig {
             dictation_signature: String::new(),
             indicator_position: IndicatorPosition::Bottom,
             raw_take: false,
+            keep_on_clipboard: false,
         }
     }
 }
@@ -517,6 +614,17 @@ pub enum ControlCommand {
     TransformSelection,
     /// Run the focused app's full output pipeline on the entire focused text field.
     TransformField,
+    /// List the vocabulary, one entry per line.
+    VocabularyList,
+    /// Add a term, or merge misheard spellings into the existing one.
+    VocabularyAdd {
+        term: String,
+        #[serde(default)]
+        sounds_like: Vec<String>,
+    },
+    VocabularyRemove {
+        term: String,
+    },
 }
 
 /// An inline spoken voice prompt extracted from a dictation.
@@ -944,12 +1052,92 @@ mod tests {
         assert!(config.language.is_none() && !config.screen_context);
         assert!(!config.keep_history);
         assert_eq!(config.indicator_position, IndicatorPosition::Bottom);
+        assert!(!config.keep_on_clipboard);
         let opted_in: UserConfig = serde_json::from_str(
             r#"{"microphone":null,"model":"base.en","automatic_delivery":true,"keep_history":true}"#,
         )
         .unwrap();
         assert!(opted_in.keep_history);
     }
+    fn entry(term: &str, sounds_like: &[&str]) -> VocabularyEntry {
+        VocabularyEntry {
+            term: term.into(),
+            sounds_like: sounds_like.iter().map(|&s| s.into()).collect(),
+        }
+    }
+
+    #[test]
+    fn vocabulary_spellings_load_and_stay_out_of_older_fields() {
+        let mut config: UserConfig = serde_json::from_str(
+            r#"{"microphone":null,"model":"base.en","vocabulary":["Kubernetes","NeMo"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.vocabulary_entries(),
+            [entry("Kubernetes", &[]), entry("NeMo", &[])]
+        );
+        let saved = serde_json::to_value(&config).unwrap();
+        assert!(saved.get("vocabulary_sounds_like").is_none());
+        config.add_vocabulary("nemo", &["neemo".into()]);
+        let saved = serde_json::to_value(&config).unwrap();
+        // Older builds read `vocabulary` as plain strings.
+        assert_eq!(
+            saved["vocabulary"],
+            serde_json::json!(["Kubernetes", "NeMo"])
+        );
+        assert_eq!(
+            saved["vocabulary_sounds_like"],
+            serde_json::json!({"NeMo": ["neemo"]})
+        );
+        let loaded: UserConfig = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded.vocabulary_entries(), config.vocabulary_entries());
+    }
+
+    #[test]
+    fn sounds_like_spellings_become_the_term_after_phrase_replacements() {
+        let mut config = UserConfig::default();
+        config.add_vocabulary("NeMo", &["nemo".into(), "knee mo".into()]);
+        config.add_vocabulary("Mumbl", &["mumble".into()]);
+        config.add_vocabulary("OpenAPI", &["open api".into()]);
+        config.replacements.push(Replacement {
+            from: "mumble app".into(),
+            to: "Mumbl".into(),
+            whole_word: true,
+        });
+        let options = TextCleanupOptions {
+            sounds_like: config.sounds_like_replacements(),
+            ..Default::default()
+        };
+        let clean = |text| clean_text_with_options(text, &config.replacements, &options);
+        assert_eq!(
+            clean("nemo and Knee Mo train nemotron"),
+            "NeMo and NeMo train nemotron."
+        );
+        // The phrase replacement runs first, so it still sees "mumble".
+        assert_eq!(
+            clean("open the mumble app in mumble"),
+            "Open the Mumbl in Mumbl."
+        );
+        // Spellings leave the built-in casing of "API" alone.
+        assert_eq!(clean("the api of open api"), "The API of OpenAPI.");
+    }
+
+    #[test]
+    fn adding_vocabulary_merges_spellings_without_duplicates() {
+        let mut config = UserConfig::default();
+        assert!(config.add_vocabulary(" NeMo ", &["nemo".into()]));
+        assert!(!config.add_vocabulary("nemo", &["NEMO".into(), " neemo ".into(), "".into()]));
+        assert_eq!(
+            config.vocabulary_entries(),
+            [entry("NeMo", &["nemo", "neemo"])]
+        );
+        config.add_vocabulary("Vim", &[]);
+        assert!(config.remove_vocabulary("NEMO"));
+        assert!(!config.remove_vocabulary("NeMo"));
+        assert!(config.vocabulary_sounds_like.is_empty());
+        assert_eq!(config.vocabulary, ["Vim"]);
+    }
+
     #[test]
     fn long_takes_and_indicator_position_round_trip() {
         assert_eq!(MAX_RECORDING_SECONDS, 1800);
