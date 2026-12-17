@@ -47,13 +47,35 @@ fn main() -> Result<()> {
         Some("paste-last") => send(ControlCommand::PasteLast)?,
         Some("transform") => send(ControlCommand::TransformSelection)?,
         Some("transform-field") => send(ControlCommand::TransformField)?,
+        Some("vocabulary") => send(vocabulary_command(&args[2..])?)?,
         _ => {
             println!(
-                "mumblctl <doctor [--json]|install-model [NAME|parakeet|silero-vad]|bind-gnome|test-insert TEXT|toggle|start|stop|cancel|show|setup|status|copy-last|paste-last|transform|transform-field>"
+                "mumblctl <doctor [--json]|install-model [NAME|parakeet|silero-vad]|bind-gnome|test-insert TEXT|toggle|start|stop|cancel|show|setup|status|copy-last|paste-last|transform|transform-field|vocabulary list|vocabulary add TERM [--sounds-like A,B]|vocabulary remove TERM>"
             );
         }
     }
     Ok(())
+}
+
+fn vocabulary_command(args: &[String]) -> Result<ControlCommand> {
+    const USAGE: &str =
+        "usage: mumblctl vocabulary list | add TERM [--sounds-like A,B] | remove TERM";
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    Ok(match args.as_slice() {
+        ["list"] => ControlCommand::VocabularyList,
+        ["add", term] => ControlCommand::VocabularyAdd {
+            term: (*term).to_owned(),
+            sounds_like: Vec::new(),
+        },
+        ["add", term, "--sounds-like", aliases] => ControlCommand::VocabularyAdd {
+            term: (*term).to_owned(),
+            sounds_like: aliases.split(',').map(|a| a.trim().to_owned()).collect(),
+        },
+        ["remove", term] => ControlCommand::VocabularyRemove {
+            term: (*term).to_owned(),
+        },
+        _ => bail!(USAGE),
+    })
 }
 
 fn send(command: ControlCommand) -> Result<()> {
@@ -123,7 +145,10 @@ fn exchange(socket: &Path, command: &ControlCommand) -> Result<ControlResponse> 
 }
 
 fn print_response(response: ControlResponse) -> Result<()> {
-    println!("{}", response.message);
+    // An empty vocabulary lists nothing.
+    if !response.message.is_empty() {
+        println!("{}", response.message);
+    }
     if !response.ok {
         bail!("command failed")
     }
@@ -406,6 +431,28 @@ mod tests {
         server.join().unwrap();
         assert!(format!("{error:#}").contains("restart it"), "{error:#}");
         assert!(!format!("{error:#}").contains("not running"), "{error:#}");
+    }
+
+    #[test]
+    fn parses_vocabulary_subcommands() {
+        let parse = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|&a| a.into()).collect();
+            vocabulary_command(&args).map(|c| serde_json::to_string(&c).unwrap())
+        };
+        assert_eq!(
+            parse(&["list"]).unwrap(),
+            r#"{"command":"vocabulary_list"}"#
+        );
+        assert_eq!(
+            parse(&["add", "NeMo", "--sounds-like", "nemo, neemo"]).unwrap(),
+            r#"{"command":"vocabulary_add","term":"NeMo","sounds_like":["nemo","neemo"]}"#
+        );
+        assert_eq!(
+            parse(&["remove", "NeMo"]).unwrap(),
+            r#"{"command":"vocabulary_remove","term":"NeMo"}"#
+        );
+        assert!(parse(&["add"]).is_err());
+        assert!(parse(&["add", "NeMo", "--sounds-like"]).is_err());
     }
 
     #[test]

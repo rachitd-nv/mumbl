@@ -161,7 +161,11 @@ impl Shared {
         )
     }
 
-    fn from_files(config_path: PathBuf, history_path: PathBuf, snippet: Option<PathBuf>) -> Self {
+    pub(crate) fn from_files(
+        config_path: PathBuf,
+        history_path: PathBuf,
+        snippet: Option<PathBuf>,
+    ) -> Self {
         let (mut config, failure) = match load_config(&config_path) {
             Ok(config) => (config, None),
             Err(error) => (
@@ -532,6 +536,7 @@ impl Shared {
         let style = mumbl_core::style_for(&config.app_profiles, app.as_deref());
         let mut cleanup_options = style.options(&config.text_cleanup);
         cleanup_options.vocabulary = config.vocabulary.clone();
+        cleanup_options.sounds_like = config.sounds_like_replacements();
         // Require clipboard-splice permission at recording start, before the
         // read, AND after the read completes so revocation mid-read takes effect.
         let mut splice_allowed = cleanup_options.english
@@ -638,10 +643,13 @@ impl Shared {
         }
         if self.automatic_paste_allowed() {
             let target = lock(&self.focus_target).take();
+            // The live setting: it may change while a take records.
+            let restore = !lock(&self.config).keep_on_clipboard;
             match mumbl_platform::deliver_text_to_checked(
                 &transcript.cleaned,
                 target.as_ref(),
                 is_current,
+                restore,
             )? {
                 mumbl_platform::DeliveryOutcome::Attempted => {
                     *lock(&self.last_delivery) = Some(Delivered {
@@ -889,7 +897,8 @@ impl Shared {
             bail!("Dictation started or History was cleared.");
         }
         let outcome = if self.automatic_paste_allowed() {
-            mumbl_platform::deliver_text_to_checked(&text, target.as_ref(), idle)?
+            let restore = !lock(&self.config).keep_on_clipboard;
+            mumbl_platform::deliver_text_to_checked(&text, target.as_ref(), idle, restore)?
         } else {
             mumbl_platform::copy_text(&text)?;
             mumbl_platform::DeliveryOutcome::ManualRequired
