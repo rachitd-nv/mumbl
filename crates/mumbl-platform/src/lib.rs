@@ -39,6 +39,9 @@ pub struct AudioSource {
     pub name: String,
     pub description: String,
     pub monitor: bool,
+    /// Muted, or its active port reports nothing plugged in (an empty jack).
+    #[serde(default)]
+    pub unusable: bool,
 }
 
 pub fn command_exists(name: &str) -> bool {
@@ -134,11 +137,25 @@ pub fn list_audio_sources() -> Vec<AudioSource> {
                     .and_then(|value| value.as_str())
                     == Some("monitor")
                     || name.ends_with(".monitor");
+                let active = source.get("active_port").and_then(|p| p.as_str());
+                let unusable = source
+                    .get("ports")
+                    .and_then(|ports| ports.as_array())
+                    .and_then(|ports| {
+                        ports.iter().find(|p| {
+                            active.is_some() && p.get("name").and_then(|n| n.as_str()) == active
+                        })
+                    })
+                    .and_then(|port| port.get("availability"))
+                    .and_then(|a| a.as_str())
+                    == Some("not available")
+                    || source.get("mute").and_then(|m| m.as_bool()) == Some(true);
                 Some(AudioSource {
                     id,
                     name,
                     description,
                     monitor,
+                    unusable,
                 })
             })
             .collect();
@@ -152,6 +169,7 @@ pub fn list_audio_sources() -> Vec<AudioSource> {
             let name = fields.next()?.to_string();
             Some(AudioSource {
                 monitor: name.ends_with(".monitor"),
+                unusable: false,
                 id,
                 description: name.clone(),
                 name,
@@ -180,10 +198,12 @@ pub fn non_bluetooth_default_source() -> Option<String> {
     pick_non_bluetooth_source(&list_audio_sources())
 }
 
-fn pick_non_bluetooth_source(sources: &[AudioSource]) -> Option<String> {
+/// The first sound-card input (built-in, USB or other wired) that is
+/// unmuted and plugged in. Virtual sources such as noise filters may record the headset.
+pub fn pick_non_bluetooth_source(sources: &[AudioSource]) -> Option<String> {
     sources
         .iter()
-        .find(|s| !s.monitor && !is_bluetooth_source(&s.name))
+        .find(|s| s.name.starts_with("alsa_input.") && !s.unusable)
         .map(|s| s.name.clone())
 }
 
@@ -1737,6 +1757,7 @@ mod tests {
             name: name.into(),
             description: String::new(),
             monitor,
+            unusable: false,
         };
         let headset = source("bluez_input.00:1B:66:AA:BB:CC.0", false);
         assert!(is_bluetooth_source(&headset.name));
@@ -1746,18 +1767,27 @@ mod tests {
         assert!(!is_bluetooth_source(
             "alsa_input.pci-0000_00_1f.3.analog-stereo"
         ));
+        let empty_jack = AudioSource {
+            unusable: true,
+            ..source("alsa_input.pci-0000_00_1f.3.analog-stereo", false)
+        };
         let sources = [
             headset.clone(),
             source("bluez_output.00_1B_66.1.monitor", true),
             source("alsa_output.pci-0000_00_1f.3.analog-stereo.monitor", true),
-            source("alsa_input.pci-0000_00_1f.3.analog-stereo", false),
+            source("rnnoise_source", false),
+            empty_jack,
+            source(
+                "alsa_input.usb-0c76_JOUNIVO_MICROPHONE-00.mono-fallback",
+                false,
+            ),
         ];
         assert_eq!(
             pick_non_bluetooth_source(&sources).as_deref(),
-            Some("alsa_input.pci-0000_00_1f.3.analog-stereo")
+            Some("alsa_input.usb-0c76_JOUNIVO_MICROPHONE-00.mono-fallback")
         );
-        // The headset is the only microphone: keep it.
-        assert_eq!(pick_non_bluetooth_source(&sources[..3]), None);
+        // The headset is the only working microphone: keep it.
+        assert_eq!(pick_non_bluetooth_source(&sources[..5]), None);
     }
 
     #[test]

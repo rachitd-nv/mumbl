@@ -756,7 +756,8 @@ impl MumblApp {
             if phase_busy(phase) {
                 ob.microphone = None;
             } else if ob.listen && ob.microphone.is_none() && ob.microphone_error.is_none() {
-                let source = lock(&self.shared.config).microphone.clone();
+                let config = lock(&self.shared.config).clone();
+                let source = self.shared.capture_source(&config);
                 match mumbl_audio::Recorder::start(source.as_deref()) {
                     Ok(recorder) => ob.microphone = Some(recorder),
                     Err(error) => ob.microphone_error = Some(format!("{error:#}")),

@@ -27,6 +27,7 @@ fn fixture(page: SettingsPage, device: &str) -> MumblApp {
         name: "mic".into(),
         description: device.into(),
         monitor: false,
+        unusable: false,
     }];
 
     let report = Some(mumbl_platform::CapabilityReport {
@@ -50,6 +51,7 @@ fn fixture(page: SettingsPage, device: &str) -> MumblApp {
     let desktop = feedback::Desktop {
         report,
         default_source: Some("mic".into()),
+        bluetooth_fallback: None,
         snippets: "/home/demo/.local/share/mumbl/snippets".into(),
     };
     let models = feedback::Models {
@@ -406,6 +408,7 @@ fn render_settings() {
             id: "2".into(),
             description: LONG_DEVICE.replace("Input 2", "Input 1"),
             monitor: false,
+            unusable: false,
         });
     let (ctx, mut rendered) = render_frame(&mut app, DEFAULT, SessionPhase::Idle);
     let pos = label(&rendered, "System default").center();
@@ -1188,6 +1191,7 @@ fn arrow_keys_stay_in_the_picker_and_end_reaches_the_last_language() {
             id: "2".into(),
             description: "Studio 2".into(),
             monitor: false,
+            unusable: false,
         });
     let (ctx, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
     click(&mut app, &ctx, label(&out, "System default").center());

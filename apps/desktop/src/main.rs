@@ -83,6 +83,13 @@ fn main() -> Result<()> {
             shared.set_context(cc.egui_ctx.clone());
             start_push_to_talk(shared.clone());
             shared.prewarm_worker();
+            let audio = shared.clone();
+            std::thread::spawn(move || {
+                loop {
+                    audio.refresh_bluetooth_fallback();
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                }
+            });
             Ok(Box::new(MumblApp::new(
                 shared,
                 InputShape::new(cc),
