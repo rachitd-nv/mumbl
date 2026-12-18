@@ -71,16 +71,20 @@ The installed app starts automatically when you sign in. Select **Quit Mumbl** i
 
 ## Finding settings
 
-- **Dictation** controls the shortcut, microphone, model, language and transcription timing. **System default** follows the desktop input. Choosing a device pins that microphone. Select the speech model to compare options. If the selected model fails to load, choose **Verify / repair**.
+- **Dictation** controls the shortcut, microphone, model, language and transcription timing. **System default** follows the desktop input, except that when the default is a Bluetooth headset and an unmuted built-in, USB or other sound-card microphone is plugged in, Mumbl records from that one instead, and the Microphone row says so. Virtual inputs such as noise filters are not used for this. Mumbl checks every few seconds, so right after you connect a headset one dictation may still use it, and right after you unplug the wired microphone one dictation may fail with a message that the microphone is unavailable. Opening a headset microphone switches most headsets to low-quality call audio for as long as you record, which you would hear in music and calls. Turn off **Settings → Audio → Avoid Bluetooth microphones** to record from the headset anyway, or choose it as a specific device. If the headset is the only microphone, Mumbl uses it. Choosing a device pins that microphone. Select the speech model to compare options. If the selected model fails to load, choose **Verify / repair**.
 - **Audio** shows silence detection and manages audio snippets. **Change microphone** returns to the input picker. **Compute** picks where speech recognition runs: **Automatic** uses an NVIDIA GPU when one is present and falls back to the CPU, **GPU** always uses the GPU worker, and **CPU** never touches the GPU. Changing it reloads the model. With **GPU** chosen and no usable GPU, dictation fails until you switch back; installs built without GPU support refuse **GPU**. The `MUMBL_ASR_BACKEND` environment variable (`auto`, `gpu`, `cuda`, `vulkan` or `cpu`), when set, overrides it. **Unload when idle** frees the memory (and GPU memory) the loaded model takes once Mumbl has not transcribed for 5, 15 or 30 minutes or an hour; it never unloads during a dictation or a transcription. The next dictation loads the model again while you speak, so a short one may take a few seconds longer. The default, **Never**, keeps the model loaded.
 - **Output** controls cleanup, spoken clipboard splice, vocabulary, screen context, app styles, dictation signature, whether pasted text stays on the clipboard, and phrase replacements.
 - **Transforms** discovers installed local Ollama models, configures the mode, timeout, inline voice prompt and instructions.
-- **History** lets you search, compare raw vs. final diffs, copy or copy rewritten transcripts, and clear or keep them after quitting.
+- **History** lets you search, compare raw vs. final diffs, copy or copy rewritten transcripts, delete one transcript or clear them all, and keep them after quitting.
 - **Diagnostics** shows desktop capabilities, storage paths and helper commands. Select **Refresh** after reconnecting a microphone. **Copy diagnostics** includes the build and local paths. Review it before sharing.
 
 ### Transcript history
 
 History starts in **Session only** mode. **Keep transcripts after quitting** saves up to 500 recent transcripts locally. Mumbl checks this preference at both the start and end of a recording. Enabling it leaves earlier session-only entries in memory until you quit or clear them.
+
+To remove a single transcript, click **⋯** beside it and choose **Delete transcript**. It is removed from History and from the saved file right away. Its audio snippet, if you save them, stays in the snippets folder. If it was the latest transcript, `mumblctl copy-last` and `paste-last` have nothing to paste until your next dictation, rather than falling back to an older one.
+
+Search matches the final text, the raw recognition output and the app name. Typing the start of a speech model name, such as `parakeet` or `base`, also finds transcripts made with that model (from this version on), and shows the model beside each match.
 
 Turning retention off clears History and deletes saved copies. Clearing History also removes the current session’s transcript from `mumblctl copy-last`. **Clear all…** covers every entry, even when you have filtered the list. Confirm within four seconds. If deletion fails, use **Clear all…** again after fixing the file permissions. Clearing History leaves audio snippets alone. Audio recording files are kept only when **Audio → Save audio snippets** is enabled.
 
@@ -298,6 +302,15 @@ mumblctl vocabulary remove NeMo
 ```
 
 Each spelling becomes a whole-word replacement that ignores case, so `nemo` and `Neemo` both become `NeMo`, while `nemotron` stays as it is. Spellings run after your phrase replacements, so a phrase replacement still sees what the speech model heard, and a spelling also applies to the text a phrase replacement wrote. Only the term itself is passed to the speech model. `add` merges new spellings into a term that is already listed, ignoring case. A term or spelling can't contain a comma. Settings lists the spellings under the vocabulary; removing a term there removes its spellings too. If you are editing the vocabulary in Settings when `mumblctl` changes it, the list you save in Settings replaces the change, as with any other setting. A spelling whose term contains a period can still produce stray text; see #142. Older Mumbl versions keep the terms but ignore the spellings.
+
+To move a vocabulary between machines or edit it in a spreadsheet, use CSV:
+
+```bash
+mumblctl vocabulary export > vocabulary.csv
+mumblctl vocabulary import vocabulary.csv
+```
+
+Each row holds a term followed by its spellings, for example `NeMo,nemo,neemo`, separated by commas, with no header row. Import merges rows into the vocabulary the way `add` does: a term already listed, in any case, gets the new spellings and is not listed twice. Blank rows, empty cells and quoted cells from a spreadsheet are fine; a row with an empty first cell is skipped. If any cell contains a comma, a line break or a control character such as a tab, nothing is imported. Export quotes a term that already contains a comma, such as one saved by an older version, so the file stays readable, but import refuses it.
 
 ## Try your rules
 

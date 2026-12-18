@@ -39,6 +39,9 @@ pub struct AudioSource {
     pub name: String,
     pub description: String,
     pub monitor: bool,
+    /// Muted, or its active port reports nothing plugged in (an empty jack).
+    #[serde(default)]
+    pub unusable: bool,
 }
 
 pub fn command_exists(name: &str) -> bool {
@@ -115,10 +118,35 @@ pub fn doctor() -> CapabilityReport {
 }
 
 pub fn list_audio_sources() -> Vec<AudioSource> {
-    if let Some(output) = pactl_output(&["-f", "json", "list", "sources"])
-        && let Ok(sources) = serde_json::from_str::<Vec<serde_json::Value>>(&output)
+    if let Some(sources) = pactl_output(&["-f", "json", "list", "sources"])
+        .and_then(|output| parse_sources_json(&output))
     {
-        return sources
+        return sources;
+    }
+    pactl_output(&["list", "short", "sources"])
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let id = fields.next()?.to_string();
+            let name = fields.next()?.to_string();
+            Some(AudioSource {
+                monitor: name.ends_with(".monitor"),
+                // Without JSON nothing says the mic works; never pick it automatically.
+                unusable: true,
+                id,
+                description: name.clone(),
+                name,
+            })
+        })
+        .collect()
+}
+
+/// Sources from `pactl -f json list sources`; `None` if it isn't that JSON.
+fn parse_sources_json(output: &str) -> Option<Vec<AudioSource>> {
+    let sources = serde_json::from_str::<Vec<serde_json::Value>>(output).ok()?;
+    Some(
+        sources
             .into_iter()
             .filter_map(|source| {
                 let id = source.get("index")?.to_string();
@@ -134,39 +162,64 @@ pub fn list_audio_sources() -> Vec<AudioSource> {
                     .and_then(|value| value.as_str())
                     == Some("monitor")
                     || name.ends_with(".monitor");
+                let active = source.get("active_port").and_then(|p| p.as_str());
+                let unusable = source
+                    .get("ports")
+                    .and_then(|ports| ports.as_array())
+                    .and_then(|ports| {
+                        ports.iter().find(|p| {
+                            active.is_some() && p.get("name").and_then(|n| n.as_str()) == active
+                        })
+                    })
+                    .and_then(|port| port.get("availability"))
+                    .and_then(|a| a.as_str())
+                    == Some("not available")
+                    || source.get("mute").and_then(|m| m.as_bool()) == Some(true);
                 Some(AudioSource {
                     id,
                     name,
                     description,
                     monitor,
+                    unusable,
                 })
             })
-            .collect();
-    }
-    pactl_output(&["list", "short", "sources"])
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split('\t');
-            let id = fields.next()?.to_string();
-            let name = fields.next()?.to_string();
-            Some(AudioSource {
-                monitor: name.ends_with(".monitor"),
-                id,
-                description: name.clone(),
-                name,
-            })
-        })
-        .collect()
+            .collect(),
+    )
 }
 
 pub fn default_audio_source_name() -> Option<String> {
     pactl_output(&["get-default-source"]).map(|name| name.trim().to_owned())
 }
 
+/// PipeWire names Bluetooth inputs `bluez_input.*`, PulseAudio `bluez_source.*`.
+pub fn is_bluetooth_source(name: &str) -> bool {
+    name.starts_with("bluez_input.") || name.starts_with("bluez_source.")
+}
+
+/// A wired or built-in microphone to record from instead of a Bluetooth
+/// system default, which would switch the headset to low-quality call audio.
+/// `None` keeps the system default.
+pub fn non_bluetooth_default_source() -> Option<String> {
+    let default = default_audio_source_name()?;
+    if !is_bluetooth_source(&default) {
+        return None;
+    }
+    pick_non_bluetooth_source(&list_audio_sources())
+}
+
+/// The first sound-card input (built-in, USB or other wired) that is
+/// unmuted and plugged in. Virtual sources such as noise filters may record the headset.
+pub fn pick_non_bluetooth_source(sources: &[AudioSource]) -> Option<String> {
+    sources
+        .iter()
+        .find(|s| s.name.starts_with("alsa_input.") && !s.monitor && !s.unusable)
+        .map(|s| s.name.clone())
+}
+
 fn pactl_output(args: &[&str]) -> Option<String> {
     let mut command = Command::new("pactl");
-    command.args(args);
+    // pactl translates values such as port availability; compare them in English.
+    command.args(args).env("LC_ALL", "C.UTF-8");
     // Multi-device JSON can exceed the text selection limit.
     bounded_output(command, Duration::from_secs(1), 4 * 1024 * 1024, true)
 }
@@ -1706,6 +1759,76 @@ mod tests {
         fs,
         os::unix::fs::PermissionsExt,
     };
+
+    #[test]
+    fn reads_mute_and_the_active_port_from_pactl_json() {
+        let sources = parse_sources_json(
+            r#"[{"index":1,"name":"alsa_input.pci.analog-stereo","description":"Built-in",
+                 "mute":false,"active_port":"analog-input-mic","properties":{},
+                 "ports":[{"name":"analog-input-internal","availability":"available"},
+                          {"name":"analog-input-mic","availability":"not available"}]},
+                {"index":2,"name":"alsa_input.usb-mic.mono-fallback","description":"USB",
+                 "mute":true,"active_port":"analog-input-mic","properties":{},
+                 "ports":[{"name":"analog-input-mic","availability":"availability unknown"}]},
+                {"index":3,"name":"alsa_input.usb-cam.mono-fallback","description":"Webcam",
+                 "mute":false,"active_port":"analog-input-mic","properties":{},
+                 "ports":[{"name":"analog-input-mic","availability":"availability unknown"}]},
+                {"index":4,"name":"alsa_output.hdmi.monitor","description":"Monitor",
+                 "mute":false,"active_port":null,"properties":{"device.class":"monitor"},
+                 "ports":[]}]"#,
+        )
+        .unwrap();
+        let flags: Vec<_> = sources.iter().map(|s| (s.unusable, s.monitor)).collect();
+        assert_eq!(
+            flags,
+            [(true, false), (true, false), (false, false), (false, true)]
+        );
+        assert_eq!(
+            pick_non_bluetooth_source(&sources).as_deref(),
+            Some("alsa_input.usb-cam.mono-fallback")
+        );
+        assert!(parse_sources_json("Failed to connect").is_none());
+    }
+
+    #[test]
+    fn a_bluetooth_default_falls_back_to_a_wired_microphone_only() {
+        let source = |name: &str, monitor| AudioSource {
+            id: String::new(),
+            name: name.into(),
+            description: String::new(),
+            monitor,
+            unusable: false,
+        };
+        let headset = source("bluez_input.00:1B:66:AA:BB:CC.0", false);
+        assert!(is_bluetooth_source(&headset.name));
+        assert!(is_bluetooth_source(
+            "bluez_source.00_1B_66.handsfree_head_unit"
+        ));
+        assert!(!is_bluetooth_source(
+            "alsa_input.pci-0000_00_1f.3.analog-stereo"
+        ));
+        let empty_jack = AudioSource {
+            unusable: true,
+            ..source("alsa_input.pci-0000_00_1f.3.analog-stereo", false)
+        };
+        let sources = [
+            headset.clone(),
+            source("bluez_output.00_1B_66.1.monitor", true),
+            source("alsa_output.pci-0000_00_1f.3.analog-stereo.monitor", true),
+            source("rnnoise_source", false),
+            empty_jack,
+            source(
+                "alsa_input.usb-0c76_JOUNIVO_MICROPHONE-00.mono-fallback",
+                false,
+            ),
+        ];
+        assert_eq!(
+            pick_non_bluetooth_source(&sources).as_deref(),
+            Some("alsa_input.usb-0c76_JOUNIVO_MICROPHONE-00.mono-fallback")
+        );
+        // The headset is the only working microphone: keep it.
+        assert_eq!(pick_non_bluetooth_source(&sources[..5]), None);
+    }
 
     #[test]
     fn parses_xrandr_monitor_geometry() {

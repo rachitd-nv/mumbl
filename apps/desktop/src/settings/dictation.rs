@@ -144,13 +144,22 @@ impl MumblApp {
     pub(super) fn microphone_row(&mut self, ui: &mut Ui) {
         let current = lock(&self.shared.config).microphone.clone();
         let mut next = current.clone();
+        let recording = self.shared.recording_source();
         let desktop = self.settings_cache.desktop();
+        let fallback = recording
+            .as_deref()
+            .filter(|_| current.is_none())
+            .and_then(|name| desktop.device(Some(name)));
         let detail = match (
             desktop.report.is_some(),
             desktop.device(current.as_deref()),
             &current,
         ) {
             (false, _, _) => "Checking input devices…".into(),
+            (_, Some(headset), None) if fallback.is_some() => format!(
+                "{} instead of {headset}, which is Bluetooth.",
+                fallback.unwrap_or_default()
+            ),
             (_, Some(device), _) => device.to_owned(),
             (_, None, Some(name)) => format!("{name} is unavailable"),
             (_, None, None) if desktop.sources().is_empty() => {

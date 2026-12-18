@@ -92,9 +92,12 @@ pub(crate) struct Shared {
     worker_generation: AtomicU64,
     /// When the resident worker last loaded or transcribed.
     worker_used: Mutex<Instant>,
+    /// A wired microphone to use while the system default is Bluetooth,
+    /// refreshed in the background so a take never waits on `pactl`.
+    bluetooth_fallback: Mutex<Option<String>>,
     /// Failed startup for the configured model, even after its error banner was dismissed.
     pub(crate) model_load_failed: AtomicBool,
-    config_load_failed: bool,
+    pub(crate) config_load_failed: bool,
     /// The settings file as loaded; keys this build doesn't know are written back.
     saved_config: serde_json::Map<String, serde_json::Value>,
     config_write: Mutex<()>,
@@ -123,6 +126,9 @@ pub(crate) struct Shared {
     /// Incremented whenever History is cleared so queued async History copies
     /// cannot publish cleared entries to the clipboard.
     pub(crate) history_clear_epoch: AtomicU64,
+    /// The latest entry is a take from this process that was not deleted.
+    /// Restored entries never count, so a fresh process has no copy-last.
+    last_take_available: AtomicBool,
     pub(crate) model_installing: AtomicBool,
     pub(crate) push_to_talk_ready: AtomicBool,
     /// A recording was started by holding the dash; the X11 input thread stops
@@ -231,6 +237,7 @@ impl Shared {
             worker: Mutex::new(None),
             worker_generation: AtomicU64::new(0),
             worker_used: Mutex::new(Instant::now()),
+            bluetooth_fallback: Mutex::new(None),
             model_load_failed: AtomicBool::new(false),
             config_load_failed: false,
             saved_config: serde_json::Map::new(),
@@ -251,6 +258,7 @@ impl Shared {
             history_path,
             history_revision: AtomicU64::new(0),
             history_clear_epoch: AtomicU64::new(0),
+            last_take_available: AtomicBool::new(false),
             model_installing: AtomicBool::new(false),
             push_to_talk_ready: AtomicBool::new(false),
             mouse_release_pending: AtomicBool::new(false),
@@ -330,7 +338,7 @@ impl Shared {
             config = config.raw();
         }
         match Recorder::start_with(
-            config.microphone.as_deref(),
+            self.capture_source(&config).as_deref(),
             SegmenterConfig::streaming(config.streaming),
         ) {
             Ok(mut recorder) => {
@@ -664,7 +672,12 @@ impl Shared {
                 }
                 Err(error) => {
                     if lock(&self.machine).id() == id {
-                        self.remember(&transcript, app, config.keep_history);
+                        self.remember(
+                            &transcript,
+                            app,
+                            Some(config.model.clone()),
+                            config.keep_history,
+                        );
                     }
                     return Err(error);
                 }
@@ -690,7 +703,12 @@ impl Shared {
                 }
                 Err(error) => {
                     if lock(&self.machine).id() == id {
-                        self.remember(&transcript, app, config.keep_history);
+                        self.remember(
+                            &transcript,
+                            app,
+                            Some(config.model.clone()),
+                            config.keep_history,
+                        );
                     }
                     return Err(error);
                 }
@@ -701,7 +719,12 @@ impl Shared {
             &config.dictation_signature,
             any_terminal || style == mumbl_core::AppStyle::Raw,
         );
-        self.remember(&transcript, app, config.keep_history);
+        self.remember(
+            &transcript,
+            app,
+            Some(config.model.clone()),
+            config.keep_history,
+        );
         self.set_status("Transcript ready");
         let _delivery = self.begin_delivery();
         let is_current = || lock(&self.machine).id() == id;
@@ -826,6 +849,7 @@ impl Shared {
         &self,
         transcript: &mumbl_core::Transcript,
         app: Option<String>,
+        model: Option<String>,
         keep_at_start: bool,
     ) {
         let mut history = lock(&self.history);
@@ -837,10 +861,12 @@ impl Shared {
             text: transcript.cleaned.clone(),
             raw: transcript.raw.trim().to_owned(),
             app,
+            model,
             memory_only: !keep_on_disk,
         };
         history.push(entry.clone());
         self.history_revision.fetch_add(1, Ordering::SeqCst);
+        self.last_take_available.store(true, Ordering::SeqCst);
         let trimmed = history.len() > crate::history::MAX_ENTRIES;
         if trimmed {
             let excess = history.len() - crate::history::MAX_ENTRIES;
@@ -856,6 +882,34 @@ impl Shared {
                 self.set_error(format!("save transcripts: {error:#}"));
             }
         }
+    }
+
+    /// Remove one entry from disk, then memory. Equal entries are interchangeable.
+    pub(crate) fn delete_history_entry(&self, entry: &crate::history::HistoryEntry) -> Result<()> {
+        let mut history = lock(&self.history);
+        let index = history
+            .iter()
+            .rposition(|e| e == entry)
+            .context("That transcript is no longer in History.")?;
+        if !entry.memory_only {
+            // Filter the file itself, not memory, which may hold less than the file if
+            // loading failed. Write first so a failure changes nothing and can be retried.
+            let mut saved = crate::history::read_from(&self.history_path)?;
+            if let Some(position) = saved.iter().rposition(|e| e == entry) {
+                saved.remove(position);
+                crate::history::rewrite_to(&self.history_path, &saved)?;
+            }
+        }
+        history.remove(index);
+        if index == history.len() {
+            // copy-last and paste-last must not fall back to an older entry.
+            self.last_take_available.store(false, Ordering::SeqCst);
+            *lock(&self.last_delivery) = None;
+        }
+        // Queued copies of the deleted text are dropped like after Clear all.
+        self.history_clear_epoch.fetch_add(1, Ordering::SeqCst);
+        self.history_revision.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 
     pub(crate) fn has_unretained_history(&self) -> bool {
@@ -922,7 +976,7 @@ impl Shared {
         let history = lock(&self.history);
         // Preserve the CLI contract: a fresh process has no last dictation,
         // even if it restored older entries for the History page.
-        if self.history_revision.load(Ordering::SeqCst) == 0 {
+        if !self.last_take_available.load(Ordering::SeqCst) {
             bail!("there is no transcript yet");
         }
         history
@@ -1040,6 +1094,27 @@ impl Shared {
         }
         *lock(&self.config) = next;
         Ok(())
+    }
+
+    /// The pinned microphone, or a wired one in place of a Bluetooth default.
+    pub(crate) fn capture_source(&self, config: &UserConfig) -> Option<String> {
+        config.microphone.clone().or_else(|| {
+            config
+                .avoid_bluetooth_microphone
+                .then(|| lock(&self.bluetooth_fallback).clone())
+                .flatten()
+        })
+    }
+
+    /// [`Self::capture_source`] for the saved settings, for display.
+    pub(crate) fn recording_source(&self) -> Option<String> {
+        self.capture_source(&lock(&self.config))
+    }
+
+    /// Kept current even with the setting off, so turning it on applies at once.
+    pub(crate) fn refresh_bluetooth_fallback(&self) {
+        let fallback = mumbl_platform::non_bluetooth_default_source();
+        *lock(&self.bluetooth_fallback) = fallback;
     }
 
     /// `announce: false` loads for a take in progress, which owns the status
@@ -1283,6 +1358,26 @@ mod tests {
         assert!(lock(&shared.status).starts_with("Model unloaded while idle"));
     }
 
+    #[test]
+    fn a_pinned_microphone_or_the_setting_decides_the_bluetooth_fallback() {
+        let shared = isolated_shared(tempfile::tempdir().unwrap().path().join("h.jsonl"));
+        let mut config = UserConfig::default();
+        assert_eq!(shared.capture_source(&config), None);
+        *lock(&shared.bluetooth_fallback) = Some("alsa_input.usb-mic".into());
+        assert_eq!(
+            shared.capture_source(&config).as_deref(),
+            Some("alsa_input.usb-mic")
+        );
+        config.avoid_bluetooth_microphone = false;
+        assert_eq!(shared.capture_source(&config), None);
+        config.microphone = Some("bluez_input.headset".into());
+        config.avoid_bluetooth_microphone = true;
+        assert_eq!(
+            shared.capture_source(&config).as_deref(),
+            Some("bluez_input.headset")
+        );
+    }
+
     fn transcript(id: u64) -> mumbl_core::Transcript {
         mumbl_core::Transcript {
             session_id: id,
@@ -1299,7 +1394,7 @@ mod tests {
         for cleaned in ["\n", " next sentence.", "\n- second item", "Heading\n\n"] {
             let mut result = transcript(1);
             result.cleaned = cleaned.into();
-            shared.remember(&result, None, true);
+            shared.remember(&result, None, None, true);
             assert_eq!(shared.last_text().unwrap(), cleaned);
         }
         let restarted = Shared::from_files(
@@ -1323,7 +1418,7 @@ mod tests {
             .finish(id, "test phrase".into(), &[], &Default::default())
             .unwrap();
         drop(machine);
-        shared.remember(&result, None, false);
+        shared.remember(&result, None, None, false);
         assert_eq!(shared.last_text().unwrap(), "Test phrase.");
         shared.clear_history(None).unwrap();
         assert!(
@@ -1339,7 +1434,7 @@ mod tests {
     fn transform_finishing_after_clear_becomes_the_new_copy_last_source() {
         let dir = tempfile::tempdir().unwrap();
         let shared = isolated_shared(dir.path().join("history.jsonl"));
-        shared.remember(&transcript(0), None, false);
+        shared.remember(&transcript(0), None, None, false);
         let mut machine = lock(&shared.machine);
         let id = machine.start().unwrap();
         machine.transition(id, SessionPhase::Finalizing).unwrap();
@@ -1353,7 +1448,7 @@ mod tests {
         assert!(shared.last_text().is_err());
         result.cleaned = "Transformed.".to_owned();
         lock(&shared.machine).finish_transform(id).unwrap();
-        shared.remember(&result, None, false);
+        shared.remember(&result, None, None, false);
         assert_eq!(shared.last_text().unwrap(), result.cleaned);
     }
 
@@ -1540,22 +1635,78 @@ mod tests {
     }
 
     #[test]
+    fn deleting_one_entry_updates_memory_disk_and_copy_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let shared = isolated_shared(path.clone());
+        lock(&shared.config).keep_history = true;
+        for id in 1..=3 {
+            shared.remember(&transcript(id), None, Some("tiny.en".into()), true);
+        }
+        // A session-only take sharing the newest entry's millisecond.
+        shared.remember(&transcript(4), None, None, false);
+        let history = || lock(&shared.history).clone();
+        let texts = |entries: &[crate::history::HistoryEntry]| {
+            entries.iter().map(|e| e.text.clone()).collect::<Vec<_>>()
+        };
+        let mut session_only = history()[3].clone();
+        session_only.at = history()[2].at;
+        lock(&shared.history)[3].at = session_only.at;
+
+        // Deleting a session-only entry leaves the saved file alone.
+        shared.delete_history_entry(&session_only).unwrap();
+        assert_eq!(texts(&history()), ["clean 1", "clean 2", "clean 3"]);
+        assert!(shared.last_text().is_err(), "copy-last must not fall back");
+
+        // A failed rewrite keeps the entry everywhere, so Delete can be retried.
+        let middle = history()[1].clone();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        let failed = shared.delete_history_entry(&middle);
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        // Root ignores directory permissions.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(failed.is_err());
+            assert_eq!(history().len(), 3);
+            assert_eq!(crate::history::load_from(&path), history());
+            shared.delete_history_entry(&middle).unwrap();
+        }
+        shared.remember(&transcript(5), None, None, true);
+        assert_eq!(texts(&history()), ["clean 1", "clean 3", "clean 5"]);
+        assert_eq!(crate::history::load_from(&path), history());
+        assert_eq!(history()[1].model.as_deref(), Some("tiny.en"));
+        assert_eq!(shared.last_text().unwrap(), "clean 5");
+        assert!(shared.delete_history_entry(&middle).is_err());
+
+        // Saved takes that failed to load into memory survive a delete.
+        let unloaded = crate::history::HistoryEntry {
+            text: "not in memory".into(),
+            ..history()[0].clone()
+        };
+        crate::history::append_to(&path, &unloaded).unwrap();
+        shared.delete_history_entry(&history()[0].clone()).unwrap();
+        assert_eq!(
+            texts(&crate::history::load_from(&path)),
+            ["clean 3", "clean 5", "not in memory"]
+        );
+    }
+
+    #[test]
     fn history_persists_only_when_enabled_at_start_and_completion() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history.jsonl");
         let shared = isolated_shared(path.clone());
 
-        shared.remember(&transcript(1), None, false);
+        shared.remember(&transcript(1), None, None, false);
         assert!(!path.exists());
         lock(&shared.config).keep_history = true;
-        shared.remember(&transcript(2), None, false);
+        shared.remember(&transcript(2), None, None, false);
         assert!(!path.exists());
-        shared.remember(&transcript(3), None, true);
+        shared.remember(&transcript(3), None, None, true);
         assert_eq!(crate::history::load_from(&path).len(), 1);
 
         lock(&shared.config).keep_history = false;
         shared.clear_history(None).unwrap();
-        shared.remember(&transcript(4), None, true);
+        shared.remember(&transcript(4), None, None, true);
         assert!(!path.exists());
         assert_eq!(lock(&shared.history).len(), 1);
     }
@@ -1569,12 +1720,12 @@ mod tests {
             let path = dir.path().join("history.jsonl");
             let shared = isolated_shared(path.clone());
             lock(&shared.config).keep_history = keep_at_completion;
-            shared.remember(&transcript(1), None, keep_at_start);
-            shared.remember(&transcript(2), None, keep_at_start);
+            shared.remember(&transcript(1), None, None, keep_at_start);
+            shared.remember(&transcript(2), None, None, keep_at_start);
 
             lock(&shared.config).keep_history = true;
             for id in 3..=MAX_ENTRIES as u64 + 1 {
-                shared.remember(&transcript(id), None, true);
+                shared.remember(&transcript(id), None, None, true);
             }
 
             let history = lock(&shared.history);
@@ -1605,7 +1756,7 @@ mod tests {
                 let barrier = barrier.clone();
                 thread::spawn(move || {
                     barrier.wait();
-                    shared.remember(&transcript(id), None, true);
+                    shared.remember(&transcript(id), None, None, true);
                 })
             };
             let clearer = {
