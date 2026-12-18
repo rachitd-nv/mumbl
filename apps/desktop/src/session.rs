@@ -321,6 +321,10 @@ impl Shared {
             *lock(&self.last_app) = Some(app);
         }
         *lock(&self.focus_target) = focus;
+        // Reload a model unloaded while idle during the recording, not after it.
+        if self.worker.try_lock().is_ok_and(|slot| slot.is_none()) {
+            self.prewarm_worker();
+        }
         let mut config = lock(&self.config).clone();
         if raw {
             config = config.raw();
@@ -1066,9 +1070,12 @@ impl Shared {
                     let backend = worker.backend().to_owned();
                     *slot = Some((model, worker));
                     *lock(&shared.worker_used) = Instant::now();
-                    shared.set_status(format!(
-                        "Ready for offline dictation ({backend} inference)."
-                    ));
+                    // A take that started the reload keeps its own status.
+                    if !phase_busy(lock(&shared.machine).phase()) {
+                        shared.set_status(format!(
+                            "Ready for offline dictation ({backend} inference)."
+                        ));
+                    }
                 }
                 Err(error) if std::env::var("MUMBL_ASR_BACKEND").is_ok() => {
                     shared.set_error(format!("Could not load {selected} with the backend MUMBL_ASR_BACKEND asks for. Change or unset it and restart Mumbl. {error:#}"));
@@ -1089,23 +1096,34 @@ impl Shared {
     /// Frees the resident worker once it has been idle for
     /// `unload_idle_minutes`. The next dictation loads it again.
     pub(crate) fn unload_idle_worker(&self) -> bool {
-        let Some(minutes) = lock(&self.config).unload_idle_minutes else {
+        let Some(minutes) = lock(&self.config).unload_idle_minutes.filter(|&m| m > 0) else {
             return false;
         };
         // A transcription or model load holds the slot; never wait for it.
         let Ok(mut slot) = self.worker.try_lock() else {
             return false;
         };
+        // Hold the machine so a take can't start between the check and the status.
+        let machine = lock(&self.machine);
         if slot.is_none()
-            || phase_busy(lock(&self.machine).phase())
+            || phase_busy(machine.phase())
             || lock(&self.worker_used).elapsed() < Duration::from_secs(u64::from(minutes) * 60)
         {
             return false;
         }
         let old = slot.take();
+        {
+            // Keep the last take's outcome; only replace the "Ready" line.
+            let mut status = lock(&self.status);
+            if status.starts_with("Ready for offline dictation") {
+                *status = "Model unloaded while idle. It loads again when you dictate.".into();
+            }
+        }
+        drop(machine);
         drop(slot);
+        // Stopping the worker waits for it to exit; do that unlocked.
         drop(old);
-        self.set_status("Model unloaded while idle. It loads again when you dictate.");
+        self.repaint();
         true
     }
 
@@ -1228,9 +1246,25 @@ mod tests {
         let slot = lock(&shared.worker);
         assert!(!shared.unload_idle_worker());
         drop(slot);
+        shared.set_status("Dictation failed; no text was inserted.");
         assert!(shared.unload_idle_worker());
         assert!(lock(&shared.worker).is_none());
         assert!(!shared.unload_idle_worker());
+        // The last take's outcome stays visible.
+        assert_eq!(
+            *lock(&shared.status),
+            "Dictation failed; no text was inserted."
+        );
+
+        *lock(&shared.worker) =
+            Some((model.clone(), WorkerClient::spawn(&worker, &model).unwrap()));
+        shared.set_status("Ready for offline dictation (cpu inference).");
+        // A hand-edited 0 means never, not "right away".
+        lock(&shared.config).unload_idle_minutes = Some(0);
+        assert!(!shared.unload_idle_worker());
+        lock(&shared.config).unload_idle_minutes = Some(15);
+        assert!(shared.unload_idle_worker());
+        assert!(lock(&shared.status).starts_with("Model unloaded while idle"));
     }
 
     fn transcript(id: u64) -> mumbl_core::Transcript {
