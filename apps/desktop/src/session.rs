@@ -1103,11 +1103,11 @@ impl Shared {
     /// Frees the resident worker once it has been idle for
     /// `unload_idle_minutes`. The next dictation loads it again.
     pub(crate) fn unload_idle_worker(&self) -> bool {
-        let Some(minutes) = lock(&self.config).unload_idle_minutes.filter(|&m| m > 0) else {
-            return false;
-        };
         // A transcription or model load holds the slot; never wait for it.
         let Ok(mut slot) = self.worker.try_lock() else {
+            return false;
+        };
+        let Some(minutes) = lock(&self.config).unload_idle_minutes.filter(|&m| m > 0) else {
             return false;
         };
         // Hold the machine so a take can't start between the check and the status.
