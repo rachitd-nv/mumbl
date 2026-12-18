@@ -322,8 +322,14 @@ impl Shared {
         if raw {
             config = config.raw();
         }
+        let source = config.microphone.clone().or_else(|| {
+            config
+                .avoid_bluetooth_microphone
+                .then(mumbl_platform::non_bluetooth_default_source)
+                .flatten()
+        });
         match Recorder::start_with(
-            config.microphone.as_deref(),
+            source.as_deref(),
             SegmenterConfig::streaming(config.streaming),
         ) {
             Ok(mut recorder) => {

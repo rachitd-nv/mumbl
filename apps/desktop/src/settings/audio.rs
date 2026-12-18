@@ -17,6 +17,16 @@ impl MumblApp {
                 }
             });
             rule(ui);
+            let mut avoid = lock(&self.shared.config).avoid_bluetooth_microphone;
+            if switch_row(
+                ui,
+                "Avoid Bluetooth microphones",
+                "With System default, record from a built-in or USB mic so headphones keep full sound.",
+                &mut avoid,
+            ) {
+                self.edit_config(|c| c.avoid_bluetooth_microphone = avoid);
+            }
+            rule(ui);
             control_row(ui, "Recognition timing", "", 166., |ui| {
                 if value_button(ui, "Recognition timing", "Open Dictation", Icon::Chevron).clicked()
                 {

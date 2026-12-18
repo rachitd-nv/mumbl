@@ -164,6 +164,29 @@ pub fn default_audio_source_name() -> Option<String> {
     pactl_output(&["get-default-source"]).map(|name| name.trim().to_owned())
 }
 
+/// PipeWire names Bluetooth inputs `bluez_input.*`, PulseAudio `bluez_source.*`.
+pub fn is_bluetooth_source(name: &str) -> bool {
+    name.starts_with("bluez_input.") || name.starts_with("bluez_source.")
+}
+
+/// A wired or built-in microphone to record from instead of a Bluetooth
+/// system default, which would switch the headset to low-quality call audio.
+/// `None` keeps the system default.
+pub fn non_bluetooth_default_source() -> Option<String> {
+    let default = default_audio_source_name()?;
+    if !is_bluetooth_source(&default) {
+        return None;
+    }
+    pick_non_bluetooth_source(&list_audio_sources())
+}
+
+fn pick_non_bluetooth_source(sources: &[AudioSource]) -> Option<String> {
+    sources
+        .iter()
+        .find(|s| !s.monitor && !is_bluetooth_source(&s.name))
+        .map(|s| s.name.clone())
+}
+
 fn pactl_output(args: &[&str]) -> Option<String> {
     let mut command = Command::new("pactl");
     command.args(args);
@@ -1706,6 +1729,36 @@ mod tests {
         fs,
         os::unix::fs::PermissionsExt,
     };
+
+    #[test]
+    fn a_bluetooth_default_falls_back_to_a_wired_microphone_only() {
+        let source = |name: &str, monitor| AudioSource {
+            id: String::new(),
+            name: name.into(),
+            description: String::new(),
+            monitor,
+        };
+        let headset = source("bluez_input.00:1B:66:AA:BB:CC.0", false);
+        assert!(is_bluetooth_source(&headset.name));
+        assert!(is_bluetooth_source(
+            "bluez_source.00_1B_66.handsfree_head_unit"
+        ));
+        assert!(!is_bluetooth_source(
+            "alsa_input.pci-0000_00_1f.3.analog-stereo"
+        ));
+        let sources = [
+            headset.clone(),
+            source("bluez_output.00_1B_66.1.monitor", true),
+            source("alsa_output.pci-0000_00_1f.3.analog-stereo.monitor", true),
+            source("alsa_input.pci-0000_00_1f.3.analog-stereo", false),
+        ];
+        assert_eq!(
+            pick_non_bluetooth_source(&sources).as_deref(),
+            Some("alsa_input.pci-0000_00_1f.3.analog-stereo")
+        );
+        // The headset is the only microphone: keep it.
+        assert_eq!(pick_non_bluetooth_source(&sources[..3]), None);
+    }
 
     #[test]
     fn parses_xrandr_monitor_geometry() {
