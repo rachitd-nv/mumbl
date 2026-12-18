@@ -119,6 +119,45 @@ pub fn vocabulary_text(vocabulary: &[VocabularyEntry]) -> String {
         .join("\n")
 }
 
+/// One row per term: the term, then its misheard spellings, e.g.
+/// `NeMo,nemo,neemo`. Terms and spellings can't contain commas, so no quoting.
+pub fn vocabulary_csv(vocabulary: &[VocabularyEntry]) -> String {
+    vocabulary
+        .iter()
+        .map(|v| {
+            std::iter::once(&v.term)
+                .chain(&v.sounds_like)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Reads rows written by [`vocabulary_csv`], or by a spreadsheet that quotes
+/// its cells. Blank rows and empty cells are skipped.
+pub fn parse_vocabulary_csv(csv: &str) -> Vec<VocabularyEntry> {
+    csv.trim_start_matches('\u{feff}')
+        .lines()
+        .filter_map(|row| {
+            let mut cells = row.split(',').map(|c| {
+                let c = c.trim();
+                c.strip_prefix('"')
+                    .and_then(|c| c.strip_suffix('"'))
+                    .unwrap_or(c)
+                    .trim()
+                    .to_owned()
+            });
+            let term = cells.next().filter(|t| !t.is_empty())?;
+            Some(VocabularyEntry {
+                term,
+                sounds_like: cells.filter(|c| !c.is_empty()).collect(),
+            })
+        })
+        .collect()
+}
+
 /// How dictated text is finished for a particular application.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -700,6 +739,12 @@ pub enum ControlCommand {
     VocabularyRemove {
         term: String,
     },
+    /// The vocabulary as CSV, one term and its spellings per row.
+    VocabularyExport,
+    /// Merge CSV rows into the vocabulary, as `VocabularyAdd` does for each.
+    VocabularyImport {
+        csv: String,
+    },
 }
 
 /// An inline spoken voice prompt extracted from a dictation.
@@ -1184,6 +1229,26 @@ mod tests {
         );
         let loaded: UserConfig = serde_json::from_value(saved).unwrap();
         assert_eq!(loaded.vocabulary_entries(), config.vocabulary_entries());
+    }
+
+    #[test]
+    fn vocabulary_csv_round_trips_and_merges_without_duplicates() {
+        let mut config = UserConfig::default();
+        config.add_vocabulary("NeMo", &["nemo".into()]);
+        config.add_vocabulary("Kubernetes", &[]);
+        let csv = vocabulary_csv(&config.vocabulary_entries());
+        assert_eq!(csv, "NeMo,nemo\nKubernetes");
+        assert_eq!(parse_vocabulary_csv(&csv), config.vocabulary_entries());
+
+        // A spreadsheet export: quoted cells, CRLF, blank rows and trailing empty cells.
+        let sheet = "\u{feff}\"nemo\",\"neemo\",\"NEMO\"\r\n\r\n Mumbl , mumble ,,\r\n,orphan\r\n";
+        for v in parse_vocabulary_csv(sheet) {
+            config.add_vocabulary(&v.term, &v.sounds_like);
+        }
+        assert_eq!(
+            vocabulary_csv(&config.vocabulary_entries()),
+            "NeMo,nemo,neemo\nKubernetes\nMumbl,mumble"
+        );
     }
 
     #[test]

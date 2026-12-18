@@ -98,12 +98,8 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
             message = Some(mumbl_core::vocabulary_text(&entries));
             Ok(())
         }
-        // Settings splits the vocabulary at commas and line breaks.
         ControlCommand::VocabularyAdd { term, sounds_like }
-            if term.trim().is_empty()
-                || std::iter::once(&term)
-                    .chain(&sounds_like)
-                    .any(|w| w.contains(|c: char| c == ',' || c.is_control())) =>
+            if invalid_vocabulary(&term, &sounds_like) =>
         {
             Err(anyhow::anyhow!(
                 "A term can't be empty, and neither a term nor a spelling can contain a comma or line break."
@@ -117,6 +113,35 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
                     let verb = if added { "Added" } else { "Updated" };
                     message = Some(format!("{verb} {}.", term.trim()));
                 })
+        }
+        ControlCommand::VocabularyExport => {
+            let entries = lock(&shared.config).vocabulary_entries();
+            message = Some(mumbl_core::vocabulary_csv(&entries));
+            Ok(())
+        }
+        ControlCommand::VocabularyImport { csv } => {
+            let entries = mumbl_core::parse_vocabulary_csv(&csv);
+            if let Some(row) = entries
+                .iter()
+                .find(|v| invalid_vocabulary(&v.term, &v.sounds_like))
+            {
+                Err(anyhow::anyhow!(
+                    "Nothing imported: the row for {} contains a control character.",
+                    row.term.escape_debug()
+                ))
+            } else {
+                let mut added = 0;
+                shared
+                    .update_config(|c| {
+                        for v in &entries {
+                            added += usize::from(c.add_vocabulary(&v.term, &v.sounds_like));
+                        }
+                    })
+                    .map(|()| {
+                        let updated = entries.len() - added;
+                        message = Some(format!("Added {added} terms, updated {updated}."));
+                    })
+            }
         }
         ControlCommand::VocabularyRemove { term } => {
             let mut removed = false;
@@ -175,6 +200,14 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
     serde_json::to_writer(&mut stream, &response)?;
     stream.write_all(b"\n")?;
     Ok(())
+}
+
+/// Settings splits the vocabulary at commas and line breaks.
+fn invalid_vocabulary(term: &str, sounds_like: &[String]) -> bool {
+    term.trim().is_empty()
+        || std::iter::once(term)
+            .chain(sounds_like.iter().map(String::as_str))
+            .any(|w| w.contains(|c: char| c == ',' || c.is_control()))
 }
 
 fn wait_for_transform(shared: &Shared, message: &mut Option<String>, subject: &str) -> Result<()> {
@@ -455,6 +488,24 @@ mod tests {
         assert!(!missing.ok);
         assert_eq!(missing.message, "Kubernetes is not in the vocabulary.");
         assert_eq!(lock(&shared.config).vocabulary, ["NeMo"]);
+
+        let import = |csv: &str| {
+            exchange(
+                shared.clone(),
+                ControlCommand::VocabularyImport { csv: csv.into() },
+            )
+        };
+        let bad = import("Mumbl,mumble\nTab\tTerm\n");
+        assert!(!bad.ok);
+        assert_eq!(lock(&shared.config).vocabulary, ["NeMo"]);
+        assert_eq!(
+            import("nemo,knee mo\nMumbl,mumble\n").message,
+            "Added 1 terms, updated 1."
+        );
+        assert_eq!(
+            exchange(shared.clone(), ControlCommand::VocabularyExport).message,
+            "NeMo,nemo,neemo,knee mo\nMumbl,mumble"
+        );
     }
 
     #[test]
