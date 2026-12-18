@@ -90,6 +90,8 @@ pub(crate) struct Shared {
     pub(crate) pump: Mutex<Option<ChunkPump>>,
     worker: Mutex<Option<(PathBuf, WorkerClient)>>,
     worker_generation: AtomicU64,
+    /// When the resident worker last loaded or transcribed.
+    worker_used: Mutex<Instant>,
     /// Failed startup for the configured model, even after its error banner was dismissed.
     pub(crate) model_load_failed: AtomicBool,
     config_load_failed: bool,
@@ -228,6 +230,7 @@ impl Shared {
             pump: Mutex::new(None),
             worker: Mutex::new(None),
             worker_generation: AtomicU64::new(0),
+            worker_used: Mutex::new(Instant::now()),
             model_load_failed: AtomicBool::new(false),
             config_load_failed: false,
             saved_config: serde_json::Map::new(),
@@ -455,7 +458,7 @@ impl Shared {
             Some(worker) => worker,
             None => worker_guard.insert((model.to_owned(), start_worker(false)?)),
         };
-        match worker.transcribe_checked(request, is_current) {
+        let result = match worker.transcribe_checked(request, is_current) {
             Ok(text) => Ok(text),
             Err(first) => {
                 *worker_guard = None;
@@ -469,7 +472,10 @@ impl Shared {
                 *worker_guard = Some((model.to_owned(), replacement));
                 Ok(retry)
             }
-        }
+        };
+        // The idle time starts when a long transcription ends, not when it began.
+        *lock(&self.worker_used) = Instant::now();
+        result
     }
 
     pub(crate) fn stop_recording(self: &Arc<Self>) -> Result<()> {
@@ -1059,6 +1065,7 @@ impl Shared {
                 Ok(worker) => {
                     let backend = worker.backend().to_owned();
                     *slot = Some((model, worker));
+                    *lock(&shared.worker_used) = Instant::now();
                     shared.set_status(format!(
                         "Ready for offline dictation ({backend} inference)."
                     ));
@@ -1077,6 +1084,29 @@ impl Shared {
                 }
             }
         });
+    }
+
+    /// Frees the resident worker once it has been idle for
+    /// `unload_idle_minutes`. The next dictation loads it again.
+    pub(crate) fn unload_idle_worker(&self) -> bool {
+        let Some(minutes) = lock(&self.config).unload_idle_minutes else {
+            return false;
+        };
+        // A transcription or model load holds the slot; never wait for it.
+        let Ok(mut slot) = self.worker.try_lock() else {
+            return false;
+        };
+        if slot.is_none()
+            || phase_busy(lock(&self.machine).phase())
+            || lock(&self.worker_used).elapsed() < Duration::from_secs(u64::from(minutes) * 60)
+        {
+            return false;
+        }
+        let old = slot.take();
+        drop(slot);
+        drop(old);
+        self.set_status("Model unloaded while idle. It loads again when you dictate.");
+        true
     }
 
     pub(crate) fn activate_model(self: &Arc<Self>, model: &str) -> Result<()> {
@@ -1162,6 +1192,45 @@ mod tests {
         );
         shared.config_path = path.with_extension("config");
         Arc::new(shared)
+    }
+
+    #[test]
+    fn an_idle_worker_unloads_only_after_the_chosen_minutes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let shared = isolated_shared(dir.path().join("history.jsonl"));
+        let worker = dir.path().join("fake-worker");
+        fs::write(
+            &worker,
+            "#!/bin/sh\nprintf '%s\\n' '{\"id\":0,\"ok\":true,\"text\":\"ready:test\",\"error\":null}'\ncat >/dev/null\n",
+        )
+        .unwrap();
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+        let model = dir.path().join("model.bin");
+        *lock(&shared.worker) =
+            Some((model.clone(), WorkerClient::spawn(&worker, &model).unwrap()));
+        let idle_for = |minutes: u64| {
+            *lock(&shared.worker_used) = Instant::now() - Duration::from_secs(minutes * 60);
+        };
+
+        // Off by default, even after hours idle.
+        idle_for(600);
+        assert!(!shared.unload_idle_worker());
+        lock(&shared.config).unload_idle_minutes = Some(15);
+        idle_for(14);
+        assert!(!shared.unload_idle_worker());
+        // A take in progress keeps the model loaded.
+        idle_for(16);
+        lock(&shared.machine).start().unwrap();
+        assert!(!shared.unload_idle_worker());
+        lock(&shared.machine).cancel();
+        // So does a transcription holding the slot.
+        let slot = lock(&shared.worker);
+        assert!(!shared.unload_idle_worker());
+        drop(slot);
+        assert!(shared.unload_idle_worker());
+        assert!(lock(&shared.worker).is_none());
+        assert!(!shared.unload_idle_worker());
     }
 
     fn transcript(id: u64) -> mumbl_core::Transcript {

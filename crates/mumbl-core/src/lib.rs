@@ -231,6 +231,9 @@ pub struct UserConfig {
     pub raw_take: bool,
     #[serde(default)]
     pub compute_device: ComputeDevice,
+    /// Free the loaded speech model after this many idle minutes; `None` keeps it loaded.
+    #[serde(default)]
+    pub unload_idle_minutes: Option<u32>,
     /// Leave dictated text on the clipboard after an automatic paste instead
     /// of restoring what the user had copied.
     #[serde(default)]
@@ -388,6 +391,7 @@ impl Default for UserConfig {
             indicator_position: IndicatorPosition::Bottom,
             raw_take: false,
             compute_device: ComputeDevice::Auto,
+            unload_idle_minutes: None,
             keep_on_clipboard: false,
         }
     }
@@ -1145,6 +1149,7 @@ mod tests {
         assert!(!config.keep_history);
         assert_eq!(config.indicator_position, IndicatorPosition::Bottom);
         assert_eq!(config.compute_device, ComputeDevice::Auto);
+        assert_eq!(config.unload_idle_minutes, None);
         assert!(!config.keep_on_clipboard);
         let opted_in: UserConfig = serde_json::from_str(
             r#"{"microphone":null,"model":"base.en","automatic_delivery":true,"keep_history":true}"#,
