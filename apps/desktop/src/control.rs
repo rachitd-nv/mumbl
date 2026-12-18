@@ -360,7 +360,7 @@ mod tests {
             .finish(id, "test phrase".into(), &[], &Default::default())
             .unwrap();
         drop(machine);
-        shared.remember(&result, None, false);
+        shared.remember(&result, None, None, false);
 
         // Ready: normal delivery of this take has not finished yet.
         let response = exchange(shared.clone(), ControlCommand::PasteLast);

@@ -75,12 +75,16 @@ The installed app starts automatically when you sign in. Select **Quit Mumbl** i
 - **Audio** shows silence detection and manages audio snippets. **Change microphone** returns to the input picker. **Compute** picks where speech recognition runs: **Automatic** uses an NVIDIA GPU when one is present and falls back to the CPU, **GPU** always uses the GPU worker, and **CPU** never touches the GPU. Changing it reloads the model. With **GPU** chosen and no usable GPU, dictation fails until you switch back; installs built without GPU support refuse **GPU**. The `MUMBL_ASR_BACKEND` environment variable (`auto`, `gpu`, `cuda`, `vulkan` or `cpu`), when set, overrides it.
 - **Output** controls cleanup, spoken clipboard splice, vocabulary, screen context, app styles, dictation signature, whether pasted text stays on the clipboard, and phrase replacements.
 - **Transforms** discovers installed local Ollama models, configures the mode, timeout, inline voice prompt and instructions.
-- **History** lets you search, compare raw vs. final diffs, copy or copy rewritten transcripts, and clear or keep them after quitting.
+- **History** lets you search, compare raw vs. final diffs, copy or copy rewritten transcripts, delete one transcript or clear them all, and keep them after quitting.
 - **Diagnostics** shows desktop capabilities, storage paths and helper commands. Select **Refresh** after reconnecting a microphone. **Copy diagnostics** includes the build and local paths. Review it before sharing.
 
 ### Transcript history
 
 History starts in **Session only** mode. **Keep transcripts after quitting** saves up to 500 recent transcripts locally. Mumbl checks this preference at both the start and end of a recording. Enabling it leaves earlier session-only entries in memory until you quit or clear them.
+
+To remove a single transcript, click **⋯** beside it and choose **Delete transcript**. It is removed from History and from the saved file right away. Its audio snippet, if you save them, stays in the snippets folder. If it was the latest transcript, `mumblctl copy-last` and `paste-last` have nothing to paste until your next dictation, rather than falling back to an older one.
+
+Search matches the final text, the raw recognition output and the app name. Typing the start of a speech model name, such as `parakeet` or `base`, also finds transcripts made with that model (from this version on), and shows the model beside each match.
 
 Turning retention off clears History and deletes saved copies. Clearing History also removes the current session’s transcript from `mumblctl copy-last`. **Clear all…** covers every entry, even when you have filtered the list. Confirm within four seconds. If deletion fails, use **Clear all…** again after fixing the file permissions. Clearing History leaves audio snippets alone. Audio recording files are kept only when **Audio → Save audio snippets** is enabled.
 

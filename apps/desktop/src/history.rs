@@ -24,9 +24,33 @@ pub(crate) struct HistoryEntry {
     /// Application the text was dictated into, when known.
     #[serde(default)]
     pub(crate) app: Option<String>,
+    /// Speech model that recognised it, when known.
+    #[serde(default)]
+    pub(crate) model: Option<String>,
     /// True when Keep transcripts was off at start or completion. Saved entries default to false.
     #[serde(skip)]
     pub(crate) memory_only: bool,
+}
+
+impl HistoryEntry {
+    /// Case-insensitive match on the final and raw text and the app, or a model
+    /// name that starts with the query. `query` must already be lowercase.
+    pub(crate) fn matches(&self, query: &str) -> bool {
+        [Some(&self.text), Some(&self.raw), self.app.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|field| field.to_lowercase().contains(query))
+            || self.matches_model(query)
+    }
+
+    /// Model matches are shown in the row, since the model is otherwise hidden.
+    pub(crate) fn matches_model(&self, query: &str) -> bool {
+        !query.is_empty()
+            && self
+                .model
+                .as_ref()
+                .is_some_and(|model| model.to_lowercase().starts_with(query))
+    }
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -74,7 +98,7 @@ pub(crate) fn append_to(path: &Path, entry: &HistoryEntry) -> Result<()> {
     Ok(())
 }
 
-/// Rewrite the saved entries after trimming the in-memory history.
+/// Rewrite the saved entries after trimming the in-memory history or deleting one.
 pub(crate) fn rewrite_to(path: &Path, entries: &[HistoryEntry]) -> Result<()> {
     let temporary = path.with_extension("jsonl.tmp");
     let mut file = open(false, &temporary)?;
@@ -191,7 +215,7 @@ mod tests {
     fn entries_round_trip_and_tolerate_old_fields() {
         let entry: HistoryEntry = serde_json::from_str(r#"{"at":1,"text":"hi"}"#).unwrap();
         assert_eq!(entry.raw, "");
-        assert!(entry.app.is_none());
+        assert!(entry.app.is_none() && entry.model.is_none());
         assert!(!entry.memory_only);
         let encoded = serde_json::to_string(&entry).unwrap();
         assert!(!encoded.contains("memory_only"));
@@ -213,6 +237,7 @@ mod tests {
             text: format!("entry {at}"),
             raw: String::new(),
             app: None,
+            model: None,
             memory_only: false,
         };
         append_to(&path, &entry(1)).unwrap();
@@ -254,5 +279,22 @@ mod tests {
         delete_at(&path).unwrap();
         delete_at(&path).unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn search_matches_raw_app_and_model() {
+        let entry = HistoryEntry {
+            at: 1,
+            text: "Ship it Friday.".into(),
+            raw: "ship it friday period".into(),
+            app: Some("Slack".into()),
+            model: Some("parakeet-unified-en".into()),
+            memory_only: false,
+        };
+        for query in ["friday.", "period", "slack", "parakeet"] {
+            assert!(entry.matches(query), "{query}");
+        }
+        assert!(entry.matches_model("parakeet") && !entry.matches_model("slack"));
+        assert!(!entry.matches("monday") && !entry.matches("unified"));
     }
 }
