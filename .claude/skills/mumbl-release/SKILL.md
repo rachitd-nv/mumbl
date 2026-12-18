@@ -20,6 +20,31 @@ How versions work in mumbl:
 Pushing a tag or creating a GitHub release is outward-facing: confirm with the user
 before step 5, every time.
 
+## Automated release PRs
+
+Check for an open `release/next` PR first. The [Release workflow](../../../.github/workflows/release.yml)
+updates it on pushes to `main` once the current Cargo version has a matching tag.
+Review the grouped notes and proposed bump with the user. Avoid opening a second
+release PR. Use the manual steps below for the first release or if Actions is unavailable.
+
+- Add the `enhancement` label to a feature PR before merging it. Branches starting
+  with `feat/` or `feature/` and titles such as `feat: …` or `feat(ui): …` also
+  request a minor bump. Other changes default to a patch. Direct commits use their subjects.
+- To override a proposal, run **Actions → Release → Run workflow** on `main` and
+  choose `minor` or `patch`. Leave the PR number blank. The next push recalculates
+  the proposal, so correct the underlying label when appropriate.
+- Check the PR diff and notes. GitHub may ask a writer to approve CI runs for
+  bot-created PRs. The user merges the PR when ready.
+- Once the merge passes CI and the user confirms tagging, run **Release** on
+  `main` with the merged release PR number. This creates a public tag on the
+  verified merge and a **draft** using the PR body. It also picks up changes that
+  landed while the release was waiting. Share the draft and wait for publication approval.
+  Rerunning with the same PR can recover a missing draft without moving the tag.
+
+The workflow uses GitHub's built-in token. In **Settings → Actions → General →
+Workflow permissions**, enable **Allow GitHub Actions to create and approve pull
+requests**. Default permissions can stay read-only. The workflow never approves or merges.
+
 ## 1. What changed since the last release
 
 ```bash

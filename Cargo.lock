@@ -1338,7 +1338,7 @@ dependencies = [
 
 [[package]]
 name = "mumbl"
-version = "0.5.3"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "eframe",
@@ -1359,7 +1359,7 @@ dependencies = [
 
 [[package]]
 name = "mumbl-asr"
-version = "0.5.3"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "hex",
@@ -1374,7 +1374,7 @@ dependencies = [
 
 [[package]]
 name = "mumbl-audio"
-version = "0.5.3"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -1384,7 +1384,7 @@ dependencies = [
 
 [[package]]
 name = "mumbl-core"
-version = "0.5.3"
+version = "0.6.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1393,7 +1393,7 @@ dependencies = [
 
 [[package]]
 name = "mumbl-parakeet-worker"
-version = "0.5.3"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "mumbl-asr",
@@ -1402,7 +1402,7 @@ dependencies = [
 
 [[package]]
 name = "mumbl-platform"
-version = "0.5.3"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "dirs",
@@ -1415,7 +1415,7 @@ dependencies = [
 
 [[package]]
 name = "mumbl-whisper-worker"
-version = "0.5.3"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "mumbl-asr",
@@ -1426,7 +1426,7 @@ dependencies = [
 
 [[package]]
 name = "mumblctl"
-version = "0.5.3"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "libc",

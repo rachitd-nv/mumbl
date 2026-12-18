@@ -113,6 +113,7 @@ impl CaptureBuffer {
 
 pub struct Recorder {
     child: Option<Child>,
+    fixture: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
     buffer: Option<Arc<CaptureBuffer>>,
     started: Instant,
     level: Arc<AtomicU32>,
@@ -144,42 +145,89 @@ fn spawn_capture(mut command: Command) -> std::io::Result<Child> {
     command.spawn()
 }
 
+/// Names a raw s16le 16 kHz mono file that replaces the microphone, played
+/// at real time and then followed by silence until the take stops.
+pub const AUDIO_FIXTURE_ENV: &str = "MUMBL_AUDIO_FIXTURE";
+
+const BYTES_PER_SECOND: usize = 32_000;
+
+enum Capture<'a> {
+    Process(&'a Path),
+    Fixture(Vec<u8>),
+}
+
+/// Appends `audio` in 10 ms frames on a fixed schedule, like a live source.
+fn play_fixture(mut file: fs::File, mut audio: Vec<u8>, stop: &AtomicBool) {
+    const FRAME: usize = BYTES_PER_SECOND / 100;
+    audio.truncate(audio.len() & !1); // Keep every later frame sample-aligned.
+    let silence = [0_u8; FRAME];
+    let started = Instant::now();
+    let mut written = 0_usize;
+    while !stop.load(Ordering::SeqCst) {
+        let rest = audio.get(written..).unwrap_or_default();
+        let frame = if rest.is_empty() {
+            &silence[..]
+        } else {
+            &rest[..rest.len().min(FRAME)]
+        };
+        if file.write_all(frame).is_err() {
+            return;
+        }
+        written += frame.len();
+        let due = started + Duration::from_secs_f64(written as f64 / BYTES_PER_SECOND as f64);
+        thread::sleep(due.saturating_duration_since(Instant::now()));
+    }
+}
+
 impl Recorder {
     pub fn start(source: Option<&str>) -> Result<Self> {
         Self::start_with(source, SegmenterConfig::streaming(false))
     }
 
     pub fn start_with(source: Option<&str>, segmenter: SegmenterConfig) -> Result<Self> {
-        if !mumbl_platform::command_exists("parec") {
-            bail!("parec is required for microphone capture")
-        }
+        let capture =
+            match std::env::var_os(AUDIO_FIXTURE_ENV) {
+                Some(path) => Capture::Fixture(fs::read(&path).with_context(|| {
+                    format!("read {AUDIO_FIXTURE_ENV} {}", path.to_string_lossy())
+                })?),
+                None if !mumbl_platform::command_exists("parec") => {
+                    bail!("parec is required for microphone capture")
+                }
+                None => Capture::Process(Path::new("parec")),
+            };
         let dir = mumbl_platform::ensure_runtime_dir()?;
-        Self::start_with_capture(source, segmenter, Path::new("parec"), &dir)
+        Self::start_with_capture(source, segmenter, capture, &dir)
     }
 
     fn start_with_capture(
         source: Option<&str>,
         segmenter: SegmenterConfig,
-        executable: &Path,
+        capture: Capture,
         dir: &Path,
     ) -> Result<Self> {
         let buffer = Arc::new(CaptureBuffer::new_in(dir)?);
         // Reopen for an independent offset so seeking never moves parec's writer.
         let reader = fs::File::open(buffer.path()).context("open recording for segmentation")?;
-        let mut command = Command::new(executable);
-        command.args([
-            "--raw",
-            "--format=s16le",
-            "--rate=16000",
-            "--channels=1",
-            "--latency-msec=40",
-        ]);
-        if let Some(source) = source {
-            command.arg(format!("--device={source}"));
-        }
-        command
-            .stdout(Stdio::from(buffer.file.try_clone()?))
-            .stderr(Stdio::null());
+        let (command, fixture) = match capture {
+            Capture::Process(executable) => {
+                let mut command = Command::new(executable);
+                command.args([
+                    "--raw",
+                    "--format=s16le",
+                    "--rate=16000",
+                    "--channels=1",
+                    "--latency-msec=40",
+                ]);
+                if let Some(source) = source {
+                    command.arg(format!("--device={source}"));
+                }
+                command
+                    .stdout(Stdio::from(buffer.file.try_clone()?))
+                    .stderr(Stdio::null());
+                (Some(command), None)
+            }
+            Capture::Fixture(audio) => (None, Some(audio)),
+        };
         let level = Arc::new(AtomicU32::new(0));
         let loudness = Arc::new(AtomicU32::new(0));
         let heard_speech = Arc::new(AtomicBool::new(false));
@@ -194,7 +242,7 @@ impl Recorder {
         let segmenter = thread::Builder::new()
             .name("mumbl-segmenter".into())
             .spawn(move || {
-                let child = spawn_capture(command);
+                let child = command.map(spawn_capture).transpose();
                 let running = child.is_ok();
                 if started.send(child).is_ok() && running {
                     processor.run(reader, &stopping);
@@ -205,8 +253,22 @@ impl Recorder {
             .recv()
             .context("audio segmenter exited during startup")?
             .context("start microphone capture")?;
+        let fixture = match fixture {
+            Some(audio) => {
+                let file = buffer.file.try_clone()?;
+                let finished = Arc::new(AtomicBool::new(false));
+                let stop = finished.clone();
+                let writer = thread::Builder::new()
+                    .name("mumbl-audio-fixture".into())
+                    .spawn(move || play_fixture(file, audio, &stop))
+                    .context("start audio fixture")?;
+                Some((finished, writer))
+            }
+            None => None,
+        };
         Ok(Self {
-            child: Some(child),
+            child,
+            fixture,
             buffer: Some(buffer),
             started: Instant::now(),
             level,
@@ -266,16 +328,36 @@ impl Recorder {
         }
     }
 
+    /// Returns parec's own exit status if it ended before we stopped it,
+    /// which it does only when it could not open or keep the source.
+    fn stop_capture(&mut self) -> Result<Option<std::process::ExitStatus>> {
+        let mut exited_early = None;
+        if let Some(child) = self.child.as_mut() {
+            exited_early = child.try_wait().ok().flatten();
+            let _ = child.kill();
+            child.wait().context("finish microphone capture")?;
+            self.child = None;
+        }
+        if let Some((stop, writer)) = self.fixture.take() {
+            stop.store(true, Ordering::SeqCst);
+            let _ = writer.join();
+        }
+        Ok(exited_early)
+    }
+
     pub fn stop(mut self) -> Result<Recording> {
-        let child = self.child.as_mut().context("capture process is missing")?;
-        let _ = child.kill();
-        child.wait().context("finish microphone capture")?;
-        self.child = None;
+        let exited_early = self.stop_capture()?;
         // The capture is complete on disk; let the segmenter flush its tail chunk.
         self.finish_segmenter();
         let buffer = self.buffer.take().context("capture buffer is missing")?;
         let bytes = buffer.file.metadata()?.len();
         if bytes < 3_200 {
+            if let Some(status) = exited_early.filter(|status| !status.success()) {
+                bail!(
+                    "the microphone stopped recording ({status}); it may be unplugged or busy. \
+                     Check the microphone in Settings → Dictation"
+                )
+            }
             return Err(RecordingTooShort.into());
         }
         Ok(Recording {
@@ -589,10 +671,7 @@ fn rms(frame: &[u8]) -> f32 {
 
 impl Drop for Recorder {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        let _ = self.stop_capture();
         self.finish_segmenter();
     }
 }
@@ -660,7 +739,13 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&capture, fs::Permissions::from_mode(0o700)).unwrap();
-        Recorder::start_with_capture(None, SegmenterConfig::streaming(true), &capture, dir).unwrap()
+        Recorder::start_with_capture(
+            None,
+            SegmenterConfig::streaming(true),
+            Capture::Process(&capture),
+            dir,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -756,6 +841,64 @@ mod tests {
     }
 
     #[test]
+    fn audio_fixture_plays_in_real_time_then_silence() {
+        let dir = tempfile::tempdir().unwrap();
+        let audio: Vec<u8> = (0..4_800_i16) // 300 ms
+            .flat_map(|i| (((i as f32 * 0.3).sin() * 8_000.0) as i16).to_le_bytes())
+            .collect();
+        let recorder = Recorder::start_with_capture(
+            None,
+            SegmenterConfig::streaming(true),
+            Capture::Fixture(audio.clone()),
+            dir.path(),
+        )
+        .unwrap();
+        assert!(recorder.child.is_none());
+        thread::sleep(Duration::from_millis(100));
+        let early = fs::metadata(recorder.path().unwrap()).unwrap().len();
+        assert!(early < audio.len() as u64, "played {early} bytes too fast");
+        thread::sleep(Duration::from_millis(400));
+        let recording = recorder.stop().unwrap();
+        let captured = fs::read(recording.buffer.path()).unwrap();
+        assert!(captured.len() > audio.len(), "{} bytes", captured.len());
+        assert_eq!(&captured[..audio.len()], &audio[..]);
+        assert!(captured[audio.len()..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn unavailable_microphone_is_an_error_not_a_short_take() {
+        let dir = tempfile::tempdir().unwrap();
+        let capture = dir.path().join("fake-parec");
+        // Like `parec --device=<unplugged>`: "Stream error: No such entity", exit 1.
+        fs::write(&capture, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&capture, fs::Permissions::from_mode(0o700)).unwrap();
+        let recorder = Recorder::start_with_capture(
+            None,
+            SegmenterConfig::streaming(false),
+            Capture::Process(&capture),
+            dir.path(),
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(200));
+        let error = recorder.stop().err().unwrap();
+        assert!(!error.is::<RecordingTooShort>());
+        assert!(error.to_string().contains("microphone"), "{error}");
+
+        // A take stopped by us before any audio is still just too short.
+        let capture = dir.path().join("silent-parec");
+        fs::write(&capture, "#!/bin/sh\nexec sleep 10\n").unwrap();
+        fs::set_permissions(&capture, fs::Permissions::from_mode(0o700)).unwrap();
+        let recorder = Recorder::start_with_capture(
+            None,
+            SegmenterConfig::streaming(false),
+            Capture::Process(&capture),
+            dir.path(),
+        )
+        .unwrap();
+        assert!(recorder.stop().err().unwrap().is::<RecordingTooShort>());
+    }
+
+    #[test]
     fn failed_capture_start_removes_the_buffer() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing-parec");
@@ -763,12 +906,43 @@ mod tests {
             Recorder::start_with_capture(
                 None,
                 SegmenterConfig::streaming(false),
-                &missing,
+                Capture::Process(&missing),
                 dir.path()
             )
             .is_err()
         );
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn thirty_minute_take_exports_a_valid_wav() {
+        let dir = tempfile::tempdir().unwrap();
+        let buffer = Arc::new(CaptureBuffer::new_in(dir.path()).unwrap());
+        // 30 minutes of 16 kHz mono s16le, the recording cap; sparse on disk.
+        let bytes = 1800 * SAMPLE_RATE as u64 * 2;
+        fs::File::options()
+            .write(true)
+            .open(buffer.path())
+            .unwrap()
+            .set_len(bytes)
+            .unwrap();
+        let recording = Recording {
+            buffer,
+            duration: Duration::from_secs(1800),
+            bytes,
+        };
+        let wav_path = dir.path().join("long.wav");
+        recording.save_wav(&wav_path).unwrap();
+        let mut header = [0_u8; 44];
+        fs::File::open(&wav_path)
+            .unwrap()
+            .read_exact(&mut header)
+            .unwrap();
+        assert_eq!(
+            u32::from_le_bytes(header[40..44].try_into().unwrap()) as u64,
+            bytes
+        );
+        assert_eq!(fs::metadata(&wav_path).unwrap().len(), 44 + bytes);
     }
 
     #[test]
@@ -932,6 +1106,25 @@ mod tests {
                 chunk.speech_start_ms,
                 chunk.speech_end_ms
             );
+        }
+        assert!(!chunks.is_empty());
+    }
+
+    /// Plays the s16le/16 kHz file named by `MUMBL_AUDIO_FIXTURE` through the
+    /// public start path, the way the app records, and prints the chunks.
+    #[test]
+    #[ignore]
+    fn audio_fixture_env_replaces_the_microphone() {
+        let path = std::env::var(AUDIO_FIXTURE_ENV).expect("set MUMBL_AUDIO_FIXTURE");
+        let seconds = fs::metadata(path).unwrap().len() as f64 / BYTES_PER_SECOND as f64;
+        let mut recorder = Recorder::start_with(None, SegmenterConfig::streaming(true)).unwrap();
+        let chunks = recorder.take_chunks().unwrap();
+        thread::sleep(Duration::from_secs_f64(seconds + 1.0));
+        assert!(recorder.heard_speech());
+        recorder.stop().unwrap();
+        let chunks: Vec<_> = chunks.iter().collect();
+        for chunk in &chunks {
+            eprintln!("chunk {} ({} ms)", chunk.index, chunk.duration_ms());
         }
         assert!(!chunks.is_empty());
     }

@@ -1,4 +1,5 @@
 mod control;
+mod cues;
 mod diff;
 mod fonts;
 mod history;
@@ -21,7 +22,6 @@ use eframe::egui;
 use std::{
     fs,
     sync::{Arc, atomic::Ordering},
-    thread,
 };
 
 fn main() -> Result<()> {
@@ -83,9 +83,6 @@ fn main() -> Result<()> {
             shared.set_context(cc.egui_ctx.clone());
             start_push_to_talk(shared.clone());
             shared.prewarm_worker();
-            if let Some(monitor) = monitor {
-                thread::spawn(move || mumbl_platform::position_overlay(monitor));
-            }
             Ok(Box::new(MumblApp::new(
                 shared,
                 InputShape::new(cc),
@@ -108,6 +105,7 @@ impl MumblApp {
             input_shape,
             monitor,
             resize_requested_at: None,
+            placed: None,
             shared,
             replacement_from: String::new(),
             replacement_to: String::new(),

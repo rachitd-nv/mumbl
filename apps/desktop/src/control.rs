@@ -7,13 +7,29 @@ use mumbl_core::{ControlCommand, ControlResponse};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
-    os::unix::net::{UnixListener, UnixStream},
+    os::unix::{
+        fs::OpenOptionsExt,
+        net::{UnixListener, UnixStream},
+    },
     path::Path,
     sync::{Arc, atomic::Ordering},
     thread,
 };
 
 pub(crate) fn start_control_server(shared: Arc<Shared>, socket: &Path) -> Result<()> {
+    // Two launches can both find a stale socket; this lock lets only one
+    // replace it. It is held until the process exits, and close-on-exec
+    // keeps worker processes from inheriting it.
+    let instance = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(socket.with_extension("lock"))?;
+    if instance.try_lock().is_err() {
+        bail!("another Mumbl instance is already running")
+    }
+    std::mem::forget(instance);
     if socket.exists() {
         if UnixStream::connect(socket).is_ok() {
             bail!("another Mumbl instance is already running")
@@ -40,11 +56,24 @@ pub(crate) fn start_control_server(shared: Arc<Shared>, socket: &Path) -> Result
 pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Result<()> {
     let mut line = String::new();
     BufReader::new(stream.try_clone()?).read_line(&mut line)?;
-    let command: ControlCommand = serde_json::from_str(&line)?;
+    let Ok(command) = serde_json::from_str::<ControlCommand>(&line) else {
+        // A newer mumblctl after an upgrade, talking to the copy still running.
+        let response = ControlResponse {
+            ok: false,
+            message: "This Mumbl does not know that command. Restart Mumbl to finish updating."
+                .into(),
+            phase: Some(lock(&shared.machine).phase()),
+        };
+        serde_json::to_writer(&mut stream, &response)?;
+        stream.write_all(b"\n")?;
+        return Ok(());
+    };
     let mut message = None;
     let result = match command {
-        ControlCommand::Toggle => shared.toggle(),
+        ControlCommand::Toggle => shared.toggle(false),
+        ControlCommand::ToggleRaw => shared.toggle(true),
         ControlCommand::Start => shared.start_recording(),
+        ControlCommand::StartRaw => shared.start_take(true).map(|_| ()),
         ControlCommand::Stop => shared.stop_recording(),
         ControlCommand::Cancel => {
             shared.cancel();
@@ -64,6 +93,41 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
             Ok(())
         }
         ControlCommand::Status => Ok(()),
+        ControlCommand::VocabularyList => {
+            let entries = lock(&shared.config).vocabulary_entries();
+            message = Some(mumbl_core::vocabulary_text(&entries));
+            Ok(())
+        }
+        // Settings splits the vocabulary at commas and line breaks.
+        ControlCommand::VocabularyAdd { term, sounds_like }
+            if term.trim().is_empty()
+                || std::iter::once(&term)
+                    .chain(&sounds_like)
+                    .any(|w| w.contains(|c: char| c == ',' || c.is_control())) =>
+        {
+            Err(anyhow::anyhow!(
+                "A term can't be empty, and neither a term nor a spelling can contain a comma or line break."
+            ))
+        }
+        ControlCommand::VocabularyAdd { term, sounds_like } => {
+            let mut added = false;
+            shared
+                .update_config(|c| added = c.add_vocabulary(&term, &sounds_like))
+                .map(|()| {
+                    let verb = if added { "Added" } else { "Updated" };
+                    message = Some(format!("{verb} {}.", term.trim()));
+                })
+        }
+        ControlCommand::VocabularyRemove { term } => {
+            let mut removed = false;
+            shared
+                .update_config(|c| removed = c.remove_vocabulary(&term))
+                .and_then(|()| {
+                    anyhow::ensure!(removed, "{} is not in the vocabulary.", term.trim());
+                    message = Some(format!("Removed {}.", term.trim()));
+                    Ok(())
+                })
+        }
         // The onboarding teaches the shortcut on its own example text.
         ControlCommand::TransformSelection | ControlCommand::TransformField
             if shared.onboarding_active.load(Ordering::SeqCst) =>
@@ -148,6 +212,46 @@ mod tests {
         BufReader::new(client).read_line(&mut line).unwrap();
         handler.join().unwrap().unwrap();
         serde_json::from_str(&line).unwrap()
+    }
+
+    #[test]
+    fn unknown_command_asks_for_a_restart() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let handler = thread::spawn(move || handle_client(server, Arc::new(Shared::new())));
+        client
+            .write_all(b"\"CommandFromANewerMumblctl\"\n")
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(client).read_line(&mut line).unwrap();
+        handler.join().unwrap().unwrap();
+        let response: ControlResponse = serde_json::from_str(&line).unwrap();
+        assert!(!response.ok);
+        assert!(
+            response.message.contains("Restart Mumbl"),
+            "{}",
+            response.message
+        );
+    }
+
+    #[test]
+    fn a_second_instance_cannot_take_over_even_a_stale_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        let shared = || {
+            Arc::new(Shared::from_parts(
+                Default::default(),
+                dir.path().join("history.jsonl"),
+                Vec::new(),
+                None,
+                "Idle",
+            ))
+        };
+        start_control_server(shared(), &socket).unwrap();
+        // Simulate the race: the second launch sees no live socket at all.
+        fs::remove_file(&socket).unwrap();
+        let error = start_control_server(shared(), &socket).unwrap_err();
+        assert!(error.to_string().contains("already running"), "{error}");
+        assert!(!socket.exists(), "the loser must not bind a socket");
     }
 
     #[test]
@@ -300,6 +404,57 @@ mod tests {
         assert!(!response.ok);
         assert!(response.message.contains("no transcript"));
         assert!(!home.join("pasted").exists());
+    }
+
+    #[test]
+    fn vocabulary_commands_round_trip_over_control_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Arc::new(Shared::from_files(
+            dir.path().join("config.json"),
+            dir.path().join("history.jsonl"),
+            None,
+        ));
+        let add = |term: &str, sounds_like: &[&str]| {
+            exchange(
+                shared.clone(),
+                ControlCommand::VocabularyAdd {
+                    term: term.into(),
+                    sounds_like: sounds_like.iter().map(|&s| s.into()).collect(),
+                },
+            )
+        };
+        assert_eq!(add("NeMo", &["nemo"]).message, "Added NeMo.");
+        assert!(add(" Kubernetes ", &[]).ok);
+        assert_eq!(add("nemo", &["neemo", "NEMO"]).message, "Updated nemo.");
+        for bad in [
+            add("  ", &[]),
+            add("A, B", &[]),
+            add("A", &["b,c"]),
+            add("A\rB", &[]),
+            add("A", &["b\tc"]),
+        ] {
+            assert!(!bad.ok);
+        }
+        let list = exchange(shared.clone(), ControlCommand::VocabularyList);
+        assert_eq!(list.message, "NeMo = nemo, neemo\nKubernetes");
+        let saved: mumbl_core::UserConfig =
+            serde_json::from_slice(&std::fs::read(&shared.config_path).unwrap()).unwrap();
+        assert_eq!(
+            saved.vocabulary_entries(),
+            lock(&shared.config).vocabulary_entries()
+        );
+
+        let remove = |term: &str| {
+            exchange(
+                shared.clone(),
+                ControlCommand::VocabularyRemove { term: term.into() },
+            )
+        };
+        assert_eq!(remove("kubernetes").message, "Removed kubernetes.");
+        let missing = remove("Kubernetes");
+        assert!(!missing.ok);
+        assert_eq!(missing.message, "Kubernetes is not in the vocabulary.");
+        assert_eq!(lock(&shared.config).vocabulary, ["NeMo"]);
     }
 
     #[test]

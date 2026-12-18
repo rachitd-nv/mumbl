@@ -23,7 +23,46 @@ impl MumblApp {
                     self.go_to(Destination::Timing);
                 }
             });
+            rule(ui);
+            let current = lock(&self.shared.config).compute_device;
+            let mut next = current;
+            let overridden = std::env::var("MUMBL_ASR_BACKEND").is_ok();
+            let detail = if overridden {
+                "MUMBL_ASR_BACKEND overrides this setting."
+            } else {
+                "Automatic uses an NVIDIA GPU when present."
+            };
+            control_row(ui, "Compute", detail, 120., |ui| {
+                // One change at a time, so the last pick is the one applied.
+                let busy = overridden
+                    || phase_busy(lock(&self.shared.machine).phase())
+                    || self.shared.model_installing.load(Ordering::SeqCst);
+                let response = ui
+                    .add_enabled_ui(!busy, |ui| {
+                        value_button(ui, "Compute", current.label(), Icon::Down)
+                    })
+                    .inner;
+                picker(
+                    &response,
+                    140.,
+                    &mut next,
+                    mumbl_core::ComputeDevice::ALL.map(|d| (d, d.label())),
+                );
+            });
+            if next != current && !self.shared.model_installing.swap(true, Ordering::SeqCst) {
+                let shared = self.shared.clone();
+                thread::spawn(move || {
+                    if let Err(error) = shared.set_compute_device(next) {
+                        shared.set_error(format!("Could not change Compute. {error:#}"));
+                    }
+                    shared.model_installing.store(false, Ordering::SeqCst);
+                    shared.repaint();
+                });
+            }
         });
+        ui.add_space(24.);
+        section(ui, "Sound cues");
+        group(ui, |ui| self.sound_cues(ui));
         ui.add_space(24.);
         section(ui, "Silence detection");
         group(ui, |ui| {
@@ -76,6 +115,67 @@ impl MumblApp {
                 self.audio_snippet_controls(ui);
             });
             ui.add_space(12.);
+        });
+    }
+
+    fn sound_cues(&mut self, ui: &mut egui::Ui) {
+        use crate::cues::Cue;
+        let (mut on, mut volume, mut theme) = {
+            let config = lock(&self.shared.config);
+            (
+                config.sound_effects,
+                config.sound_effect_volume.clamp(0., 1.),
+                config.sound_theme,
+            )
+        };
+        if switch_row(
+            ui,
+            "Play sound cues",
+            "Short tones when recording starts, stops, is cancelled or fails. Needs paplay.",
+            &mut on,
+        ) && self.edit_config(|c| c.sound_effects = on)
+            && on
+        {
+            crate::cues::play(Cue::Start, theme, volume);
+        }
+        ui.add_enabled_ui(on, |ui| {
+            rule(ui);
+            control_row(ui, "Sound", "", 120., |ui| {
+                let response = value_button(ui, "Sound", theme.label(), Icon::Down);
+                let before = theme;
+                dictation::picker(
+                    &response,
+                    150.,
+                    &mut theme,
+                    mumbl_core::SoundTheme::ALL.map(|t| (t, t.label())),
+                );
+                if theme != before && self.edit_config(|c| c.sound_theme = theme) {
+                    crate::cues::play(Cue::Start, theme, volume);
+                }
+            });
+            rule(ui);
+            control_row(ui, "Volume", "", 180., |ui| {
+                // Save and preview once the slider settles, not on every frame of a drag.
+                let draft = egui::Id::new("sound-volume-draft");
+                if let Some(value) = ui.data(|d| d.get_temp::<f32>(draft)) {
+                    volume = value;
+                }
+                let response = ui.add(
+                    egui::Slider::new(&mut volume, 0.0..=1.0)
+                        .show_value(false)
+                        .step_by(0.05)
+                        .trailing_fill(true)
+                        .handle_shape(egui::style::HandleShape::Circle),
+                );
+                if response.dragged() {
+                    ui.data_mut(|d| d.insert_temp(draft, volume));
+                } else if response.drag_stopped() || response.changed() {
+                    ui.data_mut(|d| d.remove::<f32>(draft));
+                    if self.edit_config(|c| c.sound_effect_volume = volume) {
+                        crate::cues::play(Cue::Start, theme, volume);
+                    }
+                }
+            });
         });
     }
 

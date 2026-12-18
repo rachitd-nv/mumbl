@@ -8,6 +8,8 @@ use mumbl_audio::{Chunk, Recorder, RecordingTooShort, SegmenterConfig};
 use mumbl_core::{SessionMachine, SessionPhase, SpokenPiece, UserConfig};
 use std::{
     fs,
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -91,6 +93,8 @@ pub(crate) struct Shared {
     /// Failed startup for the configured model, even after its error banner was dismissed.
     pub(crate) model_load_failed: AtomicBool,
     config_load_failed: bool,
+    /// The settings file as loaded; keys this build doesn't know are written back.
+    saved_config: serde_json::Map<String, serde_json::Value>,
     config_write: Mutex<()>,
     pub(crate) config_path: PathBuf,
     /// Native clipboard ownership is independent of cancellation. Delivery
@@ -164,17 +168,34 @@ impl Shared {
         )
     }
 
-    fn from_files(config_path: PathBuf, history_path: PathBuf, snippet: Option<PathBuf>) -> Self {
-        let (mut config, failure) = match load_config(&config_path) {
-            Ok(config) => (config, None),
+    pub(crate) fn from_files(
+        config_path: PathBuf,
+        history_path: PathBuf,
+        snippet: Option<PathBuf>,
+    ) -> Self {
+        let (loaded, failure) = match load_config(&config_path) {
+            Ok(loaded) => (loaded, None),
             Err(error) => (
-                UserConfig::default(),
+                LoadedConfig::default(),
                 Some(format!(
                     "Could not read {}. Automatic paste is off. Fix the file and restart Mumbl to save changes. {error:#}",
                     config_path.display()
                 )),
             ),
         };
+        let LoadedConfig {
+            mut config,
+            saved,
+            reset,
+        } = loaded;
+        let notice = (!reset.is_empty()).then(|| {
+            format!(
+                "Some settings in {} could not be read and were reset to their defaults: {}. The original file was kept as {}.",
+                config_path.display(),
+                reset.join(", "),
+                config_path.with_extension("json.unreadable").display()
+            )
+        });
         if config.model == "parakeet" {
             config.model = mumbl_asr::PARAKEET_MODEL.into();
         }
@@ -191,7 +212,8 @@ impl Shared {
         let mut shared = Self::from_parts(config, history_path, history, snippet, initial_status);
         shared.config_path = config_path;
         shared.config_load_failed = failure.is_some();
-        *lock(&shared.error) = failure;
+        shared.saved_config = saved;
+        *lock(&shared.error) = failure.or(notice);
         shared
     }
 
@@ -211,6 +233,7 @@ impl Shared {
             worker_generation: AtomicU64::new(0),
             model_load_failed: AtomicBool::new(false),
             config_load_failed: false,
+            saved_config: serde_json::Map::new(),
             config_write: Mutex::new(()),
             config_path: mumbl_platform::config_path(),
             clipboard: Mutex::new(()),
@@ -265,20 +288,44 @@ impl Shared {
         self.repaint();
     }
 
+    pub(crate) fn cue(&self, cue: crate::cues::Cue) {
+        let (on, theme, volume) = {
+            let config = lock(&self.config);
+            (
+                config.sound_effects,
+                config.sound_theme,
+                config.sound_effect_volume,
+            )
+        };
+        if on {
+            crate::cues::play(cue, theme, volume);
+        }
+    }
+
     pub(crate) fn start_recording(self: &Arc<Self>) -> Result<()> {
         self.start_recording_with_id().map(|_| ())
     }
 
     pub(crate) fn start_recording_with_id(self: &Arc<Self>) -> Result<u64> {
+        self.start_take(false)
+    }
+
+    /// `raw` skips cleanup, phrase replacements, Transforms and the signature
+    /// for this take only.
+    pub(crate) fn start_take(self: &Arc<Self>, raw: bool) -> Result<u64> {
         let _session = lock(&self.session_gate);
         let focus = mumbl_platform::focused_window();
         // A rejected start must not change the target of an in-flight result.
-        let id = lock(&self.machine).start()?;
+        let started = lock(&self.machine).start();
+        let id = started.inspect_err(|_| self.cue(crate::cues::Cue::Error))?;
         if let Some(app) = focus.as_ref().and_then(|f| f.app_name.clone()) {
             *lock(&self.last_app) = Some(app);
         }
         *lock(&self.focus_target) = focus;
-        let config = lock(&self.config).clone();
+        let mut config = lock(&self.config).clone();
+        if raw {
+            config = config.raw();
+        }
         match Recorder::start_with(
             config.microphone.as_deref(),
             SegmenterConfig::streaming(config.streaming),
@@ -300,12 +347,15 @@ impl Shared {
                     .context("start chunk transcription")?;
                 *lock(&self.pump) = Some(pump);
                 *lock(&self.recorder) = Some(recorder);
-                self.set_status(format!("Recording (session {id})…"));
+                let kind = if raw { "Recording raw" } else { "Recording" };
+                self.set_status(format!("{kind} (session {id})…"));
+                self.cue(crate::cues::Cue::Start);
                 Ok(id)
             }
             Err(error) => {
                 *lock(&self.focus_target) = None;
                 let _ = lock(&self.machine).fail(id);
+                self.cue(crate::cues::Cue::Error);
                 Err(error)
             }
         }
@@ -392,10 +442,11 @@ impl Shared {
             bail!("session was cancelled");
         }
         let start_worker = |retry| {
+            let device = lock(&self.config).compute_device;
             let result = if retry {
-                WorkerClient::spawn_for_retry(model)
+                WorkerClient::spawn_for_retry(model, device)
             } else {
-                WorkerClient::spawn_preferred(model)
+                WorkerClient::spawn_preferred(model, device)
             };
             self.model_load_failed
                 .store(result.is_err(), Ordering::SeqCst);
@@ -455,7 +506,10 @@ impl Shared {
         thread::spawn(move || {
             // No duration check here: the overlay's auto-stop fires at the cap, so
             // the stopped length is always slightly over it (issue #7).
-            let result = shared.finish_recording(id, recorder.stop(), pump);
+            let recording = recorder.stop();
+            // After capture ends, so the tone is not in the take.
+            shared.cue(crate::cues::Cue::Stop);
+            let result = shared.finish_recording(id, recording, pump);
             if let Err(error) = result {
                 let current = lock(&shared.machine).id();
                 if current != id {
@@ -468,7 +522,10 @@ impl Shared {
                     let _ = lock(&shared.machine).discard(id);
                     shared.set_status("Nothing to transcribe; no text was inserted.");
                 } else {
-                    let _ = lock(&shared.machine).fail(id);
+                    // A cancel that won the race already played its own cue.
+                    if lock(&shared.machine).fail(id).is_ok() {
+                        shared.cue(crate::cues::Cue::Error);
+                    }
                     shared.set_error(format!("{error:#}"));
                     shared.set_status("Dictation failed; no text was inserted.");
                 }
@@ -535,6 +592,7 @@ impl Shared {
         let style = mumbl_core::style_for(&config.app_profiles, app.as_deref());
         let mut cleanup_options = style.options(&config.text_cleanup);
         cleanup_options.vocabulary = config.vocabulary.clone();
+        cleanup_options.sounds_like = config.sounds_like_replacements();
         // Require clipboard-splice permission at recording start, before the
         // read, AND after the read completes so revocation mid-read takes effect.
         let mut splice_allowed = cleanup_options.english
@@ -559,7 +617,12 @@ impl Shared {
             previous.as_deref(),
             clipboard_splice.as_deref(),
         )?;
-        transcript.cleaned = style.finish(transcript.cleaned);
+        transcript.cleaned = if config.raw_take {
+            // The words as heard: no spacing rules, and no join to the last take.
+            transcript.raw.trim().to_owned()
+        } else {
+            style.finish(transcript.cleaned)
+        };
         if transcript.cleaned.is_empty() {
             return Err(NoSpeechDetected.into());
         }
@@ -578,7 +641,7 @@ impl Shared {
                 mumbl_core::VoicePromptMatch::None => {}
             }
         }
-        if let Some(vp) = voice_prompt {
+        if let Some(vp) = voice_prompt.filter(|vp| crate::transforms::fits_auto_apply(&vp.body)) {
             lock(&self.machine).transition(id, SessionPhase::Transforming)?;
             self.set_status("Applying voice prompt locally…");
             match crate::transforms::transform_with_instruction(
@@ -608,6 +671,7 @@ impl Shared {
         } else if transforms
             && config.transforms.auto_apply
             && !transcript.cleaned.trim().is_empty()
+            && crate::transforms::fits_auto_apply(&transcript.cleaned)
         {
             lock(&self.machine).transition(id, SessionPhase::Transforming)?;
             self.set_status(format!(
@@ -655,10 +719,13 @@ impl Shared {
         }
         if self.automatic_paste_allowed() {
             let target = lock(&self.focus_target).take();
+            // The live setting: it may change while a take records.
+            let restore = !lock(&self.config).keep_on_clipboard;
             match mumbl_platform::deliver_text_to_checked(
                 &transcript.cleaned,
                 target.as_ref(),
                 is_current,
+                restore,
             )? {
                 mumbl_platform::DeliveryOutcome::Attempted => {
                     *lock(&self.last_delivery) = Some(Delivered {
@@ -737,6 +804,7 @@ impl Shared {
             active.then_some(id)
         };
         if let Some(id) = cancelled_id {
+            self.cue(crate::cues::Cue::Cancel);
             let mut snippet = lock(&self.last_snippet);
             if snippet
                 .as_ref()
@@ -937,7 +1005,8 @@ impl Shared {
             bail!("Dictation started or History was cleared.");
         }
         let outcome = if self.automatic_paste_allowed() {
-            mumbl_platform::deliver_text_to_checked(&text, target.as_ref(), idle)?
+            let restore = !lock(&self.config).keep_on_clipboard;
+            mumbl_platform::deliver_text_to_checked(&text, target.as_ref(), idle, restore)?
         } else {
             mumbl_platform::copy_text(&text)?;
             mumbl_platform::DeliveryOutcome::ManualRequired
@@ -964,12 +1033,12 @@ impl Shared {
         Ok(())
     }
 
-    pub(crate) fn toggle(self: &Arc<Self>) -> Result<()> {
+    pub(crate) fn toggle(self: &Arc<Self>, raw: bool) -> Result<()> {
         let phase = lock(&self.machine).phase();
         if phase == SessionPhase::Recording {
             self.stop_recording()
         } else {
-            self.start_recording()
+            self.start_take(raw).map(|_| ())
         }
     }
 
@@ -1001,7 +1070,7 @@ impl Shared {
                 next.text_cleanup.spoken_clipboard_splice;
             revoked
         };
-        if let Err(error) = save_config(&self.config_path, &next) {
+        if let Err(error) = save_config(&self.config_path, &next, &self.saved_config) {
             if revoked {
                 return Err(error.context(
                     "Disabled for this session. Check this preference after restarting.",
@@ -1016,7 +1085,10 @@ impl Shared {
     pub(crate) fn prewarm_worker(self: &Arc<Self>) {
         let shared = self.clone();
         let generation = self.worker_generation.load(Ordering::SeqCst);
-        let selected = lock(&self.config).model.clone();
+        let (selected, device) = {
+            let config = lock(&self.config);
+            (config.model.clone(), config.compute_device)
+        };
         thread::spawn(move || {
             let model = mumbl_asr::model_path(&selected);
             if !model.is_file() {
@@ -1029,7 +1101,7 @@ impl Shared {
             if shared.worker_generation.load(Ordering::SeqCst) != generation || slot.is_some() {
                 return;
             }
-            let result = WorkerClient::spawn_preferred(&model);
+            let result = WorkerClient::spawn_preferred(&model, device);
             shared
                 .model_load_failed
                 .store(result.is_err(), Ordering::SeqCst);
@@ -1040,6 +1112,14 @@ impl Shared {
                     shared.set_status(format!(
                         "Ready for offline dictation ({backend} inference)."
                     ));
+                }
+                Err(error) if std::env::var("MUMBL_ASR_BACKEND").is_ok() => {
+                    shared.set_error(format!("Could not load {selected} with the backend MUMBL_ASR_BACKEND asks for. Change or unset it and restart Mumbl. {error:#}"));
+                    shared.set_status("Model unavailable. Check MUMBL_ASR_BACKEND.");
+                }
+                Err(error) if device != mumbl_core::ComputeDevice::Auto => {
+                    shared.set_error(format!("Could not load {selected} on the {}. Set Settings → Audio → Compute to Automatic, or open Dictation → All models to repair it. {error:#}", device.label()));
+                    shared.set_status("Model unavailable. Check Settings → Audio → Compute.");
                 }
                 Err(error) => {
                     shared.set_error(format!("Could not load {selected}. Open Dictation → All models to repair it. {error:#}"));
@@ -1053,22 +1133,50 @@ impl Shared {
         if !mumbl_asr::model_path(model).is_file() {
             bail!("model '{model}' is not installed")
         }
+        self.reload_worker("Finish dictating, then choose Use in All models.", |c| {
+            c.model = model.to_owned()
+        })
+    }
+
+    /// Switch between GPU and CPU inference, reloading the model on the new worker.
+    pub(crate) fn set_compute_device(
+        self: &Arc<Self>,
+        device: mumbl_core::ComputeDevice,
+    ) -> Result<()> {
+        let model = mumbl_asr::model_path(&lock(&self.config).model);
+        if device == mumbl_core::ComputeDevice::Gpu && !mumbl_asr::gpu_worker_installed(&model) {
+            bail!("This Mumbl was installed without GPU support.")
+        }
+        self.reload_worker("Finish dictating, then change Compute.", |c| {
+            c.compute_device = device
+        })
+    }
+
+    fn reload_worker(
+        self: &Arc<Self>,
+        busy: &str,
+        change: impl FnOnce(&mut UserConfig),
+    ) -> Result<()> {
         // A cancelled pump can still be waiting for worker startup. Never
         // hold the recording gate while waiting for it to release the slot.
         let mut slot = lock(&self.worker);
         let session = lock(&self.session_gate);
         if phase_busy(lock(&self.machine).phase()) {
-            bail!("Finish dictating, then choose Use in All models.")
+            bail!("{busy}")
         }
-        self.update_config(|c| c.model = model.to_owned())?;
+        self.update_config(change)?;
+        let model = lock(&self.config).model.clone();
         self.worker_generation.fetch_add(1, Ordering::SeqCst);
         self.model_load_failed.store(false, Ordering::SeqCst);
         let old = slot.take();
         drop(slot);
         drop(session);
         drop(old);
-        self.set_status(format!("Loading {model} for offline dictation…"));
-        self.prewarm_worker();
+        // A missing model keeps its own status; it loads once installed.
+        if mumbl_asr::model_path(&model).is_file() {
+            self.set_status(format!("Loading {model} for offline dictation…"));
+            self.prewarm_worker();
+        }
         Ok(())
     }
 }
@@ -1298,6 +1406,42 @@ mod tests {
         shared.mark_dictated();
         assert!(shared.update_config(|c| c.tap_to_toggle = true).is_err());
         assert_eq!(fs::read(path).unwrap(), b"{invalid");
+    }
+
+    #[test]
+    fn one_unreadable_setting_resets_only_itself_and_newer_keys_survive_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        // As a newer build might write it: an unknown mode and an unknown key.
+        let original = br#"{"model":"tiny.en","vocabulary":["Mumbl"],"tap_to_toggle":true,
+            "transforms":{"mode":"future_mode"},"future_setting":{"on":true}}"#;
+        fs::write(&path, original).unwrap();
+        let load = || Shared::from_files(path.clone(), dir.path().join("history.jsonl"), None);
+        let shared = load();
+        assert!(shared.automatic_paste_allowed());
+        let notice = lock(&shared.error).clone().unwrap();
+        assert!(notice.contains("transforms"), "{notice}");
+        {
+            let config = lock(&shared.config);
+            assert_eq!(config.model, "tiny.en");
+            assert_eq!(config.vocabulary, ["Mumbl"]);
+            assert!(config.tap_to_toggle);
+        }
+        let backup = path.with_extension("json.unreadable");
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        assert_eq!(
+            fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        shared.update_config(|c| c.has_dictated = true).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["future_setting"]["on"], true);
+        assert_eq!(saved["has_dictated"], true);
+        // The next launch reads the repaired file cleanly, and the backup is reused.
+        let reloaded = load();
+        assert!(lock(&reloaded.error).is_none());
+        assert!(lock(&reloaded.config).tap_to_toggle);
     }
 
     #[test]
@@ -1769,7 +1913,7 @@ mod tests {
             config.text_cleanup.spoken_clipboard_splice = true;
             config.dictation_signature = "— Voice".into();
         }
-        let run = |speech: &str, app_name: Option<&str>| {
+        let run = |speech: &str, app_name: Option<&str>, raw: bool| {
             let id = lock(&shared.machine).start().unwrap();
             lock(&shared.machine)
                 .transition(id, SessionPhase::Finalizing)
@@ -1785,7 +1929,11 @@ mod tests {
                 duration: Duration::from_secs(1),
                 bytes: 6400,
             };
-            let (text, config) = (speech.to_owned(), lock(&shared.config).clone());
+            let mut config = lock(&shared.config).clone();
+            if raw {
+                config = config.raw();
+            }
+            let text = speech.to_owned();
             let pump = thread::spawn(move || {
                 (
                     Ok(vec![SpokenPiece {
@@ -1803,8 +1951,12 @@ mod tests {
         };
 
         fs::write(&clipboard, "error E0425").unwrap();
-        let delivered = run("please inspect my clipboard today", Some("Firefox"));
+        let delivered = run("please inspect my clipboard today", Some("Firefox"), false);
         assert_eq!(delivered, "Please inspect \"error E0425\" today. — Voice");
+        // A raw take, right after that one in the same window, keeps the words
+        // exactly as heard: no splice, signature, capitals, spacing or join.
+        let delivered = run("[ -f my clipboard ] um", Some("Firefox"), true);
+        assert_eq!(delivered, "[ -f my clipboard ] um");
 
         // Revoking spoken_clipboard_splice mid-recording prevents reading the clipboard at completion.
         fs::write(&clipboard, "secret-token").unwrap();
@@ -1845,7 +1997,7 @@ mod tests {
 
         // All recognised terminals (including xterm-family) never receive the dictation signature.
         for terminal in ["Gnome Terminal", "XTerm", "UXTerm", "URxvt", "Rxvt"] {
-            let term = run("git status", Some(terminal));
+            let term = run("git status", Some(terminal), false);
             assert_eq!(term, "Git status.", "{terminal}");
         }
     }
@@ -1870,15 +2022,89 @@ pub(crate) fn is_soft_failure(error: &anyhow::Error) -> bool {
         .any(|cause| cause.is::<RecordingTooShort>() || cause.is::<NoSpeechDetected>())
 }
 
-fn load_config(path: &Path) -> Result<UserConfig> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(UserConfig::default()),
-        Err(error) => Err(error.into()),
-    }
+#[derive(Default)]
+struct LoadedConfig {
+    config: UserConfig,
+    /// Everything the file held, so keys from a newer build survive a save.
+    saved: serde_json::Map<String, serde_json::Value>,
+    /// Settings this build could not read and reset to their defaults.
+    reset: Vec<String>,
 }
 
-fn save_config(path: &Path, config: &UserConfig) -> Result<()> {
+fn load_config(path: &Path) -> Result<LoadedConfig> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LoadedConfig::default());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let serde_json::Value::Object(saved) = serde_json::from_slice(&bytes)? else {
+        bail!("the settings file is not a JSON object")
+    };
+    if let Ok(config) = serde_json::from_value(serde_json::Value::Object(saved.clone())) {
+        return Ok(LoadedConfig {
+            config,
+            saved,
+            reset: Vec::new(),
+        });
+    }
+    // One unreadable setting (say, written by a newer build) must not reset
+    // the rest: keep every key that still parses, default the others.
+    let serde_json::Value::Object(mut candidate) = serde_json::to_value(UserConfig::default())?
+    else {
+        bail!("default settings are not a JSON object")
+    };
+    let mut reset = Vec::new();
+    for (key, value) in &saved {
+        let previous = candidate.insert(key.clone(), value.clone());
+        let parses =
+            serde_json::from_value::<UserConfig>(serde_json::Value::Object(candidate.clone()))
+                .is_ok();
+        if !parses {
+            match previous {
+                Some(previous) => candidate.insert(key.clone(), previous),
+                None => candidate.remove(key),
+            };
+            reset.push(key.clone());
+        }
+    }
+    let config = serde_json::from_value(serde_json::Value::Object(candidate))?;
+    // Keep the original before any save replaces the unreadable values.
+    let backup = path.with_extension("json.unreadable");
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&backup)
+    {
+        Ok(file) => {
+            let mut file = file;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if fs::read(&backup)? != bytes {
+                bail!(
+                    "{} already holds an older unreadable copy",
+                    backup.display()
+                )
+            }
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(LoadedConfig {
+        config,
+        saved,
+        reset,
+    })
+}
+
+fn save_config(
+    path: &Path,
+    config: &UserConfig,
+    saved: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
     // Older builds reject the whole file without this key. Keep it on disk
     // for downgrades, outside the preferences we read or let users change.
     #[derive(serde::Serialize)]
@@ -1887,15 +2113,25 @@ fn save_config(path: &Path, config: &UserConfig) -> Result<()> {
         config: &'a UserConfig,
         automatic_delivery: bool,
     }
-    let saved = SavedConfig {
+    let saved_config = SavedConfig {
         config,
         automatic_delivery: true,
     };
+    let serde_json::Value::Object(mut output) = serde_json::to_value(&saved_config)? else {
+        bail!("settings are not a JSON object")
+    };
+    // shortcut: only top-level unknown keys survive; nested ones in known
+    // sections are dropped. Upgrade if a newer build adds nested settings.
+    for (key, value) in saved {
+        if !output.contains_key(key) {
+            output.insert(key.clone(), value.clone());
+        }
+    }
     fs::create_dir_all(path.parent().context("config path has no parent")?)?;
     let temporary = path.with_extension("json.tmp");
-    fs::write(&temporary, serde_json::to_vec_pretty(&saved)?)?;
-    fs::rename(temporary, path)?;
-    Ok(())
+    let mut file = fs::File::create(&temporary)?;
+    file.write_all(&serde_json::to_vec_pretty(&output)?)?;
+    crate::history::replace_file(file, &temporary, path)
 }
 
 fn save_snippet(recording: &mumbl_audio::Recording, id: u64) -> Result<PathBuf> {

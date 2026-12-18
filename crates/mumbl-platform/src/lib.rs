@@ -806,11 +806,11 @@ enum PasteTarget<'a> {
 /// Intentionally untargeted delivery for `mumblctl test-insert`. The user
 /// chooses a field during the countdown, even on X11.
 pub fn deliver_text(text: &str) -> Result<DeliveryOutcome> {
-    deliver(text, PasteTarget::CurrentFocus, || true, || true)
+    deliver(text, PasteTarget::CurrentFocus, || true, || true, false)
 }
 
 pub fn deliver_text_to(text: &str, target: Option<&FocusTarget>) -> Result<DeliveryOutcome> {
-    deliver_text_to_checked(text, target, || true)
+    deliver_text_to_checked(text, target, || true, false)
 }
 
 /// Whether the target is a terminal that pastes the clipboard with
@@ -907,12 +907,14 @@ fn x11_paste_keys(terminal: bool, text: &str) -> Option<&'static str> {
 
 /// The caller checks its session before clipboard and keyboard side effects.
 /// On X11 a missing or invalid original window means clipboard only.
+/// `restore` puts the user's previous clipboard back after a paste.
 pub fn deliver_text_to_checked(
     text: &str,
     target: Option<&FocusTarget>,
     is_current: impl Fn() -> bool,
+    restore: bool,
 ) -> Result<DeliveryOutcome> {
-    deliver_text_with_paste_check(text, target, is_current, || true)
+    deliver_text_with_paste_check(text, target, is_current, || true, restore)
 }
 
 /// Revalidate the destination after copying and activating the window.
@@ -922,8 +924,15 @@ pub fn deliver_text_with_paste_check(
     target: Option<&FocusTarget>,
     is_current: impl Fn() -> bool,
     can_paste: impl FnOnce() -> bool,
+    restore: bool,
 ) -> Result<DeliveryOutcome> {
-    deliver(text, PasteTarget::Original(target), is_current, can_paste)
+    deliver(
+        text,
+        PasteTarget::Original(target),
+        is_current,
+        can_paste,
+        restore,
+    )
 }
 
 fn deliver(
@@ -931,6 +940,7 @@ fn deliver(
     destination: PasteTarget<'_>,
     is_current: impl Fn() -> bool,
     can_paste: impl FnOnce() -> bool,
+    restore: bool,
 ) -> Result<DeliveryOutcome> {
     let session = env::var("XDG_SESSION_TYPE").unwrap_or_default();
     let target = match destination {
@@ -949,12 +959,33 @@ fn deliver(
         text
     };
     let keys = x11_paste_keys(terminal, text);
-    deliver_with_steps(
+    // A restore still settling would race this copy or be snapshotted as the user's.
+    let pending = PENDING_RESTORE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(pending) = pending {
+        let _ = pending.join();
+    }
+    // Only a paste may take the clipboard back; a copy-only result must stay.
+    let saved = if restore && ((x11 && keys.is_some()) || wayland) {
+        snapshot_clipboard_for_restore()
+    } else {
+        ClipboardSnapshot::Unavailable
+    };
+    let copied_at = std::cell::Cell::new(None);
+    let outcome = deliver_with_steps(
         text,
         // A copy-only result leaves focus where the user put it.
         if x11 && keys.is_some() { target } else { None },
         is_current,
-        copy_text,
+        |text| {
+            copy_text(text)?;
+            if x11 && saved != ClipboardSnapshot::Unavailable {
+                copied_at.set(x11_clipboard_time());
+            }
+            Ok(())
+        },
         || thread::sleep(Duration::from_millis(80)),
         |target| {
             let mut command = Command::new("xdotool");
@@ -992,7 +1023,109 @@ fn deliver(
                 Ok(false)
             }
         },
-    )
+    )?;
+    if outcome == DeliveryOutcome::Attempted && saved != ClipboardSnapshot::Unavailable {
+        // Off the delivery path, so the session finishes and a new take can start.
+        let text = text.to_owned();
+        let copied_at = copied_at.get();
+        let mut pending = PENDING_RESTORE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *pending = Some(thread::spawn(move || {
+            restore_after_paste(
+                &text,
+                outcome,
+                &saved,
+                // Long enough for a busy app to read the transcript it was pasted.
+                || thread::sleep(Duration::from_secs(1)),
+                // A newer X11 owner, even of the same text, is the user's copy.
+                // shortcut: Wayland has no owner time; a same-text copy there is overwritten.
+                |text| {
+                    // Without a readable X11 owner time, ownership is unknown: keep it.
+                    (!x11 || (copied_at.is_some() && x11_clipboard_time() == copied_at))
+                        && clipboard_holds_text(text)
+                },
+                restore_clipboard,
+            )
+        }));
+    }
+    Ok(outcome)
+}
+
+/// A web-page style copy: HTML plus plain text, and no files or images.
+fn html_with_text(targets: &str) -> bool {
+    let targets: Vec<&str> = targets.lines().map(str::trim).collect();
+    targets.contains(&"text/html")
+        && targets.iter().any(|t| is_plain_text_target(t))
+        && !targets
+            .iter()
+            .any(|t| *t == "text/uri-list" || t.contains("copied-files") || t.starts_with("image/"))
+}
+
+/// The last automatic paste's clipboard restore, while it settles.
+static PENDING_RESTORE: std::sync::Mutex<Option<thread::JoinHandle<()>>> =
+    std::sync::Mutex::new(None);
+
+/// Like `snapshot_clipboard`, but formatted (HTML) text keeps its plain
+/// text: after a paste, losing formatting beats losing the copy. Files and
+/// other formats stay unrestorable.
+fn snapshot_clipboard_for_restore() -> ClipboardSnapshot {
+    let snapshot = snapshot_clipboard();
+    if snapshot != ClipboardSnapshot::Unavailable {
+        return snapshot;
+    }
+    let wayland = env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland");
+    let mut list = Command::new(if wayland { "wl-paste" } else { "xclip" });
+    if wayland {
+        list.arg("--list-types");
+    } else {
+        list.args(["-o", "-selection", "clipboard", "-t", "TARGETS"]);
+    }
+    let targets = bounded_output(list, Duration::from_millis(300), 64 * 1024, true);
+    if !targets.is_some_and(|targets| html_with_text(&targets)) {
+        return ClipboardSnapshot::Unavailable;
+    }
+    let command = if wayland {
+        let mut command = Command::new("wl-paste");
+        command.args(["--no-newline", "--type", "text"]);
+        command
+    } else {
+        let mut command = Command::new("xclip");
+        command.args(["-o", "-selection", "clipboard", "-t", "UTF8_STRING"]);
+        command
+    };
+    match bounded_bytes(
+        command,
+        Duration::from_millis(400),
+        MAX_CLIPBOARD_SNAPSHOT_BYTES + 1,
+        true,
+    ) {
+        Some(bytes) if !bytes.is_empty() && bytes.len() as u64 <= MAX_CLIPBOARD_SNAPSHOT_BYTES => {
+            String::from_utf8(bytes).map_or(ClipboardSnapshot::Unavailable, ClipboardSnapshot::Text)
+        }
+        _ => ClipboardSnapshot::Unavailable,
+    }
+}
+
+/// Put the user's clipboard back after an automatic paste, unless something
+/// newer replaced the transcript meanwhile. Best effort: never fails delivery.
+fn restore_after_paste(
+    text: &str,
+    outcome: DeliveryOutcome,
+    saved: &ClipboardSnapshot,
+    settle: impl FnOnce(),
+    clipboard_holds: impl FnOnce(&str) -> bool,
+    restore: impl FnOnce(&ClipboardSnapshot) -> Result<()>,
+) {
+    if outcome != DeliveryOutcome::Attempted || *saved == ClipboardSnapshot::Unavailable {
+        return;
+    }
+    settle();
+    if clipboard_holds(text)
+        && let Err(error) = restore(saved)
+    {
+        eprintln!("Mumbl could not restore the clipboard: {error:#}");
+    }
 }
 
 /// Whether a helper exited successfully within `timeout`; a slow one is killed.
@@ -1482,7 +1615,8 @@ pub fn active_monitor() -> Option<MonitorRect> {
     monitors.into_iter().next()
 }
 
-pub fn position_overlay(monitor: MonitorRect) {
+/// Moves the overlay to the bottom or top centre of `monitor`.
+pub fn position_overlay(monitor: MonitorRect, top: bool) {
     if !x_display_available() || !command_exists("xdotool") {
         return;
     }
@@ -1495,8 +1629,7 @@ pub fn position_overlay(monitor: MonitorRect) {
             && let Some(window_id) = String::from_utf8_lossy(&search.stdout).lines().next()
             && let Some(window) = window_geometry(window_id)
         {
-            let x = monitor.x + (monitor.width - window.width) / 2;
-            let y = monitor.y + monitor.height - window.height - 48;
+            let (x, y) = overlay_origin(monitor, window, top);
             let _ = Command::new("xdotool")
                 .args(["windowmove", window_id, &x.to_string(), &y.to_string()])
                 .status();
@@ -1504,6 +1637,18 @@ pub fn position_overlay(monitor: MonitorRect) {
         }
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+fn overlay_origin(monitor: MonitorRect, window: MonitorRect, top: bool) -> (i32, i32) {
+    let x = monitor.x + (monitor.width - window.width) / 2;
+    // The pill is drawn in the bottom of the window, with the hover toolbar
+    // above it, so a top window sits just under the edge.
+    let y = if top {
+        monitor.y + 8
+    } else {
+        monitor.y + monitor.height - window.height - 48
+    };
+    (x, y)
 }
 
 fn window_geometry(window_id: &str) -> Option<MonitorRect> {
@@ -1578,6 +1723,24 @@ mod tests {
             .expect("monitor geometry");
         assert_eq!(monitor.x, -1920);
         assert_eq!(monitor.y, 0);
+    }
+
+    #[test]
+    fn overlay_sits_at_the_bottom_or_top_centre_of_its_monitor() {
+        let monitor = MonitorRect {
+            x: 1920,
+            y: 100,
+            width: 2560,
+            height: 1440,
+        };
+        let window = MonitorRect {
+            x: 0,
+            y: 0,
+            width: 196,
+            height: 94,
+        };
+        assert_eq!(overlay_origin(monitor, window, false), (3102, 1398));
+        assert_eq!(overlay_origin(monitor, window, true), (3102, 108));
     }
 
     #[test]
@@ -1670,7 +1833,7 @@ mod tests {
     #[test]
     fn cancelled_delivery_does_not_touch_clipboard() {
         assert_eq!(
-            deliver_text_to_checked("private text", None, || false).unwrap(),
+            deliver_text_to_checked("private text", None, || false, false).unwrap(),
             DeliveryOutcome::Cancelled
         );
     }
@@ -1723,6 +1886,55 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn only_formatted_text_falls_back_to_plain_text() {
+        assert!(html_with_text(
+            "TARGETS\ntext/html\nUTF8_STRING\ntext/plain"
+        ));
+        assert!(!html_with_text(
+            "x-special/gnome-copied-files\ntext/uri-list\nUTF8_STRING"
+        ));
+        assert!(!html_with_text("text/html\nUTF8_STRING\nimage/png"));
+        assert!(!html_with_text("text/html"));
+    }
+
+    #[test]
+    fn automatic_paste_restores_the_previous_clipboard() {
+        let saved = ClipboardSnapshot::Text("user clip".into());
+        let run = |outcome, saved: &ClipboardSnapshot, changed: bool| {
+            let clipboard = RefCell::new("Dictated.".to_owned());
+            restore_after_paste(
+                "Dictated.",
+                outcome,
+                saved,
+                || {
+                    if changed {
+                        *clipboard.borrow_mut() = "newer copy".into();
+                    }
+                },
+                |text| *clipboard.borrow() == text,
+                |snapshot| {
+                    let ClipboardSnapshot::Text(text) = snapshot else {
+                        bail!("unexpected snapshot")
+                    };
+                    *clipboard.borrow_mut() = text.clone();
+                    Ok(())
+                },
+            );
+            clipboard.into_inner()
+        };
+        assert_eq!(run(DeliveryOutcome::Attempted, &saved, false), "user clip");
+        // A manual paste needs the transcript; a newer copy is the user's.
+        assert_eq!(
+            run(DeliveryOutcome::ManualRequired, &saved, false),
+            "Dictated."
+        );
+        assert_eq!(run(DeliveryOutcome::Attempted, &saved, true), "newer copy");
+        // Nothing restorable (or restore turned off) leaves the transcript.
+        let none = ClipboardSnapshot::Unavailable;
+        assert_eq!(run(DeliveryOutcome::Attempted, &none, false), "Dictated.");
     }
 
     #[test]
@@ -1835,7 +2047,8 @@ mod tests {
             let log = fs::read_to_string(dir.join("log")).unwrap_or_default();
             (outcome, log.lines().any(|line| line.starts_with("key ")))
         };
-        let automatic = || deliver_text_to_checked("text", focused_window().as_ref(), || true);
+        let automatic =
+            || deliver_text_to_checked("text", focused_window().as_ref(), || true, false);
         // A failed or empty window lookup copies only.
         assert_eq!(
             run("fail", &automatic),

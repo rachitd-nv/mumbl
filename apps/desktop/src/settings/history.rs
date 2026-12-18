@@ -510,11 +510,10 @@ pub(super) fn rewrite_history_by_style(
     } else {
         entry.text.as_str()
     };
-    let cleaned = mumbl_core::clean_text_with_options(
-        source,
-        &config.replacements,
-        &style.options(&config.text_cleanup),
-    );
+    let mut options = style.options(&config.text_cleanup);
+    options.vocabulary = config.vocabulary.clone();
+    options.sounds_like = config.sounds_like_replacements();
+    let cleaned = mumbl_core::clean_text_with_options(source, &config.replacements, &options);
     style.finish(cleaned)
 }
 
