@@ -90,6 +90,9 @@ pub(crate) struct Shared {
     pub(crate) pump: Mutex<Option<ChunkPump>>,
     worker: Mutex<Option<(PathBuf, WorkerClient)>>,
     worker_generation: AtomicU64,
+    /// A wired microphone to use while the system default is Bluetooth,
+    /// refreshed in the background so a take never waits on `pactl`.
+    bluetooth_fallback: Mutex<Option<String>>,
     /// Failed startup for the configured model, even after its error banner was dismissed.
     pub(crate) model_load_failed: AtomicBool,
     config_load_failed: bool,
@@ -231,6 +234,7 @@ impl Shared {
             pump: Mutex::new(None),
             worker: Mutex::new(None),
             worker_generation: AtomicU64::new(0),
+            bluetooth_fallback: Mutex::new(None),
             model_load_failed: AtomicBool::new(false),
             config_load_failed: false,
             saved_config: serde_json::Map::new(),
@@ -327,7 +331,7 @@ impl Shared {
             config = config.raw();
         }
         match Recorder::start_with(
-            config.microphone.as_deref(),
+            self.capture_source(&config).as_deref(),
             SegmenterConfig::streaming(config.streaming),
         ) {
             Ok(mut recorder) => {
@@ -1082,6 +1086,27 @@ impl Shared {
         Ok(())
     }
 
+    /// The pinned microphone, or a wired one in place of a Bluetooth default.
+    pub(crate) fn capture_source(&self, config: &UserConfig) -> Option<String> {
+        config.microphone.clone().or_else(|| {
+            config
+                .avoid_bluetooth_microphone
+                .then(|| lock(&self.bluetooth_fallback).clone())
+                .flatten()
+        })
+    }
+
+    /// Kept current even with the setting off, so turning it on applies at once.
+    /// [`Self::capture_source`] for the saved settings, for display.
+    pub(crate) fn recording_source(&self) -> Option<String> {
+        self.capture_source(&lock(&self.config))
+    }
+
+    pub(crate) fn refresh_bluetooth_fallback(&self) {
+        let fallback = mumbl_platform::non_bluetooth_default_source();
+        *lock(&self.bluetooth_fallback) = fallback;
+    }
+
     pub(crate) fn prewarm_worker(self: &Arc<Self>) {
         let shared = self.clone();
         let generation = self.worker_generation.load(Ordering::SeqCst);
@@ -1212,6 +1237,26 @@ mod tests {
         );
         shared.config_path = path.with_extension("config");
         Arc::new(shared)
+    }
+
+    #[test]
+    fn a_pinned_microphone_or_the_setting_decides_the_bluetooth_fallback() {
+        let shared = isolated_shared(tempfile::tempdir().unwrap().path().join("h.jsonl"));
+        let mut config = UserConfig::default();
+        assert_eq!(shared.capture_source(&config), None);
+        *lock(&shared.bluetooth_fallback) = Some("alsa_input.usb-mic".into());
+        assert_eq!(
+            shared.capture_source(&config).as_deref(),
+            Some("alsa_input.usb-mic")
+        );
+        config.avoid_bluetooth_microphone = false;
+        assert_eq!(shared.capture_source(&config), None);
+        config.microphone = Some("bluez_input.headset".into());
+        config.avoid_bluetooth_microphone = true;
+        assert_eq!(
+            shared.capture_source(&config).as_deref(),
+            Some("bluez_input.headset")
+        );
     }
 
     fn transcript(id: u64) -> mumbl_core::Transcript {

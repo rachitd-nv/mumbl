@@ -243,6 +243,10 @@ pub struct UserConfig {
     pub sound_effect_volume: f32,
     #[serde(default)]
     pub sound_theme: SoundTheme,
+    /// With the system default microphone, record from a wired or built-in
+    /// one when the default is a Bluetooth headset.
+    #[serde(default = "default_true")]
+    pub avoid_bluetooth_microphone: bool,
 }
 
 fn default_sound_volume() -> f32 {
@@ -383,6 +387,7 @@ impl Default for UserConfig {
             tap_to_toggle: false,
             dictation_signature: String::new(),
             sound_effects: false,
+            avoid_bluetooth_microphone: true,
             sound_effect_volume: default_sound_volume(),
             sound_theme: SoundTheme::default(),
             indicator_position: IndicatorPosition::Bottom,
@@ -1145,6 +1150,7 @@ mod tests {
         assert!(!config.keep_history);
         assert_eq!(config.indicator_position, IndicatorPosition::Bottom);
         assert_eq!(config.compute_device, ComputeDevice::Auto);
+        assert!(config.avoid_bluetooth_microphone);
         assert!(!config.keep_on_clipboard);
         let opted_in: UserConfig = serde_json::from_str(
             r#"{"microphone":null,"model":"base.en","automatic_delivery":true,"keep_history":true}"#,

@@ -75,6 +75,8 @@ fn main() -> Result<()> {
         },
         ..Default::default()
     };
+    // Once before the UI, so the first take or onboarding mic check uses it.
+    shared.refresh_bluetooth_fallback();
     let result = eframe::run_native(
         "Mumbl",
         options,
@@ -83,6 +85,13 @@ fn main() -> Result<()> {
             shared.set_context(cc.egui_ctx.clone());
             start_push_to_talk(shared.clone());
             shared.prewarm_worker();
+            let audio = shared.clone();
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    audio.refresh_bluetooth_fallback();
+                }
+            });
             Ok(Box::new(MumblApp::new(
                 shared,
                 InputShape::new(cc),
