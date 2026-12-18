@@ -1047,6 +1047,11 @@ impl Shared {
     }
 
     /// Kept current even with the setting off, so turning it on applies at once.
+    /// [`Self::capture_source`] for the saved settings, for display.
+    pub(crate) fn recording_source(&self) -> Option<String> {
+        self.capture_source(&lock(&self.config))
+    }
+
     pub(crate) fn refresh_bluetooth_fallback(&self) {
         let fallback = mumbl_platform::non_bluetooth_default_source();
         *lock(&self.bluetooth_fallback) = fallback;

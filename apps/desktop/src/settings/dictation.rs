@@ -142,16 +142,13 @@ impl MumblApp {
     }
 
     pub(super) fn microphone_row(&mut self, ui: &mut Ui) {
-        let (current, avoid_bluetooth) = {
-            let config = lock(&self.shared.config);
-            (config.microphone.clone(), config.avoid_bluetooth_microphone)
-        };
+        let current = lock(&self.shared.config).microphone.clone();
         let mut next = current.clone();
+        let recording = self.shared.recording_source();
         let desktop = self.settings_cache.desktop();
-        let fallback = desktop
-            .bluetooth_fallback
+        let fallback = recording
             .as_deref()
-            .filter(|_| avoid_bluetooth && current.is_none())
+            .filter(|_| current.is_none())
             .and_then(|name| desktop.device(Some(name)));
         let detail = match (
             desktop.report.is_some(),

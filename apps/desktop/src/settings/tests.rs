@@ -51,7 +51,6 @@ fn fixture(page: SettingsPage, device: &str) -> MumblApp {
     let desktop = feedback::Desktop {
         report,
         default_source: Some("mic".into()),
-        bluetooth_fallback: None,
         snippets: "/home/demo/.local/share/mumbl/snippets".into(),
     };
     let models = feedback::Models {

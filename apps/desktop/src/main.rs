@@ -75,6 +75,8 @@ fn main() -> Result<()> {
         },
         ..Default::default()
     };
+    // Once before the UI, so the first take or onboarding mic check uses it.
+    shared.refresh_bluetooth_fallback();
     let result = eframe::run_native(
         "Mumbl",
         options,
@@ -86,8 +88,8 @@ fn main() -> Result<()> {
             let audio = shared.clone();
             std::thread::spawn(move || {
                 loop {
-                    audio.refresh_bluetooth_fallback();
                     std::thread::sleep(std::time::Duration::from_secs(5));
+                    audio.refresh_bluetooth_fallback();
                 }
             });
             Ok(Box::new(MumblApp::new(

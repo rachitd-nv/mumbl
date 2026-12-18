@@ -12,8 +12,6 @@ const COPY_FEEDBACK: Duration = Duration::from_millis(1500);
 pub(super) struct Desktop {
     pub report: Option<mumbl_platform::CapabilityReport>,
     pub default_source: Option<String>,
-    /// What a dictation records instead of a Bluetooth system default.
-    pub bluetooth_fallback: Option<String>,
     pub snippets: std::path::PathBuf,
 }
 
@@ -21,15 +19,9 @@ impl Desktop {
     fn read() -> Self {
         let mut report = mumbl_platform::doctor();
         report.audio_sources.retain(|source| !source.monitor);
-        let default_source = mumbl_platform::default_audio_source_name();
-        let bluetooth_fallback = default_source
-            .as_deref()
-            .filter(|name| mumbl_platform::is_bluetooth_source(name))
-            .and_then(|_| mumbl_platform::pick_non_bluetooth_source(&report.audio_sources));
         Self {
             report: Some(report),
-            default_source,
-            bluetooth_fallback,
+            default_source: mumbl_platform::default_audio_source_name(),
             snippets: mumbl_platform::snippets_dir(),
         }
     }

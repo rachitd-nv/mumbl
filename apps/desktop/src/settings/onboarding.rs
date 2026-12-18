@@ -756,8 +756,7 @@ impl MumblApp {
             if phase_busy(phase) {
                 ob.microphone = None;
             } else if ob.listen && ob.microphone.is_none() && ob.microphone_error.is_none() {
-                let config = lock(&self.shared.config).clone();
-                let source = self.shared.capture_source(&config);
+                let source = self.shared.recording_source();
                 match mumbl_audio::Recorder::start(source.as_deref()) {
                     Ok(recorder) => ob.microphone = Some(recorder),
                     Err(error) => ob.microphone_error = Some(format!("{error:#}")),
@@ -938,9 +937,10 @@ impl MumblApp {
     fn onboarding_microphone(&mut self, ui: &mut Ui, ob: &mut Onboarding) {
         let current = lock(&self.shared.config).microphone.clone();
         let mut next = current.clone();
+        let recording = self.shared.recording_source();
         let desktop = self.settings_cache.desktop();
         let name = desktop
-            .device(current.as_deref())
+            .device(recording.as_deref())
             .unwrap_or("System default")
             .to_owned();
         let response = value_button(ui, "Microphone", &name, Icon::Down);

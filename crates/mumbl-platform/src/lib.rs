@@ -118,10 +118,35 @@ pub fn doctor() -> CapabilityReport {
 }
 
 pub fn list_audio_sources() -> Vec<AudioSource> {
-    if let Some(output) = pactl_output(&["-f", "json", "list", "sources"])
-        && let Ok(sources) = serde_json::from_str::<Vec<serde_json::Value>>(&output)
+    if let Some(sources) = pactl_output(&["-f", "json", "list", "sources"])
+        .and_then(|output| parse_sources_json(&output))
     {
-        return sources
+        return sources;
+    }
+    pactl_output(&["list", "short", "sources"])
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let id = fields.next()?.to_string();
+            let name = fields.next()?.to_string();
+            Some(AudioSource {
+                monitor: name.ends_with(".monitor"),
+                // Without JSON nothing says the mic works; never pick it automatically.
+                unusable: true,
+                id,
+                description: name.clone(),
+                name,
+            })
+        })
+        .collect()
+}
+
+/// Sources from `pactl -f json list sources`; `None` if it isn't that JSON.
+fn parse_sources_json(output: &str) -> Option<Vec<AudioSource>> {
+    let sources = serde_json::from_str::<Vec<serde_json::Value>>(output).ok()?;
+    Some(
+        sources
             .into_iter()
             .filter_map(|source| {
                 let id = source.get("index")?.to_string();
@@ -158,24 +183,8 @@ pub fn list_audio_sources() -> Vec<AudioSource> {
                     unusable,
                 })
             })
-            .collect();
-    }
-    pactl_output(&["list", "short", "sources"])
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split('\t');
-            let id = fields.next()?.to_string();
-            let name = fields.next()?.to_string();
-            Some(AudioSource {
-                monitor: name.ends_with(".monitor"),
-                unusable: false,
-                id,
-                description: name.clone(),
-                name,
-            })
-        })
-        .collect()
+            .collect(),
+    )
 }
 
 pub fn default_audio_source_name() -> Option<String> {
@@ -209,7 +218,8 @@ pub fn pick_non_bluetooth_source(sources: &[AudioSource]) -> Option<String> {
 
 fn pactl_output(args: &[&str]) -> Option<String> {
     let mut command = Command::new("pactl");
-    command.args(args);
+    // pactl translates values such as port availability; compare them in English.
+    command.args(args).env("LC_ALL", "C.UTF-8");
     // Multi-device JSON can exceed the text selection limit.
     bounded_output(command, Duration::from_secs(1), 4 * 1024 * 1024, true)
 }
@@ -1749,6 +1759,36 @@ mod tests {
         fs,
         os::unix::fs::PermissionsExt,
     };
+
+    #[test]
+    fn reads_mute_and_the_active_port_from_pactl_json() {
+        let sources = parse_sources_json(
+            r#"[{"index":1,"name":"alsa_input.pci.analog-stereo","description":"Built-in",
+                 "mute":false,"active_port":"analog-input-mic","properties":{},
+                 "ports":[{"name":"analog-input-internal","availability":"available"},
+                          {"name":"analog-input-mic","availability":"not available"}]},
+                {"index":2,"name":"alsa_input.usb-mic.mono-fallback","description":"USB",
+                 "mute":true,"active_port":"analog-input-mic","properties":{},
+                 "ports":[{"name":"analog-input-mic","availability":"availability unknown"}]},
+                {"index":3,"name":"alsa_input.usb-cam.mono-fallback","description":"Webcam",
+                 "mute":false,"active_port":"analog-input-mic","properties":{},
+                 "ports":[{"name":"analog-input-mic","availability":"availability unknown"}]},
+                {"index":4,"name":"alsa_output.hdmi.monitor","description":"Monitor",
+                 "mute":false,"active_port":null,"properties":{"device.class":"monitor"},
+                 "ports":[]}]"#,
+        )
+        .unwrap();
+        let flags: Vec<_> = sources.iter().map(|s| (s.unusable, s.monitor)).collect();
+        assert_eq!(
+            flags,
+            [(true, false), (true, false), (false, false), (false, true)]
+        );
+        assert_eq!(
+            pick_non_bluetooth_source(&sources).as_deref(),
+            Some("alsa_input.usb-cam.mono-fallback")
+        );
+        assert!(parse_sources_json("Failed to connect").is_none());
+    }
 
     #[test]
     fn a_bluetooth_default_falls_back_to_a_wired_microphone_only() {

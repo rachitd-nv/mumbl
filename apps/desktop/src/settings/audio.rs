@@ -4,7 +4,7 @@ impl MumblApp {
     pub(crate) fn settings_audio(&mut self, ui: &mut egui::Ui) {
         section(ui, "Recording");
         group(ui, |ui| {
-            let source = lock(&self.shared.config).microphone.clone();
+            let source = self.shared.recording_source();
             let current = self
                 .settings_cache
                 .desktop()
