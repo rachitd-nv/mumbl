@@ -114,6 +114,11 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
                     message = Some(format!("{verb} {}.", term.trim()));
                 })
         }
+        // Defaults stand in for an unreadable config; don't pass them off as a backup.
+        ControlCommand::VocabularyExport if shared.config_load_failed => Err(anyhow::anyhow!(
+            "Fix {} and restart Mumbl before exporting the vocabulary.",
+            shared.config_path.display()
+        )),
         ControlCommand::VocabularyExport => {
             let entries = lock(&shared.config).vocabulary_entries();
             message = Some(mumbl_core::vocabulary_csv(&entries));
@@ -126,7 +131,7 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
                 .find(|v| invalid_vocabulary(&v.term, &v.sounds_like))
             {
                 Err(anyhow::anyhow!(
-                    "Nothing imported: the row for {} contains a control character.",
+                    "Nothing imported: the row for {} has a comma or a control character such as a tab inside a cell.",
                     row.term.escape_debug()
                 ))
             } else {
@@ -138,8 +143,10 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
                         }
                     })
                     .map(|()| {
-                        let updated = entries.len() - added;
-                        message = Some(format!("Added {added} terms, updated {updated}."));
+                        message = Some(format!(
+                            "Imported {} rows: {added} new terms.",
+                            entries.len()
+                        ));
                     })
             }
         }
@@ -495,12 +502,17 @@ mod tests {
                 ControlCommand::VocabularyImport { csv: csv.into() },
             )
         };
-        let bad = import("Mumbl,mumble\nTab\tTerm\n");
-        assert!(!bad.ok);
+        for bad in [
+            "Mumbl,mumble\nTab\tTerm\n",
+            "Mumbl,mumble\nGood,\talias\n",
+            "\"Acme, Inc.\"\n",
+        ] {
+            assert!(!import(bad).ok, "{bad:?}");
+        }
         assert_eq!(lock(&shared.config).vocabulary, ["NeMo"]);
         assert_eq!(
             import("nemo,knee mo\nMumbl,mumble\n").message,
-            "Added 1 terms, updated 1."
+            "Imported 2 rows: 1 new terms."
         );
         assert_eq!(
             exchange(shared.clone(), ControlCommand::VocabularyExport).message,

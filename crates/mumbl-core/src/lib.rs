@@ -120,14 +120,21 @@ pub fn vocabulary_text(vocabulary: &[VocabularyEntry]) -> String {
 }
 
 /// One row per term: the term, then its misheard spellings, e.g.
-/// `NeMo,nemo,neemo`. Terms and spellings can't contain commas, so no quoting.
+/// `NeMo,nemo,neemo`. Cells with commas, quotes or edge spaces are quoted.
 pub fn vocabulary_csv(vocabulary: &[VocabularyEntry]) -> String {
+    let cell = |c: &String| {
+        if c.contains([',', '"']) || c.trim() != c {
+            format!("\"{}\"", c.replace('"', "\"\""))
+        } else {
+            c.clone()
+        }
+    };
     vocabulary
         .iter()
         .map(|v| {
             std::iter::once(&v.term)
                 .chain(&v.sounds_like)
-                .cloned()
+                .map(cell)
                 .collect::<Vec<_>>()
                 .join(",")
         })
@@ -135,20 +142,30 @@ pub fn vocabulary_csv(vocabulary: &[VocabularyEntry]) -> String {
         .join("\n")
 }
 
-/// Reads rows written by [`vocabulary_csv`], or by a spreadsheet that quotes
-/// its cells. Blank rows and empty cells are skipped.
+/// Reads rows written by [`vocabulary_csv`] or a spreadsheet, one term per
+/// line. Spaces around cells, blank rows, empty cells and rows with an empty
+/// first cell are skipped. Tabs and other control characters are kept so the
+/// caller can reject them.
 pub fn parse_vocabulary_csv(csv: &str) -> Vec<VocabularyEntry> {
     csv.trim_start_matches('\u{feff}')
         .lines()
         .filter_map(|row| {
-            let mut cells = row.split(',').map(|c| {
-                let c = c.trim();
-                c.strip_prefix('"')
-                    .and_then(|c| c.strip_suffix('"'))
-                    .unwrap_or(c)
-                    .trim()
-                    .to_owned()
-            });
+            let mut cells = vec![String::new()];
+            let mut quoted = false;
+            let mut chars = row.chars().peekable();
+            while let Some(c) = chars.next() {
+                let cell = cells.last_mut().expect("starts with one cell");
+                match c {
+                    '"' if quoted && chars.peek() == Some(&'"') => {
+                        chars.next();
+                        cell.push('"');
+                    }
+                    '"' => quoted = !quoted,
+                    ',' if !quoted => cells.push(String::new()),
+                    c => cell.push(c),
+                }
+            }
+            let mut cells = cells.into_iter().map(|c| c.trim_matches(' ').to_owned());
             let term = cells.next().filter(|t| !t.is_empty())?;
             Some(VocabularyEntry {
                 term,
@@ -1248,6 +1265,24 @@ mod tests {
         assert_eq!(
             vocabulary_csv(&config.vocabulary_entries()),
             "NeMo,nemo,neemo\nKubernetes\nMumbl,mumble"
+        );
+
+        // Commas and quotes inside a cell survive the round trip.
+        let odd = vec![VocabularyEntry {
+            term: "Acme, Inc.".into(),
+            sounds_like: vec!["say \"hi\"".into(), " edge ".into()],
+        }];
+        let csv = vocabulary_csv(&odd);
+        assert_eq!(csv, "\"Acme, Inc.\",\"say \"\"hi\"\"\",\" edge \"");
+        assert_eq!(parse_vocabulary_csv(&csv)[0].term, "Acme, Inc.");
+        assert_eq!(
+            parse_vocabulary_csv(&csv)[0].sounds_like,
+            ["say \"hi\"", "edge"]
+        );
+        // Tabs are kept for the caller to reject.
+        assert_eq!(
+            parse_vocabulary_csv("Bad,\talias")[0].sounds_like,
+            ["\talias"]
         );
     }
 

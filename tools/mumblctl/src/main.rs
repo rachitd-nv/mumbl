@@ -155,14 +155,16 @@ fn exchange(socket: &Path, command: &ControlCommand) -> Result<ControlResponse> 
 }
 
 fn print_response(response: ControlResponse) -> Result<()> {
-    // An empty vocabulary lists nothing.
-    if !response.message.is_empty() {
-        println!("{}", response.message);
+    // An empty vocabulary lists nothing. Errors go to stderr so a redirected
+    // `vocabulary export` never saves one as CSV.
+    if response.ok {
+        if !response.message.is_empty() {
+            println!("{}", response.message);
+        }
+        return Ok(());
     }
-    if !response.ok {
-        bail!("command failed")
-    }
-    Ok(())
+    eprintln!("{}", response.message);
+    bail!("command failed")
 }
 
 fn launch_mumbl() -> Result<()> {
