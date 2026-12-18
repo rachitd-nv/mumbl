@@ -69,7 +69,7 @@ impl MumblApp {
                 |ui| {
                     let before = idle;
                     let label = match idle {
-                        None => "Never".to_owned(),
+                        None | Some(0) => "Never".to_owned(),
                         Some(60) => "After 1 hour".to_owned(),
                         Some(minutes) => format!("After {minutes} min"),
                     };

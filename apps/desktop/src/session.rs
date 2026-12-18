@@ -323,7 +323,7 @@ impl Shared {
         *lock(&self.focus_target) = focus;
         // Reload a model unloaded while idle during the recording, not after it.
         if self.worker.try_lock().is_ok_and(|slot| slot.is_none()) {
-            self.prewarm_worker();
+            self.prewarm_worker(false);
         }
         let mut config = lock(&self.config).clone();
         if raw {
@@ -1042,7 +1042,9 @@ impl Shared {
         Ok(())
     }
 
-    pub(crate) fn prewarm_worker(self: &Arc<Self>) {
+    /// `announce: false` loads for a take in progress, which owns the status
+    /// line; load errors still show.
+    pub(crate) fn prewarm_worker(self: &Arc<Self>, announce: bool) {
         let shared = self.clone();
         let generation = self.worker_generation.load(Ordering::SeqCst);
         let (selected, device) = {
@@ -1070,8 +1072,7 @@ impl Shared {
                     let backend = worker.backend().to_owned();
                     *slot = Some((model, worker));
                     *lock(&shared.worker_used) = Instant::now();
-                    // A take that started the reload keeps its own status.
-                    if !phase_busy(lock(&shared.machine).phase()) {
+                    if announce {
                         shared.set_status(format!(
                             "Ready for offline dictation ({backend} inference)."
                         ));
@@ -1079,15 +1080,21 @@ impl Shared {
                 }
                 Err(error) if std::env::var("MUMBL_ASR_BACKEND").is_ok() => {
                     shared.set_error(format!("Could not load {selected} with the backend MUMBL_ASR_BACKEND asks for. Change or unset it and restart Mumbl. {error:#}"));
-                    shared.set_status("Model unavailable. Check MUMBL_ASR_BACKEND.");
+                    if announce {
+                        shared.set_status("Model unavailable. Check MUMBL_ASR_BACKEND.");
+                    }
                 }
                 Err(error) if device != mumbl_core::ComputeDevice::Auto => {
                     shared.set_error(format!("Could not load {selected} on the {}. Set Settings → Audio → Compute to Automatic, or open Dictation → All models to repair it. {error:#}", device.label()));
-                    shared.set_status("Model unavailable. Check Settings → Audio → Compute.");
+                    if announce {
+                        shared.set_status("Model unavailable. Check Settings → Audio → Compute.");
+                    }
                 }
                 Err(error) => {
                     shared.set_error(format!("Could not load {selected}. Open Dictation → All models to repair it. {error:#}"));
-                    shared.set_status("Model unavailable. Open Dictation → All models.");
+                    if announce {
+                        shared.set_status("Model unavailable. Open Dictation → All models.");
+                    }
                 }
             }
         });
@@ -1173,7 +1180,7 @@ impl Shared {
         // A missing model keeps its own status; it loads once installed.
         if mumbl_asr::model_path(&model).is_file() {
             self.set_status(format!("Loading {model} for offline dictation…"));
-            self.prewarm_worker();
+            self.prewarm_worker(true);
         }
         Ok(())
     }
