@@ -69,6 +69,38 @@ impl MumblApp {
                     shared.repaint();
                 });
             }
+            rule(ui);
+            let mut idle = lock(&self.shared.config).unload_idle_minutes;
+            control_row(
+                ui,
+                "Unload when idle",
+                "Frees memory. The next dictation reloads the model.",
+                120.,
+                |ui| {
+                    let before = idle;
+                    let label = match idle {
+                        None | Some(0) => "Never".to_owned(),
+                        Some(60) => "After 1 hour".to_owned(),
+                        Some(minutes) => format!("After {minutes} min"),
+                    };
+                    let response = value_button(ui, "Unload when idle", &label, Icon::Down);
+                    picker(
+                        &response,
+                        140.,
+                        &mut idle,
+                        [
+                            (None, "Never"),
+                            (Some(5), "After 5 min"),
+                            (Some(15), "After 15 min"),
+                            (Some(30), "After 30 min"),
+                            (Some(60), "After 1 hour"),
+                        ],
+                    );
+                    if idle != before {
+                        self.edit_config(|c| c.unload_idle_minutes = idle);
+                    }
+                },
+            );
         });
         ui.add_space(24.);
         section(ui, "Sound cues");
