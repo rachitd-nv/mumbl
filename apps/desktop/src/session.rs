@@ -1225,8 +1225,18 @@ mod tests {
         .unwrap();
         fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
         let model = dir.path().join("model.bin");
-        *lock(&shared.worker) =
-            Some((model.clone(), WorkerClient::spawn(&worker, &model).unwrap()));
+        // A test forking in parallel can briefly hold the new script open
+        // (ETXTBSY, see #28), so retry the spawn.
+        let spawn = || {
+            (0..50)
+                .find_map(|_| {
+                    WorkerClient::spawn(&worker, &model)
+                        .inspect_err(|_| thread::sleep(Duration::from_millis(20)))
+                        .ok()
+                })
+                .expect("fake worker starts")
+        };
+        *lock(&shared.worker) = Some((model.clone(), spawn()));
         let idle_for = |minutes: u64| {
             *lock(&shared.worker_used) = Instant::now() - Duration::from_secs(minutes * 60);
         };
@@ -1256,8 +1266,7 @@ mod tests {
             "Dictation failed; no text was inserted."
         );
 
-        *lock(&shared.worker) =
-            Some((model.clone(), WorkerClient::spawn(&worker, &model).unwrap()));
+        *lock(&shared.worker) = Some((model.clone(), spawn()));
         shared.set_status("Ready for offline dictation (cpu inference).");
         // A hand-edited 0 means never, not "right away".
         lock(&shared.config).unload_idle_minutes = Some(0);
