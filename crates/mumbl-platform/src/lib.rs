@@ -212,7 +212,7 @@ pub fn non_bluetooth_default_source() -> Option<String> {
 pub fn pick_non_bluetooth_source(sources: &[AudioSource]) -> Option<String> {
     sources
         .iter()
-        .find(|s| s.name.starts_with("alsa_input.") && !s.unusable)
+        .find(|s| s.name.starts_with("alsa_input.") && !s.monitor && !s.unusable)
         .map(|s| s.name.clone())
 }
 
