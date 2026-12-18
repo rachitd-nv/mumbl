@@ -52,7 +52,7 @@ fn main() -> Result<()> {
         Some("vocabulary") => send(vocabulary_command(&args[2..])?)?,
         _ => {
             println!(
-                "mumblctl <doctor [--json]|install-model [NAME|parakeet|silero-vad]|bind-gnome|test-insert TEXT|toggle [--raw]|start [--raw]|stop|cancel|show|setup|status|copy-last|paste-last|transform|transform-field|vocabulary list|vocabulary add TERM [--sounds-like A,B]|vocabulary remove TERM>"
+                "mumblctl <doctor [--json]|install-model [NAME|parakeet|silero-vad]|bind-gnome|test-insert TEXT|toggle [--raw]|start [--raw]|stop|cancel|show|setup|status|copy-last|paste-last|transform|transform-field|vocabulary list|vocabulary add TERM [--sounds-like A,B]|vocabulary remove TERM|vocabulary export|vocabulary import FILE.csv>"
             );
         }
     }
@@ -65,8 +65,7 @@ fn raw(args: &[String]) -> bool {
 }
 
 fn vocabulary_command(args: &[String]) -> Result<ControlCommand> {
-    const USAGE: &str =
-        "usage: mumblctl vocabulary list | add TERM [--sounds-like A,B] | remove TERM";
+    const USAGE: &str = "usage: mumblctl vocabulary list | add TERM [--sounds-like A,B] | remove TERM | export | import FILE.csv";
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     Ok(match args.as_slice() {
         ["list"] => ControlCommand::VocabularyList,
@@ -80,6 +79,10 @@ fn vocabulary_command(args: &[String]) -> Result<ControlCommand> {
         },
         ["remove", term] => ControlCommand::VocabularyRemove {
             term: (*term).to_owned(),
+        },
+        ["export"] => ControlCommand::VocabularyExport,
+        ["import", file] => ControlCommand::VocabularyImport {
+            csv: std::fs::read_to_string(file).with_context(|| format!("Could not read {file}"))?,
         },
         _ => bail!(USAGE),
     })
@@ -152,14 +155,16 @@ fn exchange(socket: &Path, command: &ControlCommand) -> Result<ControlResponse> 
 }
 
 fn print_response(response: ControlResponse) -> Result<()> {
-    // An empty vocabulary lists nothing.
-    if !response.message.is_empty() {
-        println!("{}", response.message);
+    // An empty vocabulary lists nothing. Errors go to stderr so a redirected
+    // `vocabulary export` never saves one as CSV.
+    if response.ok {
+        if !response.message.is_empty() {
+            println!("{}", response.message);
+        }
+        return Ok(());
     }
-    if !response.ok {
-        bail!("command failed")
-    }
-    Ok(())
+    eprintln!("{}", response.message);
+    bail!("command failed")
 }
 
 fn launch_mumbl() -> Result<()> {
@@ -458,6 +463,18 @@ mod tests {
             parse(&["remove", "NeMo"]).unwrap(),
             r#"{"command":"vocabulary_remove","term":"NeMo"}"#
         );
+        assert_eq!(
+            parse(&["export"]).unwrap(),
+            r#"{"command":"vocabulary_export"}"#
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("vocabulary.csv");
+        std::fs::write(&file, "NeMo,nemo\n").unwrap();
+        assert_eq!(
+            parse(&["import", file.to_str().unwrap()]).unwrap(),
+            r#"{"command":"vocabulary_import","csv":"NeMo,nemo\n"}"#
+        );
+        assert!(parse(&["import", "/nonexistent/vocabulary.csv"]).is_err());
         assert!(parse(&["add"]).is_err());
         assert!(parse(&["add", "NeMo", "--sounds-like"]).is_err());
     }

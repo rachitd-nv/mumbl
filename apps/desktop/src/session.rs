@@ -95,7 +95,7 @@ pub(crate) struct Shared {
     bluetooth_fallback: Mutex<Option<String>>,
     /// Failed startup for the configured model, even after its error banner was dismissed.
     pub(crate) model_load_failed: AtomicBool,
-    config_load_failed: bool,
+    pub(crate) config_load_failed: bool,
     /// The settings file as loaded; keys this build doesn't know are written back.
     saved_config: serde_json::Map<String, serde_json::Value>,
     config_write: Mutex<()>,

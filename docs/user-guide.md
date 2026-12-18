@@ -303,6 +303,15 @@ mumblctl vocabulary remove NeMo
 
 Each spelling becomes a whole-word replacement that ignores case, so `nemo` and `Neemo` both become `NeMo`, while `nemotron` stays as it is. Spellings run after your phrase replacements, so a phrase replacement still sees what the speech model heard, and a spelling also applies to the text a phrase replacement wrote. Only the term itself is passed to the speech model. `add` merges new spellings into a term that is already listed, ignoring case. A term or spelling can't contain a comma. Settings lists the spellings under the vocabulary; removing a term there removes its spellings too. If you are editing the vocabulary in Settings when `mumblctl` changes it, the list you save in Settings replaces the change, as with any other setting. A spelling whose term contains a period can still produce stray text; see #142. Older Mumbl versions keep the terms but ignore the spellings.
 
+To move a vocabulary between machines or edit it in a spreadsheet, use CSV:
+
+```bash
+mumblctl vocabulary export > vocabulary.csv
+mumblctl vocabulary import vocabulary.csv
+```
+
+Each row holds a term followed by its spellings, for example `NeMo,nemo,neemo`, separated by commas, with no header row. Import merges rows into the vocabulary the way `add` does: a term already listed, in any case, gets the new spellings and is not listed twice. Blank rows, empty cells and quoted cells from a spreadsheet are fine; a row with an empty first cell is skipped. If any cell contains a comma, a line break or a control character such as a tab, nothing is imported. Export quotes a term that already contains a comma, such as one saved by an older version, so the file stays readable, but import refuses it.
+
 ## Try your rules
 
 At the bottom of **Settings → Output**, **Try it** previews what cleanup makes of a new dictation. Type a sentence the way you would say it, for example `um see you tuesday I mean wednesday comma new line thanks`, and pick the app style to preview. The result updates as you type and uses your current cleanup switches, phrase replacements and vocabulary spellings. The preview runs locally and does not save to History, copy to the clipboard or run Transforms. A real dictation can still differ: the speech model may already add capitals and punctuation, a dictation that continues the previous one in the same window gets a joining space or the next list number, and auto-applied Transforms rewrite the text afterwards.
