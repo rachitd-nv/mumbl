@@ -506,6 +506,7 @@ mod tests {
             "Mumbl,mumble\nTab\tTerm\n",
             "Mumbl,mumble\nGood,\talias\n",
             "\"Acme, Inc.\"\n",
+            "Good\nBad,\"one\ntwo\"\n",
         ] {
             assert!(!import(bad).ok, "{bad:?}");
         }

@@ -144,8 +144,8 @@ pub fn vocabulary_csv(vocabulary: &[VocabularyEntry]) -> String {
 
 /// Reads rows written by [`vocabulary_csv`] or a spreadsheet, one term per
 /// line. Spaces around cells, blank rows, empty cells and rows with an empty
-/// first cell are skipped. Tabs and other control characters are kept so the
-/// caller can reject them.
+/// first cell are skipped. Tabs, other control characters and quoted line
+/// breaks are kept so the caller can reject them.
 pub fn parse_vocabulary_csv(csv: &str) -> Vec<VocabularyEntry> {
     csv.trim_start_matches('\u{feff}')
         .lines()
@@ -164,6 +164,10 @@ pub fn parse_vocabulary_csv(csv: &str) -> Vec<VocabularyEntry> {
                     ',' if !quoted => cells.push(String::new()),
                     c => cell.push(c),
                 }
+            }
+            if quoted {
+                // A quoted cell that spans lines; the line break makes the caller reject it.
+                cells.last_mut().expect("starts with one cell").push('\n');
             }
             let mut cells = cells.into_iter().map(|c| c.trim_matches(' ').to_owned());
             let term = cells.next().filter(|t| !t.is_empty())?;
@@ -1279,6 +1283,8 @@ mod tests {
             parse_vocabulary_csv(&csv)[0].sounds_like,
             ["say \"hi\"", "edge"]
         );
+        // A quoted line break is kept too, rather than splitting the cell into rows.
+        assert!(parse_vocabulary_csv("Good\nBad,\"one\ntwo\"")[1].sounds_like[0].contains('\n'));
         // Tabs are kept for the caller to reject.
         assert_eq!(
             parse_vocabulary_csv("Bad,\talias")[0].sounds_like,

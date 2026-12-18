@@ -306,7 +306,7 @@ mumblctl vocabulary export > vocabulary.csv
 mumblctl vocabulary import vocabulary.csv
 ```
 
-Each row holds a term followed by its spellings, for example `NeMo,nemo,neemo`, separated by commas, with no header row. Import merges rows into the vocabulary the way `add` does: a term already listed, in any case, gets the new spellings and is not listed twice. Blank rows, empty cells and quoted cells from a spreadsheet are fine; a row with an empty first cell is skipped. If any cell contains a comma or a control character such as a tab, nothing is imported. Export quotes a term that already contains a comma, such as one saved by an older version, so the file stays readable, but import refuses it.
+Each row holds a term followed by its spellings, for example `NeMo,nemo,neemo`, separated by commas, with no header row. Import merges rows into the vocabulary the way `add` does: a term already listed, in any case, gets the new spellings and is not listed twice. Blank rows, empty cells and quoted cells from a spreadsheet are fine; a row with an empty first cell is skipped. If any cell contains a comma, a line break or a control character such as a tab, nothing is imported. Export quotes a term that already contains a comma, such as one saved by an older version, so the file stays readable, but import refuses it.
 
 ## Try your rules
 
