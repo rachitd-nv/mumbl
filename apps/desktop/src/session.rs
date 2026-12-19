@@ -547,9 +547,13 @@ impl Shared {
             // the stopped length is always slightly over it (issue #7).
             let recording = recorder.stop();
             // After capture ends, so the tone is not in the take.
-            // Speakers first, so a muted output plays the tone.
-            shared.restore_playback(Some(id));
-            shared.cue(crate::cues::Cue::Stop);
+            // Speakers first, so a muted output plays the tone, but without
+            // holding up the transcript.
+            let cue = shared.clone();
+            thread::spawn(move || {
+                cue.restore_playback(Some(id));
+                cue.cue(crate::cues::Cue::Stop);
+            });
             let result = shared.finish_recording(id, recording, pump);
             if let Err(error) = result {
                 let current = lock(&shared.machine).id();
