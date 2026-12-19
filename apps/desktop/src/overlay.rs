@@ -515,6 +515,8 @@ impl eframe::App for MumblApp {
         self.scratchpad_job = None;
         self.history_rewrite_job = None;
         self.shared.cancel();
+        // Synchronously: the process is about to exit.
+        self.shared.restore_playback();
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {

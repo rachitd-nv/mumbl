@@ -27,6 +27,32 @@ impl MumblApp {
                 self.edit_config(|c| c.avoid_bluetooth_microphone = avoid);
             }
             rule(ui);
+            let current = lock(&self.shared.config).recording_playback;
+            let mut next = current;
+            control_row(
+                ui,
+                "Other sound while recording",
+                "Music, videos and calls. Restored when you stop.",
+                120.,
+                |ui| {
+                    let response = value_button(
+                        ui,
+                        "Other sound while recording",
+                        current.label(),
+                        Icon::Down,
+                    );
+                    picker(
+                        &response,
+                        140.,
+                        &mut next,
+                        mumbl_core::RecordingPlayback::ALL.map(|p| (p, p.label())),
+                    );
+                },
+            );
+            if next != current {
+                self.edit_config(|c| c.recording_playback = next);
+            }
+            rule(ui);
             control_row(ui, "Recognition timing", "", 166., |ui| {
                 if value_button(ui, "Recognition timing", "Open Dictation", Icon::Chevron).clicked()
                 {

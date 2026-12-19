@@ -307,6 +307,9 @@ pub struct UserConfig {
     /// one when the default is a Bluetooth headset.
     #[serde(default = "default_true")]
     pub avoid_bluetooth_microphone: bool,
+    /// What happens to other sound (music, videos, calls) while recording.
+    #[serde(default)]
+    pub recording_playback: RecordingPlayback,
 }
 
 fn default_sound_volume() -> f32 {
@@ -333,6 +336,29 @@ impl SoundTheme {
             Self::Classic => "Classic",
             Self::Soft => "Soft",
             Self::Click => "Click",
+        }
+    }
+}
+
+/// What Mumbl does to the speakers' volume while a take records.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingPlayback {
+    #[default]
+    Unchanged,
+    Mute,
+    /// Lower to a fifth of the current volume.
+    Lower,
+}
+
+impl RecordingPlayback {
+    pub const ALL: [Self; 3] = [Self::Unchanged, Self::Mute, Self::Lower];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unchanged => "Leave as is",
+            Self::Mute => "Mute",
+            Self::Lower => "Lower",
         }
     }
 }
@@ -448,6 +474,7 @@ impl Default for UserConfig {
             dictation_signature: String::new(),
             sound_effects: false,
             avoid_bluetooth_microphone: true,
+            recording_playback: RecordingPlayback::default(),
             sound_effect_volume: default_sound_volume(),
             sound_theme: SoundTheme::default(),
             indicator_position: IndicatorPosition::Bottom,
