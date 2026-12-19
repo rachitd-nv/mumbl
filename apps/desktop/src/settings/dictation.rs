@@ -4,9 +4,13 @@ use egui::{Response, Ui};
 impl MumblApp {
     pub(super) fn settings_dictation(&mut self, ui: &mut Ui) {
         let hold = self.shared.push_to_talk_ready.load(Ordering::SeqCst);
-        let (mut tap, mut streaming, first) = {
+        let (mode, mut streaming, first) = {
             let config = lock(&self.shared.config);
-            (config.tap_to_toggle, config.streaming, !config.has_dictated)
+            (
+                config.shortcut_mode(),
+                config.streaming,
+                !config.has_dictated,
+            )
         };
         section(ui, "Recording");
         group(ui, |ui| {
@@ -33,24 +37,32 @@ impl MumblApp {
                 },
             );
             rule(ui);
+            let mut next = mode;
             row(
                 ui,
                 Some(Icon::Tap),
-                "Tap to toggle",
+                "Shortcut mode",
                 if hold {
-                    "Tap to start or finish. Escape cancels."
+                    mode_hint(mode)
                 } else {
                     "Requires the keyboard shortcut."
                 },
-                42.,
+                150.,
                 |ui| {
                     ui.add_enabled_ui(hold, |ui| {
-                        if switch(ui, "Tap to toggle", &mut tap).changed() {
-                            self.edit_config(|c| c.tap_to_toggle = tap);
-                        }
+                        let response = value_button(ui, "Shortcut mode", mode.label(), Icon::Down);
+                        picker(
+                            &response,
+                            180.,
+                            &mut next,
+                            mumbl_core::ShortcutMode::ALL.map(|m| (m, m.label())),
+                        );
                     });
                 },
             );
+            if next != mode {
+                self.edit_config(|c| c.set_shortcut_mode(next));
+            }
             rule(ui);
             self.microphone_row(ui);
             rule(ui);
@@ -362,5 +374,15 @@ pub(crate) fn picker<'a, T: PartialEq>(
         && !response.ctx.input(|i| i.key_pressed(egui::Key::Tab))
     {
         response.request_focus();
+    }
+}
+
+fn mode_hint(mode: mumbl_core::ShortcutMode) -> &'static str {
+    use mumbl_core::ShortcutMode::*;
+    match mode {
+        Hold => "Release the keys to finish.",
+        Tap => "Tap to start or finish. Escape cancels.",
+        HoldOrDoubleTap => "Double-tap for hands-free. Escape cancels.",
+        DoubleTapOnly => "Double-tap to start, press to finish.",
     }
 }

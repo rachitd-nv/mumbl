@@ -2,7 +2,7 @@
 //! cannot pass global key releases to ordinary clients on older GNOME, so an
 //! explicit seat ACL grants read-only access when this feature is enabled.
 
-use super::{ChordAction, ChordLatch, cancel_on_escape, is_recording};
+use super::{ChordAction, ChordLatch, cancel_on_escape, is_recording, stop_unless_tapped_again};
 use crate::session::{Shared, lock};
 use std::{
     collections::{HashMap, HashSet},
@@ -272,6 +272,7 @@ fn run(shared: Arc<Shared>) {
     let mut tracker = ChordTracker::default();
     let mut started_session = None;
     let mut latch = ChordLatch::default();
+    let presses = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let mut last_scan = Instant::now() - Duration::from_secs(3);
     loop {
         if last_scan.elapsed() >= Duration::from_secs(2) {
@@ -301,9 +302,13 @@ fn run(shared: Arc<Shared>) {
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
+        let mode = lock(&shared.config).shortcut_mode();
         let action = match event {
-            Some(true) => latch.press(Instant::now(), is_recording(&shared)),
-            Some(false) => latch.release(Instant::now(), lock(&shared.config).tap_to_toggle),
+            Some(true) => {
+                presses.fetch_add(1, Ordering::SeqCst);
+                latch.press(Instant::now(), is_recording(&shared), mode)
+            }
+            Some(false) => latch.release(Instant::now(), mode),
             None => ChordAction::Nothing,
         };
         match action {
@@ -316,6 +321,12 @@ fn run(shared: Arc<Shared>) {
                     && let Err(error) = shared.stop_recording_if_id(id)
                 {
                     shared.set_error(format!("stop push-to-talk: {error:#}"));
+                }
+            }
+            // Keep the id: the delayed stop may not happen.
+            ChordAction::StopLater => {
+                if let Some(id) = started_session {
+                    stop_unless_tapped_again(&shared, id, &presses);
                 }
             }
             ChordAction::Nothing => {}

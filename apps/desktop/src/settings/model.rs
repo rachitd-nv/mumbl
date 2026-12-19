@@ -99,7 +99,7 @@ impl MumblApp {
                     });
             });
         let escape_for_recording = (phase == SessionPhase::Recording
-            && lock(&self.shared.config).tap_to_toggle)
+            && lock(&self.shared.config).shortcut_mode().hands_free())
             || lock(&self.shared.escape_cancelled_at)
                 .is_some_and(|at| at.elapsed() < Duration::from_millis(250));
         if dialog.response.should_close()
