@@ -1088,6 +1088,7 @@ mod tests {
     fn sound_cues_default_off_and_load_from_older_configs() {
         let old: UserConfig = serde_json::from_str(r#"{"model":"tiny.en"}"#).unwrap();
         assert!(!old.sound_effects);
+        assert_eq!(old.recording_playback, RecordingPlayback::Unchanged);
         assert_eq!(old.sound_effect_volume, 0.5);
         assert_eq!(old.sound_theme, SoundTheme::Classic);
         let new: UserConfig = serde_json::from_str(

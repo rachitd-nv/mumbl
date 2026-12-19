@@ -260,7 +260,7 @@ Turn on **Settings → Audio → Play sound cues** to hear a short tone when rec
 
 ## Quiet other sound while recording
 
-**Settings → Audio → Other sound while recording** can **Mute** your speakers or headphones, or **Lower** them to a fifth of their volume, while you dictate. That stops music, videos and calls from playing over your voice. It starts once a take has recorded for 0.3 s, so a quick tap never touches the volume. When the recording stops, is cancelled or Mumbl quits, Mumbl puts back only what it changed: if you change the volume or unmute during the take, your change stays. It applies to the default output at the start of the take, using `pactl`; without `pactl` nothing changes. Playback keeps running while muted or lowered; pausing players is not available yet. If Mumbl crashes mid-take, set the volume back yourself. The default is **Leave as is**.
+**Settings → Audio → Other sound while recording** can **Mute** your speakers or headphones, or **Lower** them to a fifth of their volume, while you dictate. That stops music, videos and calls from playing over your voice. It starts once a take has recorded for 0.3 s, so a quick tap never touches the volume. When the recording stops, is cancelled or Mumbl quits, Mumbl puts back only what it changed: if you change the volume or unmute during the take, your change stays. It applies to the default output as it is 0.3 s into the take, using `pactl`; without `pactl` nothing changes. If that output is unplugged during the take, Mumbl can't put it back, and it may return muted or lowered. Playback keeps running while muted or lowered; pausing players is not available yet. If Mumbl crashes mid-take, set the volume back yourself. The default is **Leave as is**.
 
 ## Save an audio snippet
 
