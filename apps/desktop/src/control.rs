@@ -182,9 +182,14 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
                 !crate::session::phase_busy(lock(&shared.machine).phase()),
                 "Finish dictating, then try again."
             );
-            mumbl_asr::verify_installed_model(name)?;
+            mumbl_asr::verify_installed_model(name).map_err(|error| {
+                anyhow::anyhow!("{error:#}. Or run mumblctl install-model {name} to repair it.")
+            })?;
             shared.activate_model(name)?;
-            Ok(format!("Now using {name}."))
+            // Like Use in Settings, the worker loads in the background.
+            Ok(format!(
+                "Switched to {name}. It is loading now; mumblctl status shows when it is ready."
+            ))
         })
         .map(|text| message = Some(text)),
         ControlCommand::ModelRemove { name } => change_model(&shared, &name, |name| {
