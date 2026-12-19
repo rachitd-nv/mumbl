@@ -22,7 +22,11 @@ impl MumblApp {
             row(
                 ui,
                 Some(Icon::Keyboard),
-                "Hold to dictate",
+                if hold && mode == mumbl_core::ShortcutMode::DoubleTapOnly {
+                    "Double-tap to dictate"
+                } else {
+                    "Hold to dictate"
+                },
                 hint,
                 120.,
                 |ui| {
@@ -133,7 +137,9 @@ impl MumblApp {
                 .default_open(first)
                 .show(ui, |ui| {
                     ui.label("Focus a text field, hold the dash while speaking, then release it. Mumbl never presses Enter.");
-                    if hold {
+                    if hold && mode == mumbl_core::ShortcutMode::DoubleTapOnly {
+                        ui.label("You can also double-tap Super (the Windows key) + Ctrl, then press it again to finish.");
+                    } else if hold {
                         ui.label("You can also hold Super (the Windows key) + Ctrl. Release either key to finish.");
                     } else {
                         ui.label("On Wayland, enable keyboard access for Super + Ctrl. For a GNOME toggle shortcut, run mumblctl bind-gnome.");

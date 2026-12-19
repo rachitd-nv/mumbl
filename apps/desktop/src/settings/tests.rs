@@ -324,6 +324,14 @@ fn render_settings() {
                 app.settings_cache.last_copy = Some((target, Instant::now()));
                 capture(&mut app, "Copied", size, SessionPhase::Idle);
             }
+            if page == SettingsPage::Dictation && size == MIN {
+                let mode = mumbl_core::ShortcutMode::DoubleTapOnly;
+                lock(&app.shared.config).set_shortcut_mode(mode);
+                capture(&mut app, "Double-tap", size, SessionPhase::Idle);
+                let mode = mumbl_core::ShortcutMode::HoldOrDoubleTap;
+                lock(&app.shared.config).set_shortcut_mode(mode);
+                capture(&mut app, "Hold or double-tap", size, SessionPhase::Idle);
+            }
             if page == SettingsPage::Audio && size == DEFAULT {
                 lock(&app.shared.config).sound_effects = true;
                 capture(&mut app, "Sound cues", size, SessionPhase::Idle);
