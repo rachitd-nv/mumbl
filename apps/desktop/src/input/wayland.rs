@@ -315,10 +315,8 @@ fn run(shared: Arc<Shared>) {
         match action {
             ChordAction::Start => match shared.start_recording_with_id() {
                 Ok(id) => started_session = Some(id),
-                Err(error) => {
-                    started_session = None;
-                    shared.set_error(format!("start push-to-talk: {error:#}"));
-                }
+                // Keep the last id: a late delayed stop's take still ends on release.
+                Err(error) => shared.set_error(format!("start push-to-talk: {error:#}")),
             },
             ChordAction::Stop => {
                 if let Some(id) = started_session.take()

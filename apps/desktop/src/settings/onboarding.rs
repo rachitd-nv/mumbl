@@ -1039,9 +1039,11 @@ impl MumblApp {
             painter.text(row.center(), mid, text, font(14., false), theme::WARN);
         } else {
             let hold = self.shared.push_to_talk_ready.load(Ordering::SeqCst);
+            let double_tap = lock(&self.shared.config).shortcut_mode()
+                == mumbl_core::ShortcutMode::DoubleTapOnly;
             centered_row(ui, row, "hold", |ui| {
                 ui.spacing_mut().item_spacing.x = 8.;
-                how_to_say(ui, hold, "and say it.");
+                how_to_say(ui, hold, double_tap, "and say it.");
             });
         }
     }
@@ -1111,10 +1113,15 @@ impl MumblApp {
     }
 }
 
-/// "Hold Ctrl + Super" or "Hold the dash at the bottom of your screen",
-/// then `then`.
-fn how_to_say(ui: &mut Ui, hold: bool, then: &str) {
-    ui.label(egui::RichText::new("Hold").size(14.));
+/// "Hold Ctrl + Super" (or "Double-tap" in that mode) or "Hold the dash
+/// at the bottom of your screen", then `then`.
+fn how_to_say(ui: &mut Ui, hold: bool, double_tap: bool, then: &str) {
+    let verb = if hold && double_tap {
+        "Double-tap"
+    } else {
+        "Hold"
+    };
+    ui.label(egui::RichText::new(verb).size(14.));
     if hold {
         key_cap(ui, "Ctrl");
         ui.label(muted("+").size(13.));

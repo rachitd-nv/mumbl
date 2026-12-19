@@ -55,30 +55,37 @@ impl ChordLatch {
         mode: ShortcutMode,
     ) -> ChordAction {
         let tapped = self.tapped_at.take();
+        // A Hold or double-tap tap whose take is still waiting for this press,
+        // even if the mode changed since.
+        let waiting = self.mode == ShortcutMode::HoldOrDoubleTap
+            && recording
+            && tapped.is_some_and(|at| now.duration_since(at) < STALE_TAP);
         self.mode = mode;
         if std::mem::take(&mut self.latched) && recording {
             return ChordAction::Stop;
         }
         let second_tap = tapped.is_some_and(|at| now.duration_since(at) < DOUBLE_TAP);
         match mode {
+            // The first tap's take is still waiting for this press.
+            _ if waiting => {
+                if second_tap && mode == ShortcutMode::HoldOrDoubleTap {
+                    self.latched = true;
+                } else {
+                    // Too late for a double-tap, or the mode changed: carry on
+                    // as a hold, so the release ends the take.
+                    self.pressed_at = Some(now);
+                    if mode == ShortcutMode::DoubleTapOnly {
+                        self.mode = ShortcutMode::Hold;
+                    }
+                }
+                ChordAction::Nothing
+            }
             ShortcutMode::DoubleTapOnly if second_tap && !recording => {
                 self.latched = true;
                 ChordAction::Start
             }
             ShortcutMode::DoubleTapOnly => {
                 self.pressed_at = Some(now);
-                ChordAction::Nothing
-            }
-            // The first tap's take is still waiting for this press.
-            ShortcutMode::HoldOrDoubleTap
-                if recording && tapped.is_some_and(|at| now.duration_since(at) < STALE_TAP) =>
-            {
-                if second_tap {
-                    self.latched = true;
-                } else {
-                    // Its delayed stop is late: carry on as a hold.
-                    self.pressed_at = Some(now);
-                }
                 ChordAction::Nothing
             }
             _ => {
@@ -373,10 +380,8 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
                 match action {
                     ChordAction::Start => match shared.start_recording_with_id() {
                         Ok(id) => started = Some(id),
-                        Err(error) => {
-                            started = None;
-                            shared.set_error(format!("start push-to-talk: {error:#}"));
-                        }
+                        // Keep the last id: a late delayed stop's take still ends on release.
+                        Err(error) => shared.set_error(format!("start push-to-talk: {error:#}")),
                     },
                     // Only the take the chord started, as on Wayland.
                     ChordAction::Stop => {
@@ -556,6 +561,21 @@ mod tests {
         assert_eq!(latch.press(ms(1000), false, mode), ChordAction::Start);
         assert_eq!(latch.release(ms(1100)), ChordAction::StopLater);
         assert_eq!(latch.press(ms(5000), true, mode), ChordAction::Start);
+        assert_eq!(latch.release(ms(5900)), ChordAction::Stop);
+
+        // Switching to Hold inside the window: the press holds the tapped
+        // take, and its release ends it.
+        assert_eq!(latch.press(ms(6000), false, mode), ChordAction::Start);
+        assert_eq!(latch.release(ms(6100)), ChordAction::StopLater);
+        let hold = ShortcutMode::Hold;
+        assert_eq!(latch.press(ms(6200), true, hold), ChordAction::Nothing);
+        assert_eq!(latch.release(ms(7000)), ChordAction::Stop);
+        // The same with a switch to Double-tap, where a press alone does nothing.
+        assert_eq!(latch.press(ms(8000), false, mode), ChordAction::Start);
+        assert_eq!(latch.release(ms(8100)), ChordAction::StopLater);
+        let double = ShortcutMode::DoubleTapOnly;
+        assert_eq!(latch.press(ms(8200), true, double), ChordAction::Nothing);
+        assert_eq!(latch.release(ms(8250)), ChordAction::Stop);
     }
 
     #[test]
