@@ -39,7 +39,7 @@ mumblctl model use tiny.en   # switch to an installed model
 mumblctl model remove large-v3
 ```
 
-`model use` verifies the installed copy before switching, like **Use**, and refuses while you are dictating. `model remove` refuses the model in use. Both accept the CLI names above, including `parakeet`, and refuse while Settings is installing or switching a model. To download a model, use `mumblctl install-model NAME`, then `mumblctl model use NAME`.
+`model use` verifies the installed copy before switching, like **Use**, and refuses while you are dictating. `model remove` refuses the model in use. Both accept the CLI names above, including `parakeet`, and refuse while Settings is installing or switching a model. They also accept the multilingual Whisper models `tiny`, `base`, `small` and `medium`, which Settings does not offer; `model list` shows those only once installed or in use. To download a model, use `mumblctl install-model NAME`, then `mumblctl model use NAME`.
 
 ### Parakeet Unified English
 

@@ -172,7 +172,10 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
                 mumbl_asr::model_path(name).is_file(),
                 "{name} is not installed. Run mumblctl install-model {name} first."
             );
-            if mumbl_asr::canonical_model_name(&lock(&shared.config).model) == name {
+            // A model that failed to load is verified and reloaded again.
+            if mumbl_asr::canonical_model_name(&lock(&shared.config).model) == name
+                && !shared.model_load_failed.load(Ordering::SeqCst)
+            {
                 return Ok(format!("Already using {name}."));
             }
             anyhow::ensure!(
@@ -250,20 +253,37 @@ fn invalid_vocabulary(term: &str, sounds_like: &[String]) -> bool {
             .any(|w| w.contains(|c: char| c == ',' || c.is_control()))
 }
 
-/// One line per speech model, or a JSON array with `--json`.
+/// One line per speech model, or a JSON array with `--json`. Models Settings
+/// doesn't offer are listed only when installed or in use.
 fn model_list(active: &str, json: bool, installed: impl Fn(&str) -> bool) -> String {
     let active = mumbl_asr::canonical_model_name(active);
-    let rows = mumbl_asr::MODEL_PROFILES
+    let listed = mumbl_asr::MODEL_PROFILES
         .iter()
-        .map(|p| (p, installed(p.name), p.name == active));
+        .map(|p| (p.name, p.label, p.approximate_size, p.multilingual));
+    let unlisted = mumbl_asr::UNLISTED_MODELS
+        .iter()
+        .map(|&name| (name, "Whisper (CLI only)", "", true))
+        .filter(|row| row.0 == active || installed(row.0));
+    let rows = listed
+        .chain(unlisted)
+        .map(|(name, label, size, multilingual)| {
+            (
+                name,
+                label,
+                size,
+                multilingual,
+                installed(name),
+                name == active,
+            )
+        });
     if json {
         let rows: Vec<_> = rows
-            .map(|(p, installed, active)| {
+            .map(|(name, label, size, multilingual, installed, active)| {
                 serde_json::json!({
-                    "name": p.name,
-                    "label": p.label,
-                    "size": p.approximate_size,
-                    "multilingual": p.multilingual,
+                    "name": name,
+                    "label": label,
+                    "size": size,
+                    "multilingual": multilingual,
                     "installed": installed,
                     "active": active,
                 })
@@ -271,7 +291,7 @@ fn model_list(active: &str, json: bool, installed: impl Fn(&str) -> bool) -> Str
             .collect();
         return serde_json::Value::from(rows).to_string();
     }
-    rows.map(|(p, installed, active)| {
+    rows.map(|(name, label, size, _, installed, active)| {
         let state = match (active, installed) {
             (true, true) => "in use",
             (true, false) => "in use, not installed",
@@ -279,10 +299,7 @@ fn model_list(active: &str, json: bool, installed: impl Fn(&str) -> bool) -> Str
             (false, false) => "not installed",
         };
         let marker = if active { '*' } else { ' ' };
-        format!(
-            "{marker} {:<24} {:<18} {:>7}  {state}",
-            p.name, p.label, p.approximate_size
-        )
+        format!("{marker} {name:<24} {label:<18} {size:>7}  {state}")
     })
     .collect::<Vec<_>>()
     .join("\n")
@@ -295,14 +312,22 @@ fn change_model(
     name: &str,
     change: impl FnOnce(&'static str) -> Result<String>,
 ) -> Result<String> {
-    let name = mumbl_asr::canonical_model_name(name.trim());
-    let Some(profile) = mumbl_asr::MODEL_PROFILES.iter().find(|p| p.name == name) else {
-        bail!("Unknown model {name}. Run mumblctl model list to see the names.")
+    let canonical = mumbl_asr::canonical_model_name(name.trim());
+    let Some(known) = mumbl_asr::MODEL_PROFILES
+        .iter()
+        .map(|p| p.name)
+        .chain(mumbl_asr::UNLISTED_MODELS.iter().copied())
+        .find(|&known| known == canonical)
+    else {
+        bail!(
+            "Unknown model {}. Run mumblctl model list to see the names.",
+            name.trim()
+        )
     };
     if shared.model_installing.swap(true, Ordering::SeqCst) {
         bail!("A model change is already in progress. Try again when it finishes.")
     }
-    let result = change(profile.name);
+    let result = change(known);
     shared.model_installing.store(false, Ordering::SeqCst);
     shared.repaint();
     result
@@ -633,6 +658,13 @@ mod tests {
         assert_eq!(tiny["multilingual"], false);
         assert_eq!(tiny["label"], "Whisper Tiny");
         assert_eq!(json.iter().filter(|m| m["active"] == true).count(), 1);
+
+        // CLI-only models appear when installed or in use.
+        assert!(!text.contains("small "));
+        let small = model_list("small", false, |name| name == "medium");
+        assert!(small.contains("* small"));
+        assert!(small.contains("  medium "));
+        assert!(!small.contains("  base "));
     }
 
     #[test]
@@ -668,23 +700,32 @@ mod tests {
         });
         assert!(!in_use.ok);
         assert!(in_use.message.contains("is in use"), "{}", in_use.message);
+
+        // The gate is released after a refusal.
+        assert!(!shared.model_installing.load(Ordering::SeqCst));
         lock(&shared.config).model = active;
 
         // A Settings change in progress blocks the CLI, and the gate stays set.
+        // The target is in use too, so nothing is deleted if the gate breaks.
+        lock(&shared.config).model = "small".into();
         shared.model_installing.store(true, Ordering::SeqCst);
         let busy = run(ControlCommand::ModelRemove {
-            name: "tiny.en".into(),
+            name: "small".into(),
         });
         assert!(busy.message.contains("already in progress"));
         assert!(shared.model_installing.load(Ordering::SeqCst));
         shared.model_installing.store(false, Ordering::SeqCst);
+        assert!(
+            run(ControlCommand::ModelRemove {
+                name: "small".into(),
+            })
+            .message
+            .contains("is in use")
+        );
 
         let list = run(ControlCommand::ModelList { json: false });
         assert!(list.ok);
-        assert_eq!(
-            list.message.lines().count(),
-            mumbl_asr::MODEL_PROFILES.len()
-        );
+        assert!(list.message.contains("* small "), "{}", list.message);
     }
 
     #[test]

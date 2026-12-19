@@ -137,7 +137,7 @@ fn stable_show_exchange(socket: &Path, command: &ControlCommand) -> Result<Contr
 }
 
 /// Longest wait for any command except transforms, which the app itself
-/// bounds by the Ollama timeout.
+/// bounds by the Ollama timeout, and `model use`.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn exchange(socket: &Path, command: &ControlCommand) -> Result<ControlResponse> {
@@ -149,7 +149,10 @@ fn exchange(socket: &Path, command: &ControlCommand) -> Result<ControlResponse> 
     })?;
     if !matches!(
         command,
-        ControlCommand::TransformSelection | ControlCommand::TransformField
+        // `model use` hashes the whole model file first.
+        ControlCommand::TransformSelection
+            | ControlCommand::TransformField
+            | ControlCommand::ModelUse { .. }
     ) {
         stream.set_read_timeout(Some(REPLY_TIMEOUT))?;
     }
