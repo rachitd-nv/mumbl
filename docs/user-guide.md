@@ -57,7 +57,13 @@ The Settings sidebar and **Diagnostics → Copy diagnostics** show the build. `v
    Click **Start dictating** at the end, or **Skip** at any time. To run it again, choose **Diagnostics → Run setup again** or run `mumblctl setup`. Later, right-click the dash or open **Mumbl** from the application menu to open Settings on **Dictation**.
 4. Focus a text field. Hold the left mouse button on the dash while speaking, then release it. You can instead hold **Windows-logo key + Ctrl** and release either key. Linux calls the Windows-logo key `Super` internally. On Wayland, first [enable keyboard access](#enable-wayland-hold-to-talk), or use the dash or a desktop-configured toggle shortcut.
 
-   To dictate hands-free, turn on **Tap to toggle** in **Dictation → Recording**. Then tap the chord to start, and press it again to finish. Escape cancels. Holding the chord still works as before.
+   To dictate hands-free, choose a **Shortcut mode** in **Dictation → Recording**:
+   - **Hold** (default): hold the chord while you speak and release it to finish.
+   - **Hold or tap**: holding works as above. A quick tap starts a take that keeps recording until you press the chord again.
+   - **Hold or double-tap**: holding works as above. Double-tap the chord to keep recording until your next press. A single quick tap ends its take after the double-tap window (0.4 s), like a short hold.
+   - **Double-tap**: double-tap the chord to start and press it once to finish. Holding or a single tap does nothing, so the chord never opens the microphone by accident.
+
+   In every mode except **Hold**, Escape cancels the recording. **Hold or tap** is the former **Tap to toggle** switch, and an older Mumbl still reads it. Older Mumbl versions treat the double-tap modes as **Hold**.
 5. The dash expands into a live volume waveform while recording and a small pulsing indicator while transcribing. Mumbl then copies the cleaned text and attempts automatic paste when the current desktop supports it. A recording stops by itself after 30 minutes, and what you said is still transcribed. Automatic transforms and voice prompts skip takes longer than about 1,000 words (or 1,000 characters in Chinese or Japanese) and insert them as dictated, because a local model could cut them short.
 
    To move the dash, choose **Dictation → Recording → Indicator**: **Bottom** (the default) or **Top**. Top needs an X display, which GNOME and KDE Wayland sessions provide through XWayland.

@@ -66,6 +66,44 @@ impl IndicatorPosition {
     }
 }
 
+/// How the hold-to-talk chord starts and ends a recording.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ShortcutMode {
+    /// Hold to talk; release to finish.
+    #[default]
+    Hold,
+    /// Hold to talk, or tap once to keep recording until the next press.
+    Tap,
+    /// Hold to talk, or double-tap to keep recording until the next press.
+    HoldOrDoubleTap,
+    /// Double-tap to start; press once to finish.
+    DoubleTapOnly,
+}
+
+impl ShortcutMode {
+    pub const ALL: [Self; 4] = [
+        Self::Hold,
+        Self::Tap,
+        Self::HoldOrDoubleTap,
+        Self::DoubleTapOnly,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hold => "Hold",
+            Self::Tap => "Hold or tap",
+            Self::HoldOrDoubleTap => "Hold or double-tap",
+            Self::DoubleTapOnly => "Double-tap",
+        }
+    }
+
+    /// A take can keep recording with hands off the chord, so Escape cancels it.
+    pub fn hands_free(self) -> bool {
+        self != Self::Hold
+    }
+}
+
 /// Which inference worker runs speech recognition.
 /// `MUMBL_ASR_BACKEND`, when set, overrides it.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -277,10 +315,13 @@ pub struct UserConfig {
     /// Set when the first-run setup is finished or skipped, so it opens only once.
     #[serde(default)]
     pub setup_done: bool,
-    /// A quick tap of the chord keeps recording until the next press, and
-    /// Escape cancels.
+    /// The pre-[`ShortcutMode`] setting: true meant [`ShortcutMode::Tap`].
+    /// Still written, so an older Mumbl keeps tap-to-toggle.
     #[serde(default)]
     pub tap_to_toggle: bool,
+    /// Read through [`UserConfig::shortcut_mode`]; `None` in older configs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortcut_mode: Option<ShortcutMode>,
     /// Optional short signature appended to dictated text (never in terminals).
     #[serde(default)]
     pub dictation_signature: String,
@@ -342,6 +383,20 @@ fn default_true() -> bool {
 }
 
 impl UserConfig {
+    /// The chosen shortcut mode, falling back to the older tap-to-toggle switch.
+    pub fn shortcut_mode(&self) -> ShortcutMode {
+        self.shortcut_mode.unwrap_or(if self.tap_to_toggle {
+            ShortcutMode::Tap
+        } else {
+            ShortcutMode::Hold
+        })
+    }
+
+    pub fn set_shortcut_mode(&mut self, mode: ShortcutMode) {
+        self.shortcut_mode = Some(mode);
+        self.tap_to_toggle = mode == ShortcutMode::Tap;
+    }
+
     /// This configuration for one raw take: recognition settings stay, while
     /// cleanup, app styles, phrase replacements, Transforms and the signature are off.
     pub fn raw(mut self) -> Self {
@@ -445,6 +500,7 @@ impl Default for UserConfig {
             has_dictated: false,
             setup_done: false,
             tap_to_toggle: false,
+            shortcut_mode: None,
             dictation_signature: String::new(),
             sound_effects: false,
             avoid_bluetooth_microphone: true,
@@ -1165,6 +1221,30 @@ mod tests {
             "git status"
         );
     }
+    #[test]
+    fn shortcut_mode_reads_the_old_tap_switch_and_keeps_it_for_older_builds() {
+        let load = |json: &str| serde_json::from_str::<UserConfig>(json).unwrap();
+        assert_eq!(
+            load(r#"{"model":"tiny.en"}"#).shortcut_mode(),
+            ShortcutMode::Hold
+        );
+        let old = r#"{"model":"tiny.en","tap_to_toggle":true}"#;
+        assert_eq!(load(old).shortcut_mode(), ShortcutMode::Tap);
+        let mut config = load(old);
+        config.set_shortcut_mode(ShortcutMode::HoldOrDoubleTap);
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved["shortcut_mode"], "hold_or_double_tap");
+        assert_eq!(saved["tap_to_toggle"], false);
+        assert_eq!(
+            load(&saved.to_string()).shortcut_mode(),
+            ShortcutMode::HoldOrDoubleTap
+        );
+        config.set_shortcut_mode(ShortcutMode::Tap);
+        assert!(config.tap_to_toggle);
+        assert!(serde_json::to_value(UserConfig::default()).unwrap()["shortcut_mode"].is_null());
+        assert!(ShortcutMode::DoubleTapOnly.hands_free() && !ShortcutMode::Hold.hands_free());
+    }
+
     #[test]
     fn a_raw_take_skips_cleanup_replacements_transforms_and_signature() {
         let mut config = UserConfig::default();

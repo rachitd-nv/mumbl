@@ -225,7 +225,7 @@ fn every_daily_setting_fits_even_with_full_history() {
         let (_, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
         let rows = [
             "Hold to dictate",
-            "Tap to toggle",
+            "Shortcut mode",
             "Microphone",
             "Indicator",
             "Speech model",
@@ -323,6 +323,14 @@ fn render_settings() {
                 };
                 app.settings_cache.last_copy = Some((target, Instant::now()));
                 capture(&mut app, "Copied", size, SessionPhase::Idle);
+            }
+            if page == SettingsPage::Dictation && size == MIN {
+                let mode = mumbl_core::ShortcutMode::DoubleTapOnly;
+                lock(&app.shared.config).set_shortcut_mode(mode);
+                capture(&mut app, "Double-tap", size, SessionPhase::Idle);
+                let mode = mumbl_core::ShortcutMode::HoldOrDoubleTap;
+                lock(&app.shared.config).set_shortcut_mode(mode);
+                capture(&mut app, "Hold or double-tap", size, SessionPhase::Idle);
             }
             if page == SettingsPage::Audio && size == DEFAULT {
                 lock(&app.shared.config).sound_effects = true;
@@ -889,7 +897,7 @@ fn keyboard_selects_the_focused_device_and_saves_only_its_id() {
 #[test]
 fn escape_used_by_the_global_listener_does_not_also_leave_models() {
     let mut app = fixture(SettingsPage::AllModels, "Studio");
-    lock(&app.shared.config).tap_to_toggle = true;
+    lock(&app.shared.config).set_shortcut_mode(mumbl_core::ShortcutMode::Tap);
     let (ctx, _) = frame(&mut app, DEFAULT, SessionPhase::Idle);
     lock(&app.shared.machine).start().unwrap();
     crate::input::cancel_on_escape(&app.shared);
