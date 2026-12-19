@@ -272,7 +272,7 @@ fn run(shared: Arc<Shared>) {
     let mut tracker = ChordTracker::default();
     let mut started_session = None;
     let mut latch = ChordLatch::default();
-    let presses = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let presses = super::Presses::default();
     let mut last_scan = Instant::now() - Duration::from_secs(3);
     loop {
         if last_scan.elapsed() >= Duration::from_secs(2) {
@@ -302,19 +302,23 @@ fn run(shared: Arc<Shared>) {
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
-        let mode = lock(&shared.config).shortcut_mode();
         let action = match event {
             Some(true) => {
-                presses.fetch_add(1, Ordering::SeqCst);
+                let mode = lock(&shared.config).shortcut_mode();
+                let mut count = lock(&presses);
+                *count += 1;
                 latch.press(Instant::now(), is_recording(&shared), mode)
             }
-            Some(false) => latch.release(Instant::now(), mode),
+            Some(false) => latch.release(Instant::now()),
             None => ChordAction::Nothing,
         };
         match action {
             ChordAction::Start => match shared.start_recording_with_id() {
                 Ok(id) => started_session = Some(id),
-                Err(error) => shared.set_error(format!("start push-to-talk: {error:#}")),
+                Err(error) => {
+                    started_session = None;
+                    shared.set_error(format!("start push-to-talk: {error:#}"));
+                }
             },
             ChordAction::Stop => {
                 if let Some(id) = started_session.take()
