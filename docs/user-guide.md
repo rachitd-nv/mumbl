@@ -30,6 +30,17 @@ Open **5 more models** for the other option and the English-only Whisper models 
 
 **Download** installs and selects a model. **Use** switches to an installed model. Open **…** beside an installed model to verify or repair it. Repairing another model also selects it. To remove a model, first switch to another one. The command `mumblctl install-model NAME` installs a verified copy without changing your selection.
 
+From a terminal, with Mumbl running:
+
+```bash
+mumblctl model list          # every model, * marks the one in use
+mumblctl model list --json   # name, label, size, multilingual, installed, active
+mumblctl model use tiny.en   # switch to an installed model
+mumblctl model remove large-v3
+```
+
+`model use` verifies the installed copy before switching, like **Use**, and refuses while you are dictating. `model remove` refuses the model in use. Both accept the CLI names above, including `parakeet`, and refuse while Settings is installing or switching a model. To download a model, use `mumblctl install-model NAME`, then `mumblctl model use NAME`.
+
 ### Parakeet Unified English
 
 If you already use Whisper, choose **Download** or **Use** under Parakeet Unified to switch. Mumbl checks the [731 MB Q8_0 conversion](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf) of [NVIDIA Parakeet Unified English](https://huggingface.co/nvidia/parakeet-unified-en-0.6b) against its pinned SHA-256 checksum. Recognition runs locally with [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp).
@@ -336,6 +347,7 @@ mumblctl paste-last
 mumblctl transform
 mumblctl transform-field
 mumblctl vocabulary list
+mumblctl model list
 mumblctl show
 mumblctl setup
 ```

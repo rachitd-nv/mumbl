@@ -771,6 +771,19 @@ pub enum ControlCommand {
     VocabularyImport {
         csv: String,
     },
+    /// The speech models, whether each is installed, and which is in use.
+    ModelList {
+        #[serde(default)]
+        json: bool,
+    },
+    /// Switch to an installed speech model.
+    ModelUse {
+        name: String,
+    },
+    /// Delete an installed speech model that is not in use.
+    ModelRemove {
+        name: String,
+    },
 }
 
 /// An inline spoken voice prompt extracted from a dictation.
