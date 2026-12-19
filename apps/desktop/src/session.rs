@@ -1490,6 +1490,33 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_shortcut_mode_is_replaced_by_the_next_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(
+            &path,
+            br#"{"model":"tiny.en","shortcut_mode":"future_mode"}"#,
+        )
+        .unwrap();
+        let load = || Shared::from_files(path.clone(), dir.path().join("history.jsonl"), None);
+        let shared = load();
+        assert!(
+            lock(&shared.error)
+                .clone()
+                .unwrap()
+                .contains("shortcut_mode")
+        );
+        shared.update_config(|c| c.has_dictated = true).unwrap();
+        let reloaded = load();
+        assert!(lock(&reloaded.error).is_none());
+        assert!(!reloaded.config_load_failed);
+        assert_eq!(
+            lock(&reloaded.config).shortcut_mode(),
+            mumbl_core::ShortcutMode::Hold
+        );
+    }
+
+    #[test]
     fn busy_start_preserves_the_existing_delivery_target() {
         let dir = tempfile::tempdir().unwrap();
         let shared = isolated_shared(dir.path().join("history.jsonl"));

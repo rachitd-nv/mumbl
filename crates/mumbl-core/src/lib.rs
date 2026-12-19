@@ -320,7 +320,8 @@ pub struct UserConfig {
     #[serde(default)]
     pub tap_to_toggle: bool,
     /// Read through [`UserConfig::shortcut_mode`]; `None` in older configs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Always written, so a save replaces a value this build can't read.
+    #[serde(default)]
     pub shortcut_mode: Option<ShortcutMode>,
     /// Optional short signature appended to dictated text (never in terminals).
     #[serde(default)]
