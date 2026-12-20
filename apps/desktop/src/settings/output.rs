@@ -16,7 +16,10 @@ pub(super) enum CsvAction {
 
 /// Asks zenity, then kdialog, for a CSV path. `None` means cancelled.
 fn choose_csv(action: CsvAction) -> anyhow::Result<Option<PathBuf>> {
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|home| !home.is_empty())
+        .unwrap_or_else(|| ".".into());
     let save = format!("{home}/mumbl-vocabulary.csv");
     let mut command = if mumbl_platform::command_exists("zenity") {
         let mut command = Command::new("zenity");
@@ -43,13 +46,20 @@ fn choose_csv(action: CsvAction) -> anyhow::Result<Option<PathBuf>> {
         )
     };
     let output = command.output()?;
-    // Both tools exit with 1 when the dialog is cancelled.
-    if output.status.code() == Some(1) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // Both tools exit with 1 when the dialog is cancelled, but zenity also
+    // does when it can't reach the display.
+    if output.status.code() == Some(1) && !stderr.to_lowercase().contains("display") {
         return Ok(None);
     }
-    anyhow::ensure!(output.status.success(), "the file chooser failed");
+    anyhow::ensure!(
+        output.status.success(),
+        "The file chooser failed: {}",
+        stderr.trim()
+    );
     let path = String::from_utf8(output.stdout)?;
-    let path = path.trim_end_matches('\n');
+    // Strip only the delimiter; a file name may itself end in a newline.
+    let path = path.strip_suffix('\n').unwrap_or(&path);
     anyhow::ensure!(!path.is_empty(), "no file was chosen");
     Ok(Some(PathBuf::from(path)))
 }
@@ -68,8 +78,16 @@ pub(super) fn transfer_csv(
         }
         CsvAction::Export => {
             let csv = crate::control::export_vocabulary(shared)?;
-            std::fs::write(path, csv + "\n")
-                .with_context(|| format!("Could not write {}", path.display()))?;
+            // Replace an older backup only once the new one is fully written.
+            let write = || -> anyhow::Result<()> {
+                let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+                let mut file = tempfile::NamedTempFile::new_in(dir.unwrap_or(Path::new(".")))?;
+                std::io::Write::write_all(&mut file, (csv + "\n").as_bytes())?;
+                file.as_file().sync_all()?;
+                file.persist(path)?;
+                Ok(())
+            };
+            write().with_context(|| format!("Could not write {}", path.display()))?;
             Ok(format!("Exported to {}.", path.display()))
         }
     }
@@ -118,10 +136,20 @@ impl MumblApp {
     fn start_csv(&mut self, action: CsvAction) {
         // Export what is on screen, and let an import merge into it.
         self.flush_vocabulary();
+        self.settings_cache.vocabulary_file_done = None;
+        if self.vocabulary_draft.is_some() {
+            // Saving failed and the error is shown; don't act on stale terms.
+            return;
+        }
+        if action == CsvAction::Export
+            && let Err(error) = crate::control::export_vocabulary(&self.shared)
+        {
+            self.shared.set_error(format!("{error:#}"));
+            return;
+        }
         let shared = self.shared.clone();
         let (tx, rx) = mpsc::channel();
         self.settings_cache.vocabulary_file = Some(rx);
-        self.settings_cache.vocabulary_file_done = None;
         std::thread::spawn(move || {
             let result = choose_csv(action)
                 .and_then(|path| path.map(|p| transfer_csv(&shared, action, &p)).transpose());
@@ -142,11 +170,15 @@ impl MumblApp {
     }
 
     fn csv_buttons(&mut self, ui: &mut Ui) {
-        if let Some(rx) = &self.settings_cache.vocabulary_file
-            && let Ok(message) = rx.try_recv()
-        {
-            self.settings_cache.vocabulary_file = None;
-            self.settings_cache.vocabulary_file_done = message;
+        if let Some(rx) = &self.settings_cache.vocabulary_file {
+            match rx.try_recv() {
+                Ok(message) => {
+                    self.settings_cache.vocabulary_file = None;
+                    self.settings_cache.vocabulary_file_done = message;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.settings_cache.vocabulary_file = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
         }
         let waiting = self.settings_cache.vocabulary_file.is_some();
         ui.horizontal(|ui| {
@@ -257,7 +289,9 @@ impl MumblApp {
                     .unwrap_or_else(|| config.vocabulary.join("\n"));
                 (text, spellings)
             };
-            let response = ui.add(
+            // An edit made while an import runs would overwrite the import.
+            let response = ui.add_enabled(
+                self.settings_cache.vocabulary_file.is_none(),
                 egui::TextEdit::multiline(&mut text)
                     .id(egui::Id::new("settings-vocabulary"))
                     .hint_text("Kubernetes\nNeMo\nMumbl")

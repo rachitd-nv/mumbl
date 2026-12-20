@@ -179,7 +179,6 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
     Ok(())
 }
 
-/// Settings splits the vocabulary at commas and line breaks.
 /// The vocabulary as CSV, shared by `mumblctl vocabulary export` and Settings.
 pub(crate) fn export_vocabulary(shared: &Shared) -> Result<String> {
     // Defaults stand in for an unreadable config; don't pass them off as a backup.
@@ -217,6 +216,7 @@ pub(crate) fn import_vocabulary(shared: &Shared, csv: &str) -> Result<String> {
     ))
 }
 
+/// Settings splits the vocabulary at commas and line breaks.
 fn invalid_vocabulary(term: &str, sounds_like: &[String]) -> bool {
     term.trim().is_empty()
         || std::iter::once(term)

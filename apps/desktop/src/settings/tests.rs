@@ -1787,6 +1787,16 @@ fn vocabulary_csv_buttons_export_and_import_through_a_file() {
     assert_eq!(entries[0].sounds_like, ["neemo", "knee mo"]);
     let missing = transfer_csv(&target, CsvAction::Import, &dir.path().join("none.csv"));
     assert!(format!("{:#}", missing.unwrap_err()).contains("Could not read"));
+    // Export replaces an older backup whole, and a failed write leaves no file.
+    std::fs::write(&file, "old backup").unwrap();
+    transfer_csv(&target, CsvAction::Export, &file).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "nemo,neemo,knee mo\nMumbl\n"
+    );
+    let nowhere = dir.path().join("missing/vocabulary.csv");
+    assert!(transfer_csv(&target, CsvAction::Export, &nowhere).is_err());
+    assert!(!nowhere.exists());
 
     // Tall enough to show the Vocabulary card without scrolling.
     const TALL: [u32; 2] = [900, 1600];
@@ -1797,4 +1807,18 @@ fn vocabulary_csv_buttons_export_and_import_through_a_file() {
     app.settings_cache.vocabulary_file_done = Some("Exported to /tmp/v.csv.".into());
     let (_, out) = frame(&mut app, TALL, SessionPhase::Idle);
     label(&out, "Exported to /tmp/v.csv.");
+
+    // While a chooser is open, the editor is locked so an edit can't undo the import.
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.settings_cache.vocabulary_file = Some(rx);
+    let (ctx, _) = frame(&mut app, TALL, SessionPhase::Idle);
+    let editor = egui::Id::new("settings-vocabulary");
+    assert!(!ctx.read_response(editor).unwrap().enabled());
+    // A finished chooser that sent nothing unlocks it, and closing clears the message.
+    drop(tx);
+    let (ctx, _) = frame(&mut app, TALL, SessionPhase::Idle);
+    assert!(app.settings_cache.vocabulary_file.is_none());
+    assert!(ctx.read_response(editor).unwrap().enabled());
+    app.close_settings();
+    assert!(app.settings_cache.vocabulary_file_done.is_none());
 }
