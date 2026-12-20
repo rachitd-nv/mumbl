@@ -13,7 +13,12 @@ use std::{
 mod transcribe;
 
 fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().collect();
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    // Commands take UTF-8 text; only `transcribe` reads a file name as is.
+    let args: Vec<String> = raw_args
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
     match args.get(1).map(String::as_str) {
         Some("doctor") => {
             let report = mumbl_platform::doctor();
@@ -53,7 +58,7 @@ fn main() -> Result<()> {
         Some("transform-field") => send(ControlCommand::TransformField)?,
         Some("vocabulary") => send(vocabulary_command(&args[2..])?)?,
         Some("transcribe") => {
-            let code = transcribe::run(&transcribe::parse(&args[2..])?)?;
+            let code = transcribe::run(&transcribe::parse(&raw_args[2..])?)?;
             if code != 0 {
                 std::process::exit(code);
             }

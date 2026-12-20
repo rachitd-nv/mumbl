@@ -9,7 +9,7 @@ use std::{
 };
 use symphonia::core::{
     audio::SampleBuffer,
-    codecs::{CODEC_TYPE_NULL, DecoderOptions},
+    codecs::{CODEC_TYPE_NULL, Decoder, DecoderOptions},
     errors::Error as MediaError,
     formats::{FormatOptions, Track},
     io::MediaSourceStream,
@@ -33,7 +33,7 @@ pub struct Options {
     pub json: bool,
 }
 
-pub fn parse(args: &[String]) -> Result<Options> {
+pub fn parse(args: &[std::ffi::OsString]) -> Result<Options> {
     let mut options = Options {
         file: PathBuf::new(),
         model: None,
@@ -42,13 +42,21 @@ pub fn parse(args: &[String]) -> Result<Options> {
     };
     let mut file = None;
     let mut args = args.iter();
+    // Only the file name may be non-UTF-8; a flag's value can't be another flag.
+    let value = |args: &mut std::slice::Iter<std::ffi::OsString>| {
+        args.next()
+            .and_then(|v| v.to_str())
+            .filter(|v| !v.starts_with("--"))
+            .map(str::to_owned)
+            .context(USAGE)
+    };
     while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--json" => options.json = true,
-            "--model" => options.model = Some(args.next().context(USAGE)?.clone()),
-            "--language" => options.language = Some(args.next().context(USAGE)?.clone()),
-            flag if flag.starts_with("--") => bail!(USAGE),
-            path if file.is_none() => file = Some(PathBuf::from(path)),
+        match arg.to_str() {
+            Some("--json") => options.json = true,
+            Some("--model") => options.model = Some(value(&mut args)?),
+            Some("--language") => options.language = Some(value(&mut args)?),
+            Some(flag) if flag.starts_with("--") => bail!(USAGE),
+            _ if file.is_none() => file = Some(PathBuf::from(arg)),
             _ => bail!(USAGE),
         }
     }
@@ -63,7 +71,7 @@ pub fn run(options: &Options) -> Result<i32> {
     let model = options.model.clone().unwrap_or(config.model.clone());
     let known = mumbl_asr::canonical_model_name(&model);
     anyhow::ensure!(
-        mumbl_asr::MODEL_PROFILES.iter().any(|p| p.name == known),
+        known != mumbl_asr::VAD_MODEL && mumbl_asr::model_url(known).is_ok(),
         "Unknown speech model {model}"
     );
     // Spawning the worker verifies the checksum; hashing here too doubles the wait.
@@ -223,17 +231,12 @@ pub fn decode_to_raw(source: &Path, destination: &Path) -> Result<()> {
         )
         .with_context(unsupported)?
         .format;
-    let track = audio_track(format.tracks())
-        .with_context(|| format!("{} has no audio track", source.display()))?;
-    let track_id = track.id;
-    let rate = track.codec_params.sample_rate.with_context(unsupported)?;
-    let mut decoder = symphonia::default::get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
-        .with_context(unsupported)?;
+    let no_audio = || format!("{} has no audio track Mumbl can decode", source.display());
+    let (mut track, mut decoder) = open_audio(format.tracks()).with_context(no_audio)?;
     let mut out = BufWriter::new(File::create(destination)?);
-    let mut resampler = Resampler::new(rate);
+    let mut resampler = Resampler::new(track.rate);
     let mut samples: Option<SampleBuffer<f32>> = None;
-    let (mut decoded_packets, mut damaged) = (0_u64, 0_u64);
+    let (mut decoded_packets, mut damaged, mut frames) = (0_u64, 0_u64, 0_u64);
     loop {
         let packet = match format.next_packet() {
             Ok(packet) => packet,
@@ -242,16 +245,18 @@ pub fn decode_to_raw(source: &Path, destination: &Path) -> Result<()> {
             {
                 break;
             }
+            // A chained Ogg file starts a new stream: follow it.
             Err(MediaError::ResetRequired) => {
-                eprintln!(
-                    "Only the first stream in {} was transcribed.",
-                    source.display()
-                );
-                break;
+                (track, decoder) = open_audio(format.tracks()).with_context(no_audio)?;
+                if track.rate != resampler.rate {
+                    resampler = Resampler::new(track.rate);
+                }
+                frames = 0;
+                continue;
             }
             Err(error) => return Err(error).with_context(unsupported),
         };
-        if packet.track_id() != track_id {
+        if packet.track_id() != track.id {
             continue;
         }
         let decoded = match decoder.decode(&packet) {
@@ -272,6 +277,7 @@ pub fn decode_to_raw(source: &Path, destination: &Path) -> Result<()> {
                 *decoded.spec(),
             )),
         };
+        frames += decoded.frames() as u64;
         buffer.copy_interleaved_ref(decoded);
         for frame in buffer.samples().chunks_exact(channels) {
             let mono = frame.iter().sum::<f32>() / channels as f32;
@@ -282,28 +288,56 @@ pub fn decode_to_raw(source: &Path, destination: &Path) -> Result<()> {
         }
     }
     out.flush()?;
+    let truncated = track.frames.is_some_and(|expected| frames < expected);
     anyhow::ensure!(
-        damaged == 0 || decoded_packets > 0,
+        decoded_packets > 0 || (damaged == 0 && !truncated),
         "Could not decode the audio in {}",
         source.display()
     );
+    if truncated {
+        eprintln!(
+            "{} ends early; only the audio before the cut was transcribed.",
+            source.display()
+        );
+    }
     if damaged > 0 {
         eprintln!("Skipped {damaged} damaged audio packets; the transcript may miss words.");
     }
     Ok(())
 }
 
-/// The first decodable audio track. Video files usually list video first.
-fn audio_track(tracks: &[Track]) -> Option<&Track> {
-    tracks
-        .iter()
-        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL && t.codec_params.sample_rate.is_some())
+struct AudioTrack {
+    id: u32,
+    rate: u32,
+    /// Frames the container declares, to notice a cut-off file.
+    frames: Option<u64>,
+}
+
+/// The first audio track that has a decoder. Video files usually list video
+/// first, and a WebM may lead with Opus, which symphonia can't decode.
+fn open_audio(tracks: &[Track]) -> Option<(AudioTrack, Box<dyn Decoder>)> {
+    tracks.iter().filter(|t| audio_track(t)).find_map(|t| {
+        let decoder = symphonia::default::get_codecs()
+            .make(&t.codec_params, &DecoderOptions::default())
+            .ok()?;
+        let track = AudioTrack {
+            id: t.id,
+            rate: t.codec_params.sample_rate?,
+            frames: t.codec_params.n_frames,
+        };
+        Some((track, decoder))
+    })
+}
+
+fn audio_track(track: &Track) -> bool {
+    track.codec_params.codec != CODEC_TYPE_NULL && track.codec_params.sample_rate.is_some()
 }
 
 /// Linear-interpolating converter from `rate` to 16 kHz, fed one sample at a time.
 // shortcut: no low-pass filter, so content above 8 kHz aliases into speech;
 // fine for voice recordings, add a filter if noisy or music-heavy files suffer.
 struct Resampler {
+    rate: u32,
     step: f64,
     next: f64,
     index: u64,
@@ -313,6 +347,7 @@ struct Resampler {
 impl Resampler {
     fn new(rate: u32) -> Self {
         Self {
+            rate,
             step: f64::from(rate) / f64::from(RATE),
             next: 0.,
             index: 0,
@@ -378,18 +413,36 @@ mod tests {
 
     #[test]
     fn picks_the_audio_track_after_a_video_track() {
-        use symphonia::core::codecs::{CODEC_TYPE_VORBIS, CodecParameters};
+        use symphonia::core::{
+            audio::Channels,
+            codecs::{CODEC_TYPE_PCM_S16LE, CodecParameters},
+        };
         let video = Track::new(1, CodecParameters::new());
         let mut params = CodecParameters::new();
-        params.for_codec(CODEC_TYPE_VORBIS).with_sample_rate(48_000);
+        params
+            .for_codec(CODEC_TYPE_PCM_S16LE)
+            .with_sample_rate(48_000)
+            .with_channels(Channels::FRONT_LEFT)
+            .with_bits_per_coded_sample(16)
+            .with_max_frames_per_packet(1024);
         let audio = Track::new(2, params);
-        assert_eq!(audio_track(&[video.clone(), audio]).unwrap().id, 2);
-        assert!(audio_track(&[video]).is_none());
+        assert!(!audio_track(&video) && audio_track(&audio));
+        let mut opus = CodecParameters::new();
+        opus.for_codec(symphonia::core::codecs::CODEC_TYPE_OPUS)
+            .with_sample_rate(48_000);
+        let opus = Track::new(3, opus);
+        // Opus has no decoder here, so the PCM track after it is used.
+        assert_eq!(open_audio(&[video.clone(), opus, audio]).unwrap().0.id, 2);
+        assert!(open_audio(&[video]).is_none());
     }
 
     #[test]
     fn parses_options_and_rejects_unknown_flags() {
-        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let args = |a: &[&str]| {
+            a.iter()
+                .map(|s| s.into())
+                .collect::<Vec<std::ffi::OsString>>()
+        };
         assert_eq!(
             parse(&args(&["talk.mp3", "--json", "--model", "base.en"])).unwrap(),
             Options {
@@ -405,6 +458,7 @@ mod tests {
             &["a.wav", "b.wav"],
             &["a.wav", "--model"],
             &["a.wav", "--fast"],
+            &["a.wav", "--language", "--json"],
         ] {
             assert!(parse(&args(bad)).is_err(), "{bad:?}");
         }
@@ -468,6 +522,12 @@ mod tests {
         std::fs::write(&text, "not audio at all").unwrap();
         let unsupported = decode_to_raw(&text, &raw).unwrap_err();
         assert!(format!("{unsupported:#}").contains("not an audio or video format"));
+        // A WAV cut after its header declares audio it doesn't hold.
+        let cut = dir.path().join("cut.wav");
+        wav(&cut, 16_000, 1, &[0; 16_000]);
+        let bytes = std::fs::read(&cut).unwrap();
+        std::fs::write(&cut, &bytes[..44]).unwrap();
+        assert!(decode_to_raw(&cut, &raw).is_err());
         let empty = dir.path().join("empty.wav");
         std::fs::write(&empty, b"").unwrap();
         assert!(decode_to_raw(&empty, &raw).is_err());
