@@ -401,7 +401,7 @@ impl Shared {
         };
         // Parakeet accepts a vocabulary but has no text prompt. Avoid reading a
         // window title or selection when the active model cannot use it.
-        let use_prompt = config.model != mumbl_asr::PARAKEET_MODEL;
+        let use_prompt = !mumbl_asr::is_parakeet(&config.model);
         let screen_context = (use_prompt && config.screen_context)
             .then(|| self.screen_context())
             .flatten();

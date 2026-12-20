@@ -1,6 +1,8 @@
 use super::*;
 use egui::{Align, Layout, Rect, RichText, Sense, Stroke, Ui, UiBuilder, vec2};
-use mumbl_asr::{MODEL_PROFILES, ModelProfile, PARAKEET_MODEL, WHISPER_TURBO_Q5, english_only};
+use mumbl_asr::{
+    MODEL_PROFILES, ModelProfile, PARAKEET_MODEL, WHISPER_TURBO_Q5, english_only, is_parakeet,
+};
 
 // Keep three columns at every window size. For a specific non-English
 // language, lead with Whisper Turbo Q5 and include multilingual Turbo.
@@ -12,6 +14,8 @@ fn featured(profile: &ModelProfile, english: bool) -> bool {
     match profile.name {
         PARAKEET_MODEL => english,
         "large-v3-turbo" => !english,
+        // Keep the three Whisper columns for any language; these cover 25.
+        name if is_parakeet(name) => false,
         _ => profile.multilingual,
     }
 }
@@ -23,7 +27,9 @@ pub(super) fn selection_is_featured(config: &UserConfig) -> bool {
 }
 
 fn languages(profile: &ModelProfile) -> &'static str {
-    if profile.multilingual {
+    if is_parakeet(profile.name) && profile.multilingual {
+        "25 European languages"
+    } else if profile.multilingual {
         "Multilingual"
     } else {
         "English only"

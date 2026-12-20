@@ -14,9 +14,57 @@ use std::{
 };
 
 pub const WHISPER_TURBO_Q5: &str = "large-v3-turbo-q5_0";
-const PARAKEET_FILE: &str = "parakeet-unified-en-0.6b-Q8_0.gguf";
-const PARAKEET_REVISION: &str = "7e948f21b7bdbac698d3318db9d350f1096f3b6c";
-const PARAKEET_SHA256: &str = "4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795";
+pub const PARAKEET_V3_MODEL: &str = "parakeet-tdt-0.6b-v3";
+pub const PARAKEET_ULTRA_MODEL: &str = "parakeet-ultra";
+
+/// A transcribe.cpp model, pinned to one Hugging Face revision and digest.
+struct ParakeetFile {
+    name: &'static str,
+    repo: &'static str,
+    revision: &'static str,
+    file: &'static str,
+    sha256: &'static str,
+}
+
+const PARAKEET_FILES: &[ParakeetFile] = &[
+    ParakeetFile {
+        name: PARAKEET_MODEL,
+        repo: "parakeet-unified-en-0.6b-gguf",
+        revision: "7e948f21b7bdbac698d3318db9d350f1096f3b6c",
+        file: "parakeet-unified-en-0.6b-Q8_0.gguf",
+        sha256: "4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795",
+    },
+    ParakeetFile {
+        name: PARAKEET_V3_MODEL,
+        repo: "parakeet-tdt-0.6b-v3-gguf",
+        revision: "d8d8c32cb2017c57e5307767343e97870f8a7f53",
+        file: "parakeet-tdt-0.6b-v3-Q8_0.gguf",
+        sha256: "5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7",
+    },
+    ParakeetFile {
+        name: PARAKEET_ULTRA_MODEL,
+        repo: "parakeet-ultra-gguf",
+        revision: "a1539be1b849ea7463b88343e5277b373d0c4ea9",
+        file: "parakeet-ultra-Q8_0.gguf",
+        sha256: "007a59761e9258779f189df396b50d12b83bb5b79e66df4b955c230d2f2a0a59",
+    },
+];
+
+fn parakeet_by_name(name: &str) -> Option<&'static ParakeetFile> {
+    let name = canonical_model_name(name);
+    PARAKEET_FILES.iter().find(|p| p.name == name)
+}
+
+fn parakeet_by_path(path: &Path) -> Option<&'static ParakeetFile> {
+    let file = path.file_name()?;
+    PARAKEET_FILES.iter().find(|p| file == p.file)
+}
+
+/// Parakeet models run on the transcribe.cpp worker, which takes a
+/// vocabulary but no text prompt.
+pub fn is_parakeet(name: &str) -> bool {
+    parakeet_by_name(name).is_some()
+}
 
 /// Silero voice activity detection model used by the worker to trim silence
 /// and skip hallucination-prone empty audio. Installed on demand with
@@ -102,6 +150,22 @@ pub const MODEL_PROFILES: &[ModelProfile] = &[
         multilingual: true,
         recommended: false,
     },
+    ModelProfile {
+        name: PARAKEET_V3_MODEL,
+        label: "Parakeet v3",
+        description: "Fast dictation that detects the language.",
+        approximate_size: "740 MB",
+        multilingual: true,
+        recommended: false,
+    },
+    ModelProfile {
+        name: PARAKEET_ULTRA_MODEL,
+        label: "Parakeet Ultra",
+        description: "Parakeet v3 retrained for fewer errors.",
+        approximate_size: "740 MB",
+        multilingual: true,
+        recommended: false,
+    },
 ];
 
 /// Maps user-facing aliases such as `silero-vad` to the canonical model name.
@@ -125,14 +189,14 @@ pub fn english_only(name: &str) -> bool {
 
 pub fn model_path(name: &str) -> PathBuf {
     let dir = mumbl_platform::model_dir();
-    match canonical_model_name(name) {
-        PARAKEET_MODEL => dir.join(PARAKEET_FILE),
-        name => dir.join(format!("ggml-{name}.bin")),
+    match parakeet_by_name(name) {
+        Some(parakeet) => dir.join(parakeet.file),
+        None => dir.join(format!("ggml-{}.bin", canonical_model_name(name))),
     }
 }
 
 fn is_parakeet_file(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| name == PARAKEET_FILE)
+    parakeet_by_path(path).is_some()
 }
 
 pub fn vad_model_path() -> PathBuf {
@@ -169,9 +233,10 @@ pub fn model_url(name: &str) -> Result<String> {
         "large-v3",
     ];
     let name = canonical_model_name(name);
-    if name == PARAKEET_MODEL {
+    if let Some(p) = parakeet_by_name(name) {
         return Ok(format!(
-            "https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/{PARAKEET_REVISION}/{PARAKEET_FILE}"
+            "https://huggingface.co/handy-computer/{}/resolve/{}/{}",
+            p.repo, p.revision, p.file
         ));
     }
     if name == VAD_MODEL {
@@ -214,10 +279,9 @@ fn install_one_model(name: &str) -> Result<PathBuf> {
 fn download_verified_model(url: &str, destination: &Path, minimum_size: u64) -> Result<PathBuf> {
     fs::create_dir_all(destination.parent().context("model path has no parent")?)?;
     let partial = destination.with_added_extension("partial");
-    let expected_digest = if is_parakeet_file(destination) {
-        PARAKEET_SHA256.to_owned()
-    } else {
-        remote_sha256(url)?
+    let expected_digest = match parakeet_by_path(destination) {
+        Some(parakeet) => parakeet.sha256.to_owned(),
+        None => remote_sha256(url)?,
     };
     if destination.is_file()
         && destination.metadata()?.len() >= minimum_size
@@ -296,7 +360,9 @@ fn verify_model_path(path: &Path, minimum_size: u64) -> Result<()> {
             checksum_path.display()
         )
     }
-    if (is_parakeet_file(path) && expected != PARAKEET_SHA256) || sha256_file(path)? != expected {
+    if parakeet_by_path(path).is_some_and(|p| expected != p.sha256)
+        || sha256_file(path)? != expected
+    {
         bail!("installed model checksum mismatch; use Repair in Settings")
     }
     Ok(())
@@ -822,9 +888,11 @@ mod tests {
     fn parakeet_uses_its_own_worker_and_pinned_english_model() {
         let path = model_path("parakeet");
         assert_eq!(path, model_path(PARAKEET_MODEL));
-        assert!(path.ends_with(PARAKEET_FILE));
+        assert!(path.ends_with("parakeet-unified-en-0.6b-Q8_0.gguf"));
         let url = model_url(PARAKEET_MODEL).unwrap();
-        assert!(url.ends_with(&format!("/{PARAKEET_REVISION}/{PARAKEET_FILE}")));
+        assert!(url.ends_with(
+            "/parakeet-unified-en-0.6b-gguf/resolve/7e948f21b7bdbac698d3318db9d350f1096f3b6c/parakeet-unified-en-0.6b-Q8_0.gguf"
+        ));
         assert!(english_only("parakeet") && english_only(PARAKEET_MODEL));
         assert!(english_only("tiny.en") && !english_only(WHISPER_TURBO_Q5));
         assert_eq!(
@@ -842,9 +910,44 @@ mod tests {
     }
 
     #[test]
+    fn multilingual_parakeet_models_are_pinned_and_use_the_parakeet_worker() {
+        for (name, repo, file) in [
+            (
+                PARAKEET_V3_MODEL,
+                "handy-computer/parakeet-tdt-0.6b-v3-gguf/resolve/d8d8c32cb2017c57e5307767343e97870f8a7f53/",
+                "parakeet-tdt-0.6b-v3-Q8_0.gguf",
+            ),
+            (
+                PARAKEET_ULTRA_MODEL,
+                "handy-computer/parakeet-ultra-gguf/resolve/a1539be1b849ea7463b88343e5277b373d0c4ea9/",
+                "parakeet-ultra-Q8_0.gguf",
+            ),
+        ] {
+            let path = model_path(name);
+            assert!(path.ends_with(file));
+            assert_eq!(
+                model_url(name).unwrap(),
+                format!("https://huggingface.co/{repo}{file}")
+            );
+            assert!(is_parakeet(name) && !english_only(name));
+            assert_eq!(parakeet_by_path(&path).unwrap().sha256.len(), 64);
+            assert_eq!(
+                worker_names(&path),
+                ("mumbl-parakeet-worker", "mumbl-parakeet-worker-gpu")
+            );
+            assert!(MODEL_PROFILES.iter().any(|p| p.name == name));
+        }
+        assert!(is_parakeet("parakeet") && !is_parakeet(WHISPER_TURBO_Q5));
+        // A file named like a Parakeet model elsewhere is still pinned by name.
+        assert!(!is_parakeet_file(Path::new(
+            "/models/ggml-parakeet-ultra.bin"
+        )));
+    }
+
+    #[test]
     fn parakeet_rejects_a_different_model_even_with_a_matching_sidecar() {
         let dir = tempfile::tempdir().unwrap();
-        let model = dir.path().join(PARAKEET_FILE);
+        let model = dir.path().join("parakeet-ultra-Q8_0.gguf");
         fs::write(&model, b"wrong model").unwrap();
         fs::write(
             model.with_added_extension("sha256"),
@@ -1008,7 +1111,7 @@ mod tests {
             &cpu,
             r#"{"id":1,"ok":true,"text":"recovered","error":null}"#,
         );
-        let model = dir.path().join(PARAKEET_FILE);
+        let model = dir.path().join("parakeet-unified-en-0.6b-Q8_0.gguf");
         let request = WorkerRequest::whole_file(1, dir.path().join("audio.raw"), None);
         let candidates = vec![gpu.clone(), cpu];
         let run = |workers, retry| {

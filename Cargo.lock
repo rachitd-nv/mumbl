@@ -1397,6 +1397,7 @@ version = "0.6.1"
 dependencies = [
  "anyhow",
  "mumbl-asr",
+ "tempfile",
  "transcribe-cpp",
 ]
 
