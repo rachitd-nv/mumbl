@@ -192,6 +192,7 @@ mod tests {
             mumbl_asr::PARAKEET_ULTRA_MODEL,
         ] {
             let model = Model::load(mumbl_asr::model_path(name)).expect("install the model");
+            assert!(model.supports(transcribe_cpp::Feature::Vocabulary));
             let mut session = model.session().unwrap();
             for (voice, text, word) in [
                 (

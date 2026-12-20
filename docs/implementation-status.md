@@ -7,7 +7,7 @@
 - Mouse push-to-talk on the idle dash and a separate opaque Settings window opened from right-click, `mumblctl show`, or the application launcher.
 
 - New profiles, the user installer and `mumblctl install-model` default to Parakeet Unified English. Settings recommends Whisper Turbo Q5 for other languages.
-- Three featured options by language and five under **More models**. Parakeet Unified English uses a pinned Q8_0 GGUF model, local vocabulary, Silero speech detection and the same recording chunks as Whisper.
+- Three featured options by language and seven under **More models**, including the multilingual Parakeet v3 and Parakeet Ultra. Parakeet Unified English uses a pinned Q8_0 GGUF model, local vocabulary, Silero speech detection and the same recording chunks as Whisper.
 - Human-readable microphone descriptions and explicit display of the system-default device.
 
 - Native Rust desktop application for X11 and Wayland-capable environments.

@@ -595,6 +595,21 @@ fn model_chooser_respects_language_and_surfaces_parakeet_repairs() {
 }
 
 #[test]
+fn multilingual_parakeet_shows_detected_language_and_keeps_the_saved_one() {
+    let mut app = fixture(SettingsPage::Dictation, "Studio");
+    {
+        let mut config = lock(&app.shared.config);
+        config.model = mumbl_asr::PARAKEET_V3_MODEL.into();
+        config.language = Some("ja".into());
+    }
+    let (_, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
+    label(&out, "Detected automatically");
+    label(&out, "Parakeet detects one of 25 European languages.");
+    assert!(!labels(&out).any(|(s, _)| s == "Japanese"));
+    assert_eq!(lock(&app.shared.config).language.as_deref(), Some("ja"));
+}
+
+#[test]
 fn model_chooser_keeps_the_active_model_in_view_when_language_changes() {
     let mut config = UserConfig {
         language: Some("fr".into()),
@@ -701,14 +716,19 @@ fn model_error_is_reachable_after_scrolling_more_models() {
         egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
             phase: egui::TouchPhase::Move,
-            delta: egui::vec2(0., -200.),
+            delta: egui::vec2(0., -1300.),
             modifiers: egui::Modifiers::NONE,
         },
     ]);
     for _ in 0..8 {
         update(vec![]);
     }
-    assert!(label(&update(vec![]), &error).top() < start - 30.);
+    // Seven rows scroll the error out of view entirely.
+    assert!(
+        labels(&update(vec![]))
+            .find(|(s, _)| *s == error)
+            .is_none_or(|(_, r)| r.top() < start - 30.)
+    );
     for pressed in [true, false] {
         update(pointer(reveal, pressed));
     }
