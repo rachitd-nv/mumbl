@@ -214,6 +214,9 @@ mod tests {
                 let mut request =
                     WorkerRequest::whole_file(1, spoken(dir.path(), voice, text), None);
                 request.vocabulary = vec!["Mumbl".into()];
+                // Without the fallback that drops a rejected vocabulary.
+                let samples = worker::read_audio(&request).unwrap();
+                assert!(session.run(&samples, &run_options(&request)).is_ok());
                 let text = transcribe(&mut session, None, &request).unwrap();
                 assert!(text.contains(word), "{name} {voice}: {text}");
             }
