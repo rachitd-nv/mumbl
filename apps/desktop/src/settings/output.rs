@@ -72,12 +72,19 @@ pub(super) fn transfer_csv(
 ) -> anyhow::Result<String> {
     match action {
         CsvAction::Import => {
-            let csv = std::fs::read_to_string(path)
-                .with_context(|| format!("Could not read {}", path.display()))?;
+            let read = || -> anyhow::Result<String> {
+                // A named pipe or device could block the import forever.
+                anyhow::ensure!(std::fs::metadata(path)?.is_file(), "not a regular file");
+                Ok(std::fs::read_to_string(path)?)
+            };
+            let csv = read().with_context(|| format!("Could not read {}", path.display()))?;
             crate::control::import_vocabulary(shared, &csv)
         }
         CsvAction::Export => {
             let csv = crate::control::export_vocabulary(shared)?;
+            // Write through a symlink to its target, not over the link.
+            let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+            let path = target.as_path();
             // Replace an older backup only once the new one is fully written.
             let write = || -> anyhow::Result<()> {
                 let dir = path.parent().filter(|d| !d.as_os_str().is_empty());

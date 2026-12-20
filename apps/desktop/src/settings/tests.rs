@@ -1794,6 +1794,24 @@ fn vocabulary_csv_buttons_export_and_import_through_a_file() {
         std::fs::read_to_string(&file).unwrap(),
         "nemo,neemo,knee mo\nMumbl\n"
     );
+    let link = dir.path().join("link.csv");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    transfer_csv(&source, CsvAction::Export, &link).unwrap();
+    assert!(link.is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "NeMo,knee mo\nMumbl\n"
+    );
+    let pipe = std::ffi::CString::new(
+        dir.path()
+            .join("pipe.csv")
+            .into_os_string()
+            .into_encoded_bytes(),
+    )
+    .unwrap();
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+    let blocked = transfer_csv(&target, CsvAction::Import, &dir.path().join("pipe.csv"));
+    assert!(format!("{:#}", blocked.unwrap_err()).contains("not a regular file"));
     let nowhere = dir.path().join("missing/vocabulary.csv");
     assert!(transfer_csv(&target, CsvAction::Export, &nowhere).is_err());
     assert!(!nowhere.exists());
