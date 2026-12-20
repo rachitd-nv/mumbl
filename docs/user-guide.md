@@ -303,7 +303,7 @@ mumblctl vocabulary remove NeMo
 
 Each spelling becomes a whole-word replacement that ignores case, so `nemo` and `Neemo` both become `NeMo`, while `nemotron` stays as it is. Spellings run after your phrase replacements, so a phrase replacement still sees what the speech model heard, and a spelling also applies to the text a phrase replacement wrote. Only the term itself is passed to the speech model. `add` merges new spellings into a term that is already listed, ignoring case. A term or spelling can't contain a comma. Settings lists the spellings under the vocabulary; removing a term there removes its spellings too. If you are editing the vocabulary in Settings when `mumblctl` changes it, the list you save in Settings replaces the change, as with any other setting. A spelling whose term contains a period can still produce stray text; see #142. Older Mumbl versions keep the terms but ignore the spellings.
 
-To move a vocabulary between machines or edit it in a spreadsheet, use CSV:
+To move a vocabulary between machines or edit it in a spreadsheet, use CSV. In **Settings → Output**, **Import CSV…** and **Export CSV…** under the vocabulary open a file chooser (zenity, or kdialog on KDE; with neither installed, Settings says so and the commands below still work). Export saves to `mumbl-vocabulary.csv` in your home folder unless you pick another name, and asks before replacing a file. From a terminal:
 
 ```bash
 mumblctl vocabulary export > vocabulary.csv

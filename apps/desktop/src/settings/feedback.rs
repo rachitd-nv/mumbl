@@ -157,6 +157,9 @@ pub(crate) struct SettingsCache {
     pub(super) history_epoch: u64,
     pub(super) retry_clear: bool,
     pub(super) pending_copy: Option<Receiver<Copied>>,
+    /// A CSV import or export waiting on the file chooser; `None` when cancelled.
+    pub(super) vocabulary_file: Option<Receiver<Option<String>>>,
+    pub(super) vocabulary_file_done: Option<String>,
     pub(super) last_copy: Option<(Copied, Instant)>,
     pub(super) target: Option<&'static str>,
     pub(crate) onboarding: Option<super::onboarding::Onboarding>,

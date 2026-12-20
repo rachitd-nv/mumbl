@@ -1754,3 +1754,47 @@ fn more_menu_deletes_only_that_transcript() {
     assert_eq!(remaining.len(), 1);
     assert_ne!(remaining[0].at, deleted);
 }
+
+#[test]
+fn vocabulary_csv_buttons_export_and_import_through_a_file() {
+    use super::output::{CsvAction, transfer_csv};
+    let dir = tempfile::tempdir().unwrap();
+    let source = Shared::from_files(dir.path().join("a.json"), dir.path().join("a.jsonl"), None);
+    source
+        .update_config(|c| {
+            c.add_vocabulary("NeMo", &["knee mo".into()]);
+            c.add_vocabulary("Mumbl", &[]);
+        })
+        .unwrap();
+    let file = dir.path().join("vocabulary.csv");
+    let exported = transfer_csv(&source, CsvAction::Export, &file).unwrap();
+    assert_eq!(exported, format!("Exported to {}.", file.display()));
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "NeMo,knee mo\nMumbl\n"
+    );
+
+    let target = Shared::from_files(dir.path().join("b.json"), dir.path().join("b.jsonl"), None);
+    target
+        .update_config(|c| {
+            c.add_vocabulary("nemo", &["neemo".into()]);
+        })
+        .unwrap();
+    let imported = transfer_csv(&target, CsvAction::Import, &file).unwrap();
+    assert_eq!(imported, "Imported 2 rows: 1 new terms.");
+    let entries = lock(&target.config).vocabulary_entries();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].sounds_like, ["neemo", "knee mo"]);
+    let missing = transfer_csv(&target, CsvAction::Import, &dir.path().join("none.csv"));
+    assert!(format!("{:#}", missing.unwrap_err()).contains("Could not read"));
+
+    // Tall enough to show the Vocabulary card without scrolling.
+    const TALL: [u32; 2] = [900, 1600];
+    let mut app = fixture(SettingsPage::Output, "Studio");
+    let (_, out) = frame(&mut app, TALL, SessionPhase::Idle);
+    label(&out, "Import CSV…");
+    label(&out, "Export CSV…");
+    app.settings_cache.vocabulary_file_done = Some("Exported to /tmp/v.csv.".into());
+    let (_, out) = frame(&mut app, TALL, SessionPhase::Idle);
+    label(&out, "Exported to /tmp/v.csv.");
+}

@@ -114,41 +114,11 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
                     message = Some(format!("{verb} {}.", term.trim()));
                 })
         }
-        // Defaults stand in for an unreadable config; don't pass them off as a backup.
-        ControlCommand::VocabularyExport if shared.config_load_failed => Err(anyhow::anyhow!(
-            "Fix {} and restart Mumbl before exporting the vocabulary.",
-            shared.config_path.display()
-        )),
         ControlCommand::VocabularyExport => {
-            let entries = lock(&shared.config).vocabulary_entries();
-            message = Some(mumbl_core::vocabulary_csv(&entries));
-            Ok(())
+            export_vocabulary(&shared).map(|csv| message = Some(csv))
         }
         ControlCommand::VocabularyImport { csv } => {
-            let entries = mumbl_core::parse_vocabulary_csv(&csv);
-            if let Some(row) = entries
-                .iter()
-                .find(|v| invalid_vocabulary(&v.term, &v.sounds_like))
-            {
-                Err(anyhow::anyhow!(
-                    "Nothing imported: the row for {} has a comma or a control character such as a tab inside a cell.",
-                    row.term.escape_debug()
-                ))
-            } else {
-                let mut added = 0;
-                shared
-                    .update_config(|c| {
-                        for v in &entries {
-                            added += usize::from(c.add_vocabulary(&v.term, &v.sounds_like));
-                        }
-                    })
-                    .map(|()| {
-                        message = Some(format!(
-                            "Imported {} rows: {added} new terms.",
-                            entries.len()
-                        ));
-                    })
-            }
+            import_vocabulary(&shared, &csv).map(|text| message = Some(text))
         }
         ControlCommand::VocabularyRemove { term } => {
             let mut removed = false;
@@ -210,6 +180,43 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
 }
 
 /// Settings splits the vocabulary at commas and line breaks.
+/// The vocabulary as CSV, shared by `mumblctl vocabulary export` and Settings.
+pub(crate) fn export_vocabulary(shared: &Shared) -> Result<String> {
+    // Defaults stand in for an unreadable config; don't pass them off as a backup.
+    anyhow::ensure!(
+        !shared.config_load_failed,
+        "Fix {} and restart Mumbl before exporting the vocabulary.",
+        shared.config_path.display()
+    );
+    Ok(mumbl_core::vocabulary_csv(
+        &lock(&shared.config).vocabulary_entries(),
+    ))
+}
+
+/// Merges CSV rows into the vocabulary, or imports nothing if a row is invalid.
+pub(crate) fn import_vocabulary(shared: &Shared, csv: &str) -> Result<String> {
+    let entries = mumbl_core::parse_vocabulary_csv(csv);
+    if let Some(row) = entries
+        .iter()
+        .find(|v| invalid_vocabulary(&v.term, &v.sounds_like))
+    {
+        bail!(
+            "Nothing imported: the row for {} has a comma or a control character such as a tab inside a cell.",
+            row.term.escape_debug()
+        )
+    }
+    let mut added = 0;
+    shared.update_config(|c| {
+        for v in &entries {
+            added += usize::from(c.add_vocabulary(&v.term, &v.sounds_like));
+        }
+    })?;
+    Ok(format!(
+        "Imported {} rows: {added} new terms.",
+        entries.len()
+    ))
+}
+
 fn invalid_vocabulary(term: &str, sounds_like: &[String]) -> bool {
     term.trim().is_empty()
         || std::iter::once(term)

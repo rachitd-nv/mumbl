@@ -1,5 +1,79 @@
 use super::*;
+use crate::session::Shared;
+use anyhow::Context as _;
 use egui::Ui;
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    sync::mpsc,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum CsvAction {
+    Import,
+    Export,
+}
+
+/// Asks zenity, then kdialog, for a CSV path. `None` means cancelled.
+fn choose_csv(action: CsvAction) -> anyhow::Result<Option<PathBuf>> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let save = format!("{home}/mumbl-vocabulary.csv");
+    let mut command = if mumbl_platform::command_exists("zenity") {
+        let mut command = Command::new("zenity");
+        command.args([
+            "--file-selection",
+            "--file-filter=CSV files | *.csv",
+            "--file-filter=All files | *",
+        ]);
+        if action == CsvAction::Export {
+            command.args(["--save", "--confirm-overwrite"]);
+            command.arg(format!("--filename={save}"));
+        }
+        command
+    } else if mumbl_platform::command_exists("kdialog") {
+        let mut command = Command::new("kdialog");
+        match action {
+            CsvAction::Import => command.args(["--getopenfilename", &home, "*.csv"]),
+            CsvAction::Export => command.args(["--getsavefilename", &save, "*.csv"]),
+        };
+        command
+    } else {
+        anyhow::bail!(
+            "Install zenity or kdialog to choose a file, or use mumblctl vocabulary import and export."
+        )
+    };
+    let output = command.output()?;
+    // Both tools exit with 1 when the dialog is cancelled.
+    if output.status.code() == Some(1) {
+        return Ok(None);
+    }
+    anyhow::ensure!(output.status.success(), "the file chooser failed");
+    let path = String::from_utf8(output.stdout)?;
+    let path = path.trim_end_matches('\n');
+    anyhow::ensure!(!path.is_empty(), "no file was chosen");
+    Ok(Some(PathBuf::from(path)))
+}
+
+/// Imports from or exports to `path`, returning the message to show.
+pub(super) fn transfer_csv(
+    shared: &Shared,
+    action: CsvAction,
+    path: &Path,
+) -> anyhow::Result<String> {
+    match action {
+        CsvAction::Import => {
+            let csv = std::fs::read_to_string(path)
+                .with_context(|| format!("Could not read {}", path.display()))?;
+            crate::control::import_vocabulary(shared, &csv)
+        }
+        CsvAction::Export => {
+            let csv = crate::control::export_vocabulary(shared)?;
+            std::fs::write(path, csv + "\n")
+                .with_context(|| format!("Could not write {}", path.display()))?;
+            Ok(format!("Exported to {}.", path.display()))
+        }
+    }
+}
 
 impl MumblApp {
     pub(super) fn flush_vocabulary(&mut self) {
@@ -39,6 +113,55 @@ impl MumblApp {
             return;
         }
         self.vocabulary_draft = None;
+    }
+
+    fn start_csv(&mut self, action: CsvAction) {
+        // Export what is on screen, and let an import merge into it.
+        self.flush_vocabulary();
+        let shared = self.shared.clone();
+        let (tx, rx) = mpsc::channel();
+        self.settings_cache.vocabulary_file = Some(rx);
+        self.settings_cache.vocabulary_file_done = None;
+        std::thread::spawn(move || {
+            let result = choose_csv(action)
+                .and_then(|path| path.map(|p| transfer_csv(&shared, action, &p)).transpose());
+            let message = match result {
+                Ok(message) => message,
+                Err(error) => {
+                    let verb = match action {
+                        CsvAction::Import => "import",
+                        CsvAction::Export => "export",
+                    };
+                    shared.set_error(format!("Could not {verb} the vocabulary. {error:#}"));
+                    None
+                }
+            };
+            let _ = tx.send(message);
+            shared.repaint();
+        });
+    }
+
+    fn csv_buttons(&mut self, ui: &mut Ui) {
+        if let Some(rx) = &self.settings_cache.vocabulary_file
+            && let Ok(message) = rx.try_recv()
+        {
+            self.settings_cache.vocabulary_file = None;
+            self.settings_cache.vocabulary_file_done = message;
+        }
+        let waiting = self.settings_cache.vocabulary_file.is_some();
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(!waiting, |ui| {
+                if quiet_button(ui, "Import CSV…").clicked() {
+                    self.start_csv(CsvAction::Import);
+                }
+                if quiet_button(ui, "Export CSV…").clicked() {
+                    self.start_csv(CsvAction::Export);
+                }
+            });
+            if let Some(message) = &self.settings_cache.vocabulary_file_done {
+                ui.label(muted(message.as_str()).size(12.));
+            }
+        });
     }
 
     pub(super) fn settings_output(&mut self, ui: &mut Ui) {
@@ -148,6 +271,7 @@ impl MumblApp {
             if response.lost_focus() {
                 self.flush_vocabulary();
             }
+            self.csv_buttons(ui);
             if !spellings.is_empty() {
                 ui.label(
                     muted(format!(
