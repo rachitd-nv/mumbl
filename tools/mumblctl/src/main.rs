@@ -10,6 +10,8 @@ use std::{
     time::Duration,
 };
 
+mod transcribe;
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
@@ -50,9 +52,15 @@ fn main() -> Result<()> {
         Some("transform") => send(ControlCommand::TransformSelection)?,
         Some("transform-field") => send(ControlCommand::TransformField)?,
         Some("vocabulary") => send(vocabulary_command(&args[2..])?)?,
+        Some("transcribe") => {
+            let code = transcribe::run(&transcribe::parse(&args[2..])?)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
         _ => {
             println!(
-                "mumblctl <doctor [--json]|install-model [NAME|parakeet|silero-vad]|bind-gnome|test-insert TEXT|toggle [--raw]|start [--raw]|stop|cancel|show|setup|status|copy-last|paste-last|transform|transform-field|vocabulary list|vocabulary add TERM [--sounds-like A,B]|vocabulary remove TERM|vocabulary export|vocabulary import FILE.csv>"
+                "mumblctl <doctor [--json]|install-model [NAME|parakeet|silero-vad]|bind-gnome|test-insert TEXT|toggle [--raw]|start [--raw]|stop|cancel|show|setup|status|copy-last|paste-last|transform|transform-field|vocabulary list|vocabulary add TERM [--sounds-like A,B]|vocabulary remove TERM|vocabulary export|vocabulary import FILE.csv|transcribe FILE [--model NAME] [--language CODE] [--json]>"
             );
         }
     }

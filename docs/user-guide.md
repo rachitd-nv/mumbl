@@ -316,6 +316,17 @@ Each row holds a term followed by its spellings, for example `NeMo,nemo,neemo`, 
 
 At the bottom of **Settings → Output**, **Try it** previews what cleanup makes of a new dictation. Type a sentence the way you would say it, for example `um see you tuesday I mean wednesday comma new line thanks`, and pick the app style to preview. The result updates as you type and uses your current cleanup switches, phrase replacements and vocabulary spellings. The preview runs locally and does not save to History, copy to the clipboard or run Transforms. A real dictation can still differ: the speech model may already add capitals and punctuation, a dictation that continues the previous one in the same window gets a joining space or the next list number, and auto-applied Transforms rewrite the text afterwards.
 
+## Transcribe a recording
+
+To turn an existing recording into text, run:
+
+```bash
+mumblctl transcribe meeting.m4a
+mumblctl transcribe interview.mp3 --model large-v3-turbo-q5_0 --language de --json
+```
+
+Mumbl reads WAV, MP3, M4A, MP4 and MOV (AAC audio), FLAC, Ogg Vorbis, MKV and WebM (Vorbis audio, not Opus), AIFF and CAF files, and uses the audio track of a video. It transcribes with your current speech model, language and vocabulary unless you pass `--model` or `--language`, and prints the recognised text without cleanup. `--json` prints `{"text": …, "model": …, "language": …}` instead. The model must be installed; Mumbl itself doesn't need to be running. Nothing is pasted, copied or saved to History, and the converted audio is deleted when the command ends. Long recordings are sent to the model 30 seconds at a time, so a word spoken exactly at a 30-second mark can be split. If the recording contains no speech, the command prints a message and exits with status 4.
+
 ## Diagnostics and recovery
 
 Check this machine:
