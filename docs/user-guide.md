@@ -325,7 +325,7 @@ mumblctl transcribe meeting.m4a
 mumblctl transcribe interview.mp3 --model large-v3-turbo-q5_0 --language de --json
 ```
 
-Mumbl reads WAV, MP3, M4A, MP4 and MOV (AAC audio), FLAC, Ogg Vorbis, MKV and WebM (Vorbis audio, not Opus), AIFF and CAF files, and uses the audio track of a video. It transcribes with your current speech model, language and vocabulary unless you pass `--model` or `--language`, and prints the recognised text without cleanup. `--json` prints `{"text": …, "model": …, "language": …}` instead. The model must be installed; Mumbl itself doesn't need to be running. Nothing is pasted, copied or saved to History, and the converted audio is deleted when the command ends. Long recordings are sent to the model 30 seconds at a time, so a word spoken exactly at a 30-second mark can be split. If the recording contains no speech, the command prints a message and exits with status 4.
+Mumbl reads WAV, MP3, M4A, MP4 and MOV (AAC audio), FLAC, Ogg Vorbis, MKV and WebM (Vorbis audio, not Opus), AIFF and CAF files, and uses the audio track of a video. It transcribes with your current speech model, language and vocabulary unless you pass `--model` or `--language`, and prints the recognised text without cleanup. `--json` prints `{"text": …, "model": …, "language": …}` instead. The model must be installed; Mumbl itself doesn't need to be running. Nothing is pasted, copied or saved to History, and the converted audio has no file name on disk, so nothing is left behind even if you press Ctrl+C. Long recordings are sent to the model 30 seconds at a time, so a word spoken exactly at a 30-second mark can be split. If the recording contains no speech, the command prints a message and exits with status 4.
 
 ## Diagnostics and recovery
 

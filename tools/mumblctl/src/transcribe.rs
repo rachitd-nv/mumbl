@@ -8,8 +8,13 @@ use std::{
     path::{Path, PathBuf},
 };
 use symphonia::core::{
-    audio::SampleBuffer, codecs::DecoderOptions, errors::Error as MediaError,
-    formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint,
+    audio::SampleBuffer,
+    codecs::{CODEC_TYPE_NULL, DecoderOptions},
+    errors::Error as MediaError,
+    formats::{FormatOptions, Track},
+    io::MediaSourceStream,
+    meta::MetadataOptions,
+    probe::Hint,
 };
 
 pub const USAGE: &str = "usage: mumblctl transcribe FILE [--model NAME] [--language CODE] [--json]";
@@ -56,27 +61,53 @@ pub fn parse(args: &[String]) -> Result<Options> {
 pub fn run(options: &Options) -> Result<i32> {
     let config = load_config()?;
     let model = options.model.clone().unwrap_or(config.model.clone());
-    let model_file = mumbl_asr::verify_installed_model(&model).with_context(|| {
-        format!("Model {model} is not usable. Run: mumblctl install-model {model}")
-    })?;
+    let known = mumbl_asr::canonical_model_name(&model);
+    anyhow::ensure!(
+        mumbl_asr::MODEL_PROFILES.iter().any(|p| p.name == known),
+        "Unknown speech model {model}"
+    );
+    // Spawning the worker verifies the checksum; hashing here too doubles the wait.
+    let model_file = mumbl_asr::model_path(&model);
+    anyhow::ensure!(
+        model_file.is_file(),
+        "Model {model} is not installed. Run: mumblctl install-model {model}"
+    );
     let language = if mumbl_asr::english_only(&model) {
         Some("en".to_owned())
     } else {
         options.language.clone().or(config.language.clone())
     };
-    let dir = mumbl_platform::ensure_runtime_dir()?;
-    let audio = tempfile::Builder::new()
-        .prefix("transcribe-")
-        .suffix(".raw")
-        .tempfile_in(dir)?;
+    // Unlinked at once, so even Ctrl+C leaves no copy of the recording behind.
+    let audio = mumbl_audio::CaptureBuffer::new_in(&mumbl_platform::ensure_runtime_dir()?)?;
     decode_to_raw(&options.file, audio.path())?;
-    let mut worker =
-        without_stderr(|| WorkerClient::spawn_preferred(&model_file, config.compute_device))?;
+    let device = config.compute_device;
+    let mut worker = Some(without_stderr(|| {
+        WorkerClient::spawn_preferred(&model_file, device)
+    })?);
     let text = transcribe_chunks(
         audio.path(),
         language.as_deref(),
         &config.vocabulary,
-        |request| worker.transcribe(request),
+        |request| {
+            // Like the app, restart once: a GPU can pass warm-up and fail a long request.
+            let first = match worker.take() {
+                Some(mut current) => match current.transcribe(request) {
+                    Ok(text) => {
+                        worker = Some(current);
+                        return Ok(text);
+                    }
+                    Err(error) => error,
+                },
+                None => anyhow::anyhow!("the inference worker stopped"),
+            };
+            let mut replacement =
+                without_stderr(|| WorkerClient::spawn_for_retry(&model_file, device))?;
+            let text = replacement
+                .transcribe(request)
+                .with_context(|| format!("inference retry after: {first:#}"))?;
+            worker = Some(replacement);
+            Ok(text)
+        },
     )?;
     if options.json {
         let json = serde_json::json!({ "text": text, "model": model, "language": language });
@@ -97,7 +128,7 @@ fn without_stderr<T>(spawn: impl FnOnce() -> T) -> T {
     // SAFETY: plain fd calls on fds this function owns; stderr is restored
     // before returning, and mumblctl runs this on its only thread.
     unsafe {
-        let saved = libc::dup(2);
+        let saved = libc::fcntl(2, libc::F_DUPFD_CLOEXEC, 0);
         let null = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
         if saved < 0 || null < 0 {
             return spawn();
@@ -113,12 +144,33 @@ fn without_stderr<T>(spawn: impl FnOnce() -> T) -> T {
 
 fn load_config() -> Result<mumbl_core::UserConfig> {
     let path = mumbl_platform::config_path();
-    match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .with_context(|| format!("Could not read the settings in {}", path.display())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
-        Err(error) => Err(error.into()),
+    let mut config = mumbl_core::UserConfig::default();
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(config),
+        Err(error) => return Err(error.into()),
+    };
+    let saved: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&bytes)
+        .with_context(|| format!("Could not read the settings in {}", path.display()))?;
+    // Read only what this command uses, each on its own, so a setting from a
+    // newer build elsewhere in the file can't block it (as in the app).
+    fn field<T: serde::de::DeserializeOwned>(
+        saved: &serde_json::Map<String, serde_json::Value>,
+        key: &str,
+        target: &mut T,
+    ) {
+        if let Some(value) = saved
+            .get(key)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+        {
+            *target = value;
+        }
     }
+    field(&saved, "model", &mut config.model);
+    field(&saved, "language", &mut config.language);
+    field(&saved, "vocabulary", &mut config.vocabulary);
+    field(&saved, "compute_device", &mut config.compute_device);
+    Ok(config)
 }
 
 /// Sends the 16 kHz capture to the worker in byte ranges and joins the text.
@@ -171,8 +223,7 @@ pub fn decode_to_raw(source: &Path, destination: &Path) -> Result<()> {
         )
         .with_context(unsupported)?
         .format;
-    let track = format
-        .default_track()
+    let track = audio_track(format.tracks())
         .with_context(|| format!("{} has no audio track", source.display()))?;
     let track_id = track.id;
     let rate = track.codec_params.sample_rate.with_context(unsupported)?;
@@ -182,12 +233,20 @@ pub fn decode_to_raw(source: &Path, destination: &Path) -> Result<()> {
     let mut out = BufWriter::new(File::create(destination)?);
     let mut resampler = Resampler::new(rate);
     let mut samples: Option<SampleBuffer<f32>> = None;
+    let (mut decoded_packets, mut damaged) = (0_u64, 0_u64);
     loop {
         let packet = match format.next_packet() {
             Ok(packet) => packet,
             Err(MediaError::IoError(error))
                 if error.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
+                break;
+            }
+            Err(MediaError::ResetRequired) => {
+                eprintln!(
+                    "Only the first stream in {} was transcribed.",
+                    source.display()
+                );
                 break;
             }
             Err(error) => return Err(error).with_context(unsupported),
@@ -198,9 +257,13 @@ pub fn decode_to_raw(source: &Path, destination: &Path) -> Result<()> {
         let decoded = match decoder.decode(&packet) {
             Ok(decoded) => decoded,
             // A damaged packet costs a few milliseconds, not the whole file.
-            Err(MediaError::DecodeError(_)) => continue,
+            Err(MediaError::DecodeError(_)) => {
+                damaged += 1;
+                continue;
+            }
             Err(error) => return Err(error).with_context(unsupported),
         };
+        decoded_packets += 1;
         let channels = decoded.spec().channels.count().max(1);
         let buffer = match &mut samples {
             Some(buffer) if buffer.capacity() >= decoded.capacity() * channels => buffer,
@@ -219,10 +282,27 @@ pub fn decode_to_raw(source: &Path, destination: &Path) -> Result<()> {
         }
     }
     out.flush()?;
+    anyhow::ensure!(
+        damaged == 0 || decoded_packets > 0,
+        "Could not decode the audio in {}",
+        source.display()
+    );
+    if damaged > 0 {
+        eprintln!("Skipped {damaged} damaged audio packets; the transcript may miss words.");
+    }
     Ok(())
 }
 
+/// The first decodable audio track. Video files usually list video first.
+fn audio_track(tracks: &[Track]) -> Option<&Track> {
+    tracks
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL && t.codec_params.sample_rate.is_some())
+}
+
 /// Linear-interpolating converter from `rate` to 16 kHz, fed one sample at a time.
+// shortcut: no low-pass filter, so content above 8 kHz aliases into speech;
+// fine for voice recordings, add a filter if noisy or music-heavy files suffer.
 struct Resampler {
     step: f64,
     next: f64,
@@ -294,6 +374,17 @@ mod tests {
             .chunks_exact(2)
             .map(|b| i16::from_le_bytes([b[0], b[1]]))
             .collect()
+    }
+
+    #[test]
+    fn picks_the_audio_track_after_a_video_track() {
+        use symphonia::core::codecs::{CODEC_TYPE_VORBIS, CodecParameters};
+        let video = Track::new(1, CodecParameters::new());
+        let mut params = CodecParameters::new();
+        params.for_codec(CODEC_TYPE_VORBIS).with_sample_rate(48_000);
+        let audio = Track::new(2, params);
+        assert_eq!(audio_track(&[video.clone(), audio]).unwrap().id, 2);
+        assert!(audio_track(&[video]).is_none());
     }
 
     #[test]

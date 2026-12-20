@@ -11,6 +11,9 @@ serde_json.workspace = true
 mumbl-core = { path = "../../crates/mumbl-core" }
 mumbl-platform = { path = "../../crates/mumbl-platform" }
 mumbl-asr = { path = "../../crates/mumbl-asr" }
+mumbl-audio = { path = "../../crates/mumbl-audio" }
+serde.workspace = true
 symphonia = { version = "0.5.4", features = ["aac", "aiff", "caf", "isomp4", "mp3"] }
-tempfile.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
