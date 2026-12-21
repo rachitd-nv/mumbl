@@ -463,28 +463,26 @@ impl MumblApp {
         self.history_rewrite_job = Some(crate::transforms::HistoryRewriteJob {
             at,
             epoch,
+            clear_epoch: self.shared.history_clear_epoch.load(Ordering::SeqCst),
             receiver,
             cancelled,
         });
     }
 
     pub(super) fn poll_history_rewrite(&mut self, ctx: &egui::Context) {
-        // A rewrite of a transcript deleted or expired meanwhile is never copied.
-        let shared = self.shared.clone();
-        let present = move |at| lock(&shared.history).iter().any(|e| e.at == at);
-        if let Some((at, epoch, text)) = self.pending_history_rewrite.take()
+        // The clear epoch from the rewrite's start: a transcript deleted or
+        // expired meanwhile is never copied.
+        if let Some((at, epoch, clear_epoch, text)) = self.pending_history_rewrite.take()
             && epoch == self.settings_cache.history_epoch
-            && present(at)
         {
             if self.settings_cache.pending_copy.is_none() {
-                let clear_epoch = self.shared.history_clear_epoch.load(Ordering::SeqCst);
                 self.copy_in_settings_checked(
                     text,
                     feedback::Copied::HistoryRewrite { at, epoch },
                     Some(clear_epoch),
                 );
             } else {
-                self.pending_history_rewrite = Some((at, epoch, text));
+                self.pending_history_rewrite = Some((at, epoch, clear_epoch, text));
                 ctx.request_repaint_after(Duration::from_millis(50));
             }
         }
@@ -495,23 +493,23 @@ impl MumblApp {
             Ok(result) => {
                 let job_at = job.at;
                 let job_epoch = job.epoch;
+                let clear_epoch = job.clear_epoch;
                 let target = feedback::Copied::HistoryRewrite {
                     at: job_at,
                     epoch: job_epoch,
                 };
                 self.history_rewrite_job = None;
                 // Discard stale completions if History was cleared or left meanwhile.
-                if job_epoch != self.settings_cache.history_epoch || !present(job_at) {
+                if job_epoch != self.settings_cache.history_epoch {
                     return;
                 }
                 match result {
                     Ok(rewritten) => {
                         if self.settings_cache.pending_copy.is_none() {
-                            let clear_epoch =
-                                self.shared.history_clear_epoch.load(Ordering::SeqCst);
                             self.copy_in_settings_checked(rewritten, target, Some(clear_epoch));
                         } else {
-                            self.pending_history_rewrite = Some((job_at, job_epoch, rewritten));
+                            self.pending_history_rewrite =
+                                Some((job_at, job_epoch, clear_epoch, rewritten));
                             ctx.request_repaint_after(Duration::from_millis(50));
                         }
                     }

@@ -81,6 +81,8 @@ pub(crate) enum OllamaDiscovery {
 pub(crate) struct HistoryRewriteJob {
     pub(crate) at: i64,
     pub(crate) epoch: u64,
+    /// `history_clear_epoch` at the start: a delete, clear or expiry since drops the result.
+    pub(crate) clear_epoch: u64,
     pub(crate) receiver: Receiver<Result<String>>,
     pub(crate) cancelled: Arc<AtomicBool>,
 }
