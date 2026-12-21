@@ -420,32 +420,48 @@ fn default_true() -> bool {
 
 impl UserConfig {
     /// One setting as JSON, by its config key; `a.b` reaches a nested one.
+    /// Only groups are entered, never a list's items.
     pub fn setting(&self, key: &str) -> Option<serde_json::Value> {
         let all = serde_json::to_value(self).ok()?;
-        all.pointer(&setting_pointer(key)).cloned()
+        key.split('.')
+            .try_fold(&all, |node, part| node.as_object()?.get(part))
+            .cloned()
     }
 
     /// This configuration with one setting changed. `value` is JSON, or else
     /// taken as a string. Lists and groups have their own commands, so only
     /// single values change here.
     pub fn with_setting(&self, key: &str, value: &str) -> Result<Self, String> {
-        let mut all = serde_json::to_value(self).map_err(|e| e.to_string())?;
-        let slot = all
-            .pointer_mut(&setting_pointer(key))
+        let current = self
+            .setting(key)
             .ok_or_else(|| format!("Unknown setting {key}. mumblctl settings list shows them."))?;
-        if slot.is_array() || slot.is_object() {
+        if current.is_array() || current.is_object() {
             return Err(format!(
                 "{key} holds several values. Change it in Settings or with its own mumblctl command."
             ));
         }
+        let pointer = setting_pointer(key);
+        let with = |value: serde_json::Value| -> Result<Self, serde_json::Error> {
+            let given_null = value.is_null();
+            let mut all = serde_json::to_value(self)?;
+            if let Some(slot) = all.pointer_mut(&pointer) {
+                *slot = value;
+            }
+            let next: Self = serde_json::from_value(all)?;
+            // A number too large for its type would be saved as null and break loading.
+            match next.setting(key) {
+                Some(serde_json::Value::Null) if !given_null => {
+                    Err(serde::de::Error::custom("out of range"))
+                }
+                _ => Ok(next),
+            }
+        };
         let text = serde_json::Value::String(value.to_owned());
-        *slot = serde_json::from_str(value).unwrap_or_else(|_| text.clone());
-        serde_json::from_value(all.clone())
-            .or_else(|error| {
-                // `123` or `true` for a text setting means that text.
-                *all.pointer_mut(&setting_pointer(key)).unwrap() = text;
-                serde_json::from_value(all).map_err(|_| error)
-            })
+        serde_json::from_str(value)
+            .map_err(serde::de::Error::custom)
+            .and_then(&with)
+            // `123` or `true` for a text setting means that text.
+            .or_else(|error| with(text).map_err(|_| error))
             .map_err(|e| format!("Invalid value for {key}: {e}"))
     }
 
@@ -1428,6 +1444,13 @@ mod tests {
                 .contains("several")
         );
         assert!(config.with_setting("text_cleanup", "{}").is_err());
+        // List items are out of reach, even by index.
+        let mut listed = config.clone();
+        listed.vocabulary.push("NeMo".into());
+        assert_eq!(listed.setting("vocabulary.0"), None);
+        assert!(listed.with_setting("vocabulary.0", "bad,term").is_err());
+        assert!(config.with_setting("sound_effect_volume", "1e100").is_err());
+        assert!(config.with_setting("sound_effect_volume", "0.25").is_ok());
     }
 
     #[test]

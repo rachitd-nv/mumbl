@@ -358,6 +358,8 @@ fn settings_list(config: &mumbl_core::UserConfig, json: bool) -> String {
 fn set_setting(shared: &Arc<Shared>, key: &str, value: &str) -> Result<String> {
     match key {
         "model" => bail!("Switch models with mumblctl model use NAME."),
+        // Opting out clears History, so it stays a deliberate choice in Settings.
+        "keep_history" => bail!("Change keep_history in Settings → History."),
         "tap_to_toggle" => {
             bail!("Set shortcut_mode instead: hold, tap, hold_or_double_tap or double_tap_only.")
         }
@@ -366,6 +368,14 @@ fn set_setting(shared: &Arc<Shared>, key: &str, value: &str) -> Result<String> {
     let next = lock(&shared.config)
         .with_setting(key, value)
         .map_err(anyhow::Error::msg)?;
+    if key == "language"
+        && let Some(code) = &next.language
+    {
+        anyhow::ensure!(
+            mumbl_asr::LANGUAGES.iter().any(|(known, _)| known == code),
+            "Unknown language {code}. Use a code Settings offers, such as de, or null to detect it."
+        );
+    }
     match key {
         "compute_device" => {
             if shared.model_installing.swap(true, Ordering::SeqCst) {
@@ -377,15 +387,16 @@ fn set_setting(shared: &Arc<Shared>, key: &str, value: &str) -> Result<String> {
         }
         // Keeps the older tap_to_toggle switch in step, as Settings does.
         "shortcut_mode" => shared.update_config(|c| c.set_shortcut_mode(next.shortcut_mode()))?,
-        _ => shared.update_config(|c| {
-            if let Ok(changed) = c.with_setting(key, value) {
-                *c = changed;
+        _ => {
+            let mut failed = None;
+            shared.update_config(|c| match c.with_setting(key, value) {
+                Ok(changed) => *c = changed,
+                Err(error) => failed = Some(error),
+            })?;
+            if let Some(error) = failed {
+                bail!(error)
             }
-        })?,
-    }
-    // Turning History off clears it, like the switch in Settings.
-    if key == "keep_history" && !next.keep_history {
-        shared.clear_history(None)?;
+        }
     }
     shared.repaint();
     let now = lock(&shared.config).setting(key).unwrap_or_default();
@@ -855,21 +866,15 @@ mod tests {
         assert!(set("shortcut_mode", "tap").ok);
         assert!(lock(&shared.config).tap_to_toggle);
 
-        // Turning History off clears it, like the switch in Settings.
-        assert!(set("keep_history", "true").ok);
-        lock(&shared.history).push(crate::history::HistoryEntry {
-            at: 1,
-            text: "secret".into(),
-            raw: String::new(),
-            app: None,
-            model: None,
-            memory_only: false,
-        });
-        assert!(set("keep_history", "false").ok);
-        assert!(lock(&shared.history).is_empty());
+        assert!(set("language", "de").ok);
+        assert!(set("language", "null").ok);
+        assert_eq!(lock(&shared.config).language, None);
 
         for (key, value, error) in [
             ("model", "tiny.en", "mumblctl model use"),
+            ("keep_history", "false", "Settings"),
+            ("language", "xx", "Unknown language"),
+            ("vocabulary.0", "bad,term", "Unknown setting"),
             ("tap_to_toggle", "true", "shortcut_mode"),
             ("nope", "1", "Unknown setting"),
             ("indicator_position", "sideways", "Invalid value"),
