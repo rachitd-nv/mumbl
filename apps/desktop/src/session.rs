@@ -95,6 +95,8 @@ pub(crate) struct Shared {
     /// A wired microphone to use while the system default is Bluetooth,
     /// refreshed in the background so a take never waits on `pactl`.
     bluetooth_fallback: Mutex<Option<String>>,
+    /// The take that muted or lowered the speakers, and how to undo it.
+    playback: crate::playback::Slot,
     /// Failed startup for the configured model, even after its error banner was dismissed.
     pub(crate) model_load_failed: AtomicBool,
     pub(crate) config_load_failed: bool,
@@ -238,6 +240,7 @@ impl Shared {
             worker_generation: AtomicU64::new(0),
             worker_used: Mutex::new(Instant::now()),
             bluetooth_fallback: Mutex::new(None),
+            playback: Default::default(),
             model_load_failed: AtomicBool::new(false),
             config_load_failed: false,
             saved_config: serde_json::Map::new(),
@@ -337,6 +340,7 @@ impl Shared {
         if raw {
             config = config.raw();
         }
+        let playback = config.recording_playback;
         match Recorder::start_with(
             self.capture_source(&config).as_deref(),
             SegmenterConfig::streaming(config.streaming),
@@ -361,6 +365,7 @@ impl Shared {
                 let kind = if raw { "Recording raw" } else { "Recording" };
                 self.set_status(format!("{kind} (session {id})…"));
                 self.cue(crate::cues::Cue::Start);
+                self.quiet_playback(id, playback);
                 Ok(id)
             }
             Err(error) => {
@@ -370,6 +375,36 @@ impl Shared {
                 Err(error)
             }
         }
+    }
+
+    /// Mutes or lowers the speakers once take `id` has recorded for
+    /// [`crate::playback::QUIET_AFTER`].
+    fn quiet_playback(self: &Arc<Self>, id: u64, mode: mumbl_core::RecordingPlayback) {
+        if mode == mumbl_core::RecordingPlayback::Unchanged {
+            return;
+        }
+        let shared = self.clone();
+        let _ = thread::Builder::new()
+            .name("mumbl-quiet-playback".into())
+            .spawn(move || {
+                thread::sleep(crate::playback::QUIET_AFTER);
+                // Held while changing the volume: a restore after the take
+                // ends waits for this, and then undoes it.
+                let mut slot = lock(&shared.playback);
+                let recording = {
+                    let machine = lock(&shared.machine);
+                    machine.id() == id && machine.phase() == SessionPhase::Recording
+                };
+                if recording && slot.is_none() {
+                    *slot = crate::playback::quiet(mode).map(|q| (id, q));
+                }
+            });
+    }
+
+    /// Puts back the speakers take `id` (or with `None`, any take) muted or
+    /// lowered. Call after the take has left Recording.
+    pub(crate) fn restore_playback(&self, id: Option<u64>) {
+        crate::playback::restore_slot(&self.playback, id);
     }
 
     /// Window title and highlighted text, bounded so they cannot crowd out
@@ -522,7 +557,13 @@ impl Shared {
             // the stopped length is always slightly over it (issue #7).
             let recording = recorder.stop();
             // After capture ends, so the tone is not in the take.
-            shared.cue(crate::cues::Cue::Stop);
+            // Speakers first, so a muted output plays the tone, but without
+            // holding up the transcript.
+            let cue = shared.clone();
+            thread::spawn(move || {
+                cue.restore_playback(Some(id));
+                cue.cue(crate::cues::Cue::Stop);
+            });
             let result = shared.finish_recording(id, recording, pump);
             if let Err(error) = result {
                 let current = lock(&shared.machine).id();
@@ -818,7 +859,24 @@ impl Shared {
             active.then_some(id)
         };
         if let Some(id) = cancelled_id {
-            self.cue(crate::cues::Cue::Cancel);
+            // Off this thread, which may be the UI's: undo a muted or lowered
+            // output with pactl, then play the tone through it.
+            let (slot, on, theme, volume) = {
+                let config = lock(&self.config);
+                let c = &*config;
+                (
+                    self.playback.clone(),
+                    c.sound_effects,
+                    c.sound_theme,
+                    c.sound_effect_volume,
+                )
+            };
+            thread::spawn(move || {
+                crate::playback::restore_slot(&slot, Some(id));
+                if on {
+                    crate::cues::play(crate::cues::Cue::Cancel, theme, volume);
+                }
+            });
             let mut snippet = lock(&self.last_snippet);
             if snippet
                 .as_ref()

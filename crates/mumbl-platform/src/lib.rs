@@ -191,6 +191,60 @@ pub fn default_audio_source_name() -> Option<String> {
     pactl_output(&["get-default-source"]).map(|name| name.trim().to_owned())
 }
 
+/// The default output's mute switch and raw per-channel volumes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SinkState {
+    pub name: String,
+    pub muted: bool,
+    pub volumes: Vec<u32>,
+}
+
+pub fn default_sink_state() -> Option<SinkState> {
+    let name = pactl_output(&["get-default-sink"])?.trim().to_owned();
+    sink_state(name)
+}
+
+/// `None` once the output is gone, such as unplugged headphones.
+pub fn sink_state(name: String) -> Option<SinkState> {
+    let muted = pactl_output(&["get-sink-mute", &name])?;
+    let volumes = parse_sink_volumes(&pactl_output(&["get-sink-volume", &name])?)?;
+    Some(SinkState {
+        muted: muted.trim() == "Mute: yes",
+        volumes,
+        name,
+    })
+}
+
+/// Reads `Volume: front-left: 65536 / 100% / 0.00 dB,   front-right: …`.
+pub fn parse_sink_volumes(output: &str) -> Option<Vec<u32>> {
+    let line = output.lines().next()?.strip_prefix("Volume:")?;
+    let volumes = line
+        .split(',')
+        .map(|channel| {
+            channel
+                .split('/')
+                .next()?
+                .rsplit(':')
+                .next()?
+                .trim()
+                .parse()
+                .ok()
+        })
+        .collect::<Option<Vec<u32>>>()?;
+    (!volumes.is_empty()).then_some(volumes)
+}
+
+pub fn set_sink_mute(name: &str, muted: bool) -> bool {
+    pactl_run(&["set-sink-mute", name, if muted { "1" } else { "0" }])
+}
+
+pub fn set_sink_volumes(name: &str, volumes: &[u32]) -> bool {
+    let volumes: Vec<String> = volumes.iter().map(u32::to_string).collect();
+    let mut args = vec!["set-sink-volume", name];
+    args.extend(volumes.iter().map(String::as_str));
+    pactl_run(&args)
+}
+
 /// PipeWire names Bluetooth inputs `bluez_input.*`, PulseAudio `bluez_source.*`.
 pub fn is_bluetooth_source(name: &str) -> bool {
     name.starts_with("bluez_input.") || name.starts_with("bluez_source.")
@@ -214,6 +268,13 @@ pub fn pick_non_bluetooth_source(sources: &[AudioSource]) -> Option<String> {
         .iter()
         .find(|s| s.name.starts_with("alsa_input.") && !s.monitor && !s.unusable)
         .map(|s| s.name.clone())
+}
+
+/// A `pactl` change, which prints nothing when it succeeds.
+fn pactl_run(args: &[&str]) -> bool {
+    let mut command = Command::new("pactl");
+    command.args(args).env("LC_ALL", "C.UTF-8");
+    bounded_bytes(command, Duration::from_secs(1), 4096, true).is_some()
 }
 
 fn pactl_output(args: &[&str]) -> Option<String> {
@@ -1759,6 +1820,16 @@ mod tests {
         fs,
         os::unix::fs::PermissionsExt,
     };
+
+    #[test]
+    fn reads_raw_channel_volumes_from_pactl() {
+        let stereo = "Volume: front-left: 65536 / 100% / 0.00 dB,   front-right: 32768 /  50% / -18.06 dB\n        balance -1.00\n";
+        assert_eq!(parse_sink_volumes(stereo), Some(vec![65536, 32768]));
+        let mono = "Volume: mono: 19661 /  30% / -31.37 dB\n";
+        assert_eq!(parse_sink_volumes(mono), Some(vec![19661]));
+        assert_eq!(parse_sink_volumes("Failure: No such entity\n"), None);
+        assert_eq!(parse_sink_volumes("Volume: front-left: n/a\n"), None);
+    }
 
     #[test]
     fn reads_mute_and_the_active_port_from_pactl_json() {

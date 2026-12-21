@@ -8,6 +8,7 @@ mod icon;
 mod input;
 mod overlay;
 mod palette;
+mod playback;
 mod session;
 mod settings;
 mod transforms;
