@@ -63,9 +63,10 @@ fn main() -> Result<()> {
                 std::process::exit(code);
             }
         }
+        Some("model") => send(model_command(&args[2..])?)?,
         _ => {
             println!(
-                "mumblctl <doctor [--json]|install-model [NAME|parakeet|silero-vad]|bind-gnome|test-insert TEXT|toggle [--raw]|start [--raw]|stop|cancel|show|setup|status|copy-last|paste-last|transform|transform-field|vocabulary list|vocabulary add TERM [--sounds-like A,B]|vocabulary remove TERM|vocabulary export|vocabulary import FILE.csv|transcribe FILE [--model NAME] [--language CODE] [--json]>"
+                "mumblctl <doctor [--json]|install-model [NAME|parakeet|silero-vad]|bind-gnome|test-insert TEXT|toggle [--raw]|start [--raw]|stop|cancel|show|setup|status|copy-last|paste-last|transform|transform-field|vocabulary list|vocabulary add TERM [--sounds-like A,B]|vocabulary remove TERM|vocabulary export|vocabulary import FILE.csv|model list [--json]|model use NAME|model remove NAME|transcribe FILE [--model NAME] [--language CODE] [--json]>"
             );
         }
     }
@@ -98,6 +99,21 @@ fn vocabulary_command(args: &[String]) -> Result<ControlCommand> {
             csv: std::fs::read_to_string(file).with_context(|| format!("Could not read {file}"))?,
         },
         _ => bail!(USAGE),
+    })
+}
+
+fn model_command(args: &[String]) -> Result<ControlCommand> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    Ok(match args.as_slice() {
+        ["list"] => ControlCommand::ModelList { json: false },
+        ["list", "--json"] => ControlCommand::ModelList { json: true },
+        ["use", name] => ControlCommand::ModelUse {
+            name: (*name).to_owned(),
+        },
+        ["remove", name] => ControlCommand::ModelRemove {
+            name: (*name).to_owned(),
+        },
+        _ => bail!("usage: mumblctl model list [--json] | use NAME | remove NAME"),
     })
 }
 
@@ -134,7 +150,7 @@ fn stable_show_exchange(socket: &Path, command: &ControlCommand) -> Result<Contr
 }
 
 /// Longest wait for any command except transforms, which the app itself
-/// bounds by the Ollama timeout.
+/// bounds by the Ollama timeout, and `model use`.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn exchange(socket: &Path, command: &ControlCommand) -> Result<ControlResponse> {
@@ -146,7 +162,10 @@ fn exchange(socket: &Path, command: &ControlCommand) -> Result<ControlResponse> 
     })?;
     if !matches!(
         command,
-        ControlCommand::TransformSelection | ControlCommand::TransformField
+        // `model use` hashes the whole model file first.
+        ControlCommand::TransformSelection
+            | ControlCommand::TransformField
+            | ControlCommand::ModelUse { .. }
     ) {
         stream.set_read_timeout(Some(REPLY_TIMEOUT))?;
     }
@@ -490,6 +509,32 @@ mod tests {
         assert!(parse(&["import", "/nonexistent/vocabulary.csv"]).is_err());
         assert!(parse(&["add"]).is_err());
         assert!(parse(&["add", "NeMo", "--sounds-like"]).is_err());
+    }
+
+    #[test]
+    fn parses_model_subcommands() {
+        let parse = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|&a| a.into()).collect();
+            model_command(&args).map(|c| serde_json::to_string(&c).unwrap())
+        };
+        assert_eq!(
+            parse(&["list"]).unwrap(),
+            r#"{"command":"model_list","json":false}"#
+        );
+        assert_eq!(
+            parse(&["list", "--json"]).unwrap(),
+            r#"{"command":"model_list","json":true}"#
+        );
+        assert_eq!(
+            parse(&["use", "tiny.en"]).unwrap(),
+            r#"{"command":"model_use","name":"tiny.en"}"#
+        );
+        assert_eq!(
+            parse(&["remove", "parakeet"]).unwrap(),
+            r#"{"command":"model_remove","name":"parakeet"}"#
+        );
+        assert!(parse(&["use"]).is_err());
+        assert!(parse(&["list", "--yaml"]).is_err());
     }
 
     #[test]
