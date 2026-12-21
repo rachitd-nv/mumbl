@@ -385,6 +385,12 @@ impl SoundTheme {
     }
 }
 
+fn setting_pointer(key: &str) -> String {
+    key.split('.').fold(String::new(), |pointer, part| {
+        format!("{pointer}/{}", part.replace('~', "~0").replace('/', "~1"))
+    })
+}
+
 /// What Mumbl does to the speakers' volume while a take records.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -413,6 +419,36 @@ fn default_true() -> bool {
 }
 
 impl UserConfig {
+    /// One setting as JSON, by its config key; `a.b` reaches a nested one.
+    pub fn setting(&self, key: &str) -> Option<serde_json::Value> {
+        let all = serde_json::to_value(self).ok()?;
+        all.pointer(&setting_pointer(key)).cloned()
+    }
+
+    /// This configuration with one setting changed. `value` is JSON, or else
+    /// taken as a string. Lists and groups have their own commands, so only
+    /// single values change here.
+    pub fn with_setting(&self, key: &str, value: &str) -> Result<Self, String> {
+        let mut all = serde_json::to_value(self).map_err(|e| e.to_string())?;
+        let slot = all
+            .pointer_mut(&setting_pointer(key))
+            .ok_or_else(|| format!("Unknown setting {key}. mumblctl settings list shows them."))?;
+        if slot.is_array() || slot.is_object() {
+            return Err(format!(
+                "{key} holds several values. Change it in Settings or with its own mumblctl command."
+            ));
+        }
+        let text = serde_json::Value::String(value.to_owned());
+        *slot = serde_json::from_str(value).unwrap_or_else(|_| text.clone());
+        serde_json::from_value(all.clone())
+            .or_else(|error| {
+                // `123` or `true` for a text setting means that text.
+                *all.pointer_mut(&setting_pointer(key)).unwrap() = text;
+                serde_json::from_value(all).map_err(|_| error)
+            })
+            .map_err(|e| format!("Invalid value for {key}: {e}"))
+    }
+
     /// The chosen shortcut mode, falling back to the older tap-to-toggle switch.
     pub fn shortcut_mode(&self) -> ShortcutMode {
         self.shortcut_mode.unwrap_or(if self.tap_to_toggle {
@@ -872,6 +908,20 @@ pub enum ControlCommand {
     ModelRemove {
         name: String,
     },
+    /// Every setting and its value.
+    SettingsList {
+        #[serde(default)]
+        json: bool,
+    },
+    /// One setting's value as JSON.
+    SettingsGet {
+        key: String,
+    },
+    /// Change one setting; `value` is JSON, or else a string.
+    SettingsSet {
+        key: String,
+        value: String,
+    },
 }
 
 /// An inline spoken voice prompt extracted from a dictation.
@@ -1327,6 +1377,57 @@ mod tests {
             (raw.model, raw.vocabulary),
             (config.model, config.vocabulary)
         );
+    }
+
+    #[test]
+    fn settings_are_read_and_changed_by_key() {
+        let config = UserConfig::default();
+        assert_eq!(
+            config.setting("keep_history"),
+            Some(serde_json::Value::Bool(false))
+        );
+        assert_eq!(
+            config.setting("text_cleanup.english"),
+            Some(serde_json::Value::Bool(true))
+        );
+        assert_eq!(config.setting("nope"), None);
+        let changed = config.with_setting("keep_history", "true").unwrap();
+        assert!(changed.keep_history);
+        let changed = config.with_setting("indicator_position", "top").unwrap();
+        assert_eq!(changed.indicator_position, IndicatorPosition::Top);
+        let changed = config
+            .with_setting("dictation_signature", "— sent by voice")
+            .unwrap();
+        assert_eq!(changed.dictation_signature, "— sent by voice");
+        let changed = config.with_setting("dictation_signature", "42").unwrap();
+        assert_eq!(changed.dictation_signature, "42");
+        let changed = config.with_setting("unload_idle_minutes", "15").unwrap();
+        assert_eq!(changed.unload_idle_minutes, Some(15));
+        let changed = changed.with_setting("unload_idle_minutes", "null").unwrap();
+        assert_eq!(changed.unload_idle_minutes, None);
+        let changed = config
+            .with_setting("text_cleanup.english", "false")
+            .unwrap();
+        assert!(!changed.text_cleanup.english);
+        assert!(
+            config
+                .with_setting("nope", "1")
+                .unwrap_err()
+                .starts_with("Unknown")
+        );
+        assert!(config.with_setting("keep_history", "maybe").is_err());
+        assert!(
+            config
+                .with_setting("indicator_position", "sideways")
+                .is_err()
+        );
+        assert!(
+            config
+                .with_setting("vocabulary", "[]")
+                .unwrap_err()
+                .contains("several")
+        );
+        assert!(config.with_setting("text_cleanup", "{}").is_err());
     }
 
     #[test]

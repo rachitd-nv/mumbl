@@ -1,7 +1,7 @@
 //! The Unix-socket control server behind `mumblctl`.
 
 use crate::session::{Shared, lock};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use eframe::egui;
 use mumbl_core::{ControlCommand, ControlResponse};
 use std::{
@@ -171,6 +171,17 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
             Ok(format!("Removed {name}."))
         })
         .map(|text| message = Some(text)),
+        ControlCommand::SettingsList { json } => {
+            message = Some(settings_list(&lock(&shared.config), json));
+            Ok(())
+        }
+        ControlCommand::SettingsGet { key } => lock(&shared.config)
+            .setting(&key)
+            .map(|value| message = Some(value.to_string()))
+            .with_context(|| format!("Unknown setting {key}. mumblctl settings list shows them.")),
+        ControlCommand::SettingsSet { key, value } => {
+            set_setting(&shared, &key, &value).map(|text| message = Some(text))
+        }
         // The onboarding teaches the shortcut on its own example text.
         ControlCommand::TransformSelection | ControlCommand::TransformField
             if shared.onboarding_active.load(Ordering::SeqCst) =>
@@ -315,6 +326,70 @@ fn model_list(active: &str, json: bool, installed: impl Fn(&str) -> bool) -> Str
     })
     .collect::<Vec<_>>()
     .join("\n")
+}
+
+/// `key = value` per line, nested settings as `group.key`, or the settings as JSON.
+fn settings_list(config: &mumbl_core::UserConfig, json: bool) -> String {
+    fn flatten(prefix: &str, value: &serde_json::Value, lines: &mut Vec<String>) {
+        match value.as_object() {
+            Some(group) => {
+                for (key, value) in group {
+                    let key = if prefix.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{prefix}.{key}")
+                    };
+                    flatten(&key, value, lines);
+                }
+            }
+            None => lines.push(format!("{prefix} = {value}")),
+        }
+    }
+    let all = serde_json::to_value(config).unwrap_or_default();
+    if json {
+        return serde_json::to_string_pretty(&all).unwrap_or_default();
+    }
+    let mut lines = Vec::new();
+    flatten("", &all, &mut lines);
+    lines.join("\n")
+}
+
+/// Change one setting like Settings does, including what its control does besides saving.
+fn set_setting(shared: &Arc<Shared>, key: &str, value: &str) -> Result<String> {
+    match key {
+        "model" => bail!("Switch models with mumblctl model use NAME."),
+        "tap_to_toggle" => {
+            bail!("Set shortcut_mode instead: hold, tap, hold_or_double_tap or double_tap_only.")
+        }
+        _ => {}
+    }
+    let next = lock(&shared.config)
+        .with_setting(key, value)
+        .map_err(anyhow::Error::msg)?;
+    match key {
+        "compute_device" => {
+            if shared.model_installing.swap(true, Ordering::SeqCst) {
+                bail!("A model change is already in progress. Try again when it finishes.")
+            }
+            let result = shared.set_compute_device(next.compute_device);
+            shared.model_installing.store(false, Ordering::SeqCst);
+            result?;
+        }
+        // Keeps the older tap_to_toggle switch in step, as Settings does.
+        "shortcut_mode" => shared.update_config(|c| c.set_shortcut_mode(next.shortcut_mode()))?,
+        _ => shared.update_config(|c| {
+            if let Ok(changed) = c.with_setting(key, value) {
+                *c = changed;
+            }
+        })?,
+    }
+    // Turning History off clears it, like the switch in Settings.
+    if key == "keep_history" && !next.keep_history {
+        shared.clear_history(None)?;
+    }
+    shared.repaint();
+    let now = lock(&shared.config).setting(key).unwrap_or_default();
+    Ok(format!("{key} = {now}"))
 }
 
 /// Runs a `mumblctl model` change on a known speech model, one at a time
@@ -738,6 +813,76 @@ mod tests {
         let list = run(ControlCommand::ModelList { json: false });
         assert!(list.ok);
         assert!(list.message.contains("* small "), "{}", list.message);
+    }
+
+    #[test]
+    fn settings_commands_read_and_change_settings_like_settings_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Arc::new(Shared::from_files(
+            dir.path().join("config.json"),
+            dir.path().join("history.jsonl"),
+            None,
+        ));
+        let run = |command| exchange(shared.clone(), command);
+        let set = |key: &str, value: &str| {
+            run(ControlCommand::SettingsSet {
+                key: key.into(),
+                value: value.into(),
+            })
+        };
+        let list = run(ControlCommand::SettingsList { json: false });
+        assert!(
+            list.message.contains("\nkeep_history = false\n"),
+            "{}",
+            list.message
+        );
+        assert!(list.message.contains("text_cleanup.english = true"));
+        let json = run(ControlCommand::SettingsList { json: true });
+        let parsed: serde_json::Value = serde_json::from_str(&json.message).unwrap();
+        assert_eq!(parsed["indicator_position"], "bottom");
+
+        let changed = set("indicator_position", "top");
+        assert!(changed.ok, "{}", changed.message);
+        assert_eq!(changed.message, r#"indicator_position = "top""#);
+        let get = run(ControlCommand::SettingsGet {
+            key: "indicator_position".into(),
+        });
+        assert_eq!(get.message, r#""top""#);
+        // Saved, so a restart keeps it.
+        let saved = std::fs::read_to_string(dir.path().join("config.json")).unwrap();
+        assert!(saved.contains(r#""indicator_position": "top""#), "{saved}");
+
+        assert!(set("shortcut_mode", "tap").ok);
+        assert!(lock(&shared.config).tap_to_toggle);
+
+        // Turning History off clears it, like the switch in Settings.
+        assert!(set("keep_history", "true").ok);
+        lock(&shared.history).push(crate::history::HistoryEntry {
+            at: 1,
+            text: "secret".into(),
+            raw: String::new(),
+            app: None,
+            model: None,
+            memory_only: false,
+        });
+        assert!(set("keep_history", "false").ok);
+        assert!(lock(&shared.history).is_empty());
+
+        for (key, value, error) in [
+            ("model", "tiny.en", "mumblctl model use"),
+            ("tap_to_toggle", "true", "shortcut_mode"),
+            ("nope", "1", "Unknown setting"),
+            ("indicator_position", "sideways", "Invalid value"),
+            ("vocabulary", "[]", "several values"),
+        ] {
+            let refused = set(key, value);
+            assert!(
+                !refused.ok && refused.message.contains(error),
+                "{}",
+                refused.message
+            );
+        }
+        assert!(!run(ControlCommand::SettingsGet { key: "nope".into() }).ok);
     }
 
     #[test]
