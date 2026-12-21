@@ -65,6 +65,7 @@ impl MumblApp {
         self.ollama_model_query.clear();
         self.settings_cache.pending_copy = None;
         self.settings_cache.last_copy = None;
+        self.settings_cache.vocabulary_file_done = None;
         self.history_query.clear();
         self.history_limit = crate::overlay::HISTORY_PAGE;
         self.settings_cache.history_epoch += 1;
