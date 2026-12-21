@@ -211,12 +211,15 @@ impl Shared {
         let mut expired_on_disk = false;
         let history = if config.keep_history {
             // Expired lines leave the file in prune_history, once this instance holds its lock.
-            let mut saved = crate::history::load_from(&history_path);
+            // Expire before the cap, so an expired row past it is still noticed.
+            let mut saved = crate::history::read_all(&history_path).unwrap_or_default();
             expired_on_disk = crate::history::drop_expired(
                 &mut saved,
                 config.history_keep_for,
                 crate::history::now_ms(),
             );
+            let excess = saved.len().saturating_sub(crate::history::MAX_ENTRIES);
+            saved.drain(..excess);
             saved
         } else {
             Vec::new()
@@ -978,6 +981,15 @@ impl Shared {
         }
         let latest = history.last().cloned();
         let dropped = crate::history::drop_expired(history, keep_for, now);
+        if dropped {
+            if history.last() != latest.as_ref() {
+                // copy-last and paste-last must not fall back to an older entry.
+                self.last_take_available.store(false, Ordering::SeqCst);
+                *lock(&self.last_delivery) = None;
+            }
+            self.history_clear_epoch.fetch_add(1, Ordering::SeqCst);
+            self.history_revision.fetch_add(1, Ordering::SeqCst);
+        }
         if dropped || self.expired_on_disk.swap(false, Ordering::SeqCst) {
             // Filter the whole file, like delete_history_entry: memory may hold less.
             let pruned = crate::history::read_all(&self.history_path).and_then(|mut saved| {
@@ -991,20 +1003,17 @@ impl Shared {
                 Ok(())
             });
             if pruned.is_err() {
+                // Retried on the next background tick; Clear all stays available.
                 self.expired_on_disk.store(true, Ordering::SeqCst);
             }
             pruned?;
         }
-        if dropped {
-            if history.last() != latest.as_ref() {
-                // copy-last and paste-last must not fall back to an older entry.
-                self.last_take_available.store(false, Ordering::SeqCst);
-                *lock(&self.last_delivery) = None;
-            }
-            self.history_clear_epoch.fetch_add(1, Ordering::SeqCst);
-            self.history_revision.fetch_add(1, Ordering::SeqCst);
-        }
         Ok(())
+    }
+
+    /// Expired transcripts still wait to be deleted from disk.
+    pub(crate) fn expired_on_disk(&self) -> bool {
+        self.expired_on_disk.load(Ordering::SeqCst)
     }
 
     /// Remove one entry from disk, then memory. Equal entries are interchangeable.
@@ -1577,6 +1586,20 @@ mod tests {
         assert_eq!(texts(&lock(&restarted.history)), ["clean 1"]);
         assert_eq!(texts(&load_from(&shared.history_path)), ["clean 1"]);
         assert_eq!(restarted.last_text().unwrap(), "clean 1");
+        // An expired row past the 500 cap is still found and deleted.
+        let path = &shared.history_path;
+        crate::history::delete_at(path).unwrap();
+        append_to(path, &old(now_ms() - 2 * day, "stale")).unwrap();
+        for i in 0..crate::history::MAX_ENTRIES {
+            append_to(path, &old(now_ms() - 1000 + i as i64, "recent")).unwrap();
+        }
+        let capped = Shared::from_files(shared.config_path.clone(), path.clone(), None);
+        assert!(capped.expired_on_disk());
+        capped.prune_history().unwrap();
+        assert!(!capped.expired_on_disk());
+        let on_disk = crate::history::read_all(path).unwrap();
+        assert_eq!(on_disk.len(), crate::history::MAX_ENTRIES);
+        assert!(on_disk.iter().all(|e| e.text == "recent"));
         // Once the newest transcript expires, copy-last has nothing to copy.
         let mut history = lock(&restarted.history);
         restarted

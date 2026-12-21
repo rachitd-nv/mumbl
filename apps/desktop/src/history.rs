@@ -60,6 +60,7 @@ pub(crate) fn now_ms() -> i64 {
 }
 
 /// Entries on disk, oldest first. Unreadable lines are skipped.
+#[cfg(test)]
 pub(crate) fn load_from(path: &Path) -> Vec<HistoryEntry> {
     read_from(path).unwrap_or_default()
 }

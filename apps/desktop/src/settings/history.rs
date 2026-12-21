@@ -104,7 +104,7 @@ impl MumblApp {
                     muted("Clear all…")
                 };
                 let response = ui.add_enabled(
-                    count > 0 || self.settings_cache.retry_clear,
+                    count > 0 || self.settings_cache.retry_clear || self.shared.expired_on_disk(),
                     egui::Button::new(text.size(13.)).frame(false),
                 );
                 focus_ring(ui, &response, 5);
