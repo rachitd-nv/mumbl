@@ -168,6 +168,10 @@ pub const MODEL_PROFILES: &[ModelProfile] = &[
     },
 ];
 
+/// Multilingual Whisper models that `mumblctl` installs and switches to but
+/// Settings does not offer.
+pub const UNLISTED_MODELS: &[&str] = &["tiny", "base", "small", "medium"];
+
 /// Maps user-facing aliases such as `silero-vad` to the canonical model name.
 pub fn canonical_model_name(name: &str) -> &str {
     if VAD_MODEL_ALIASES.contains(&name) {
@@ -224,10 +228,6 @@ pub fn model_url(name: &str) -> Result<String> {
         "base.en",
         "small.en",
         "medium.en",
-        "tiny",
-        "base",
-        "small",
-        "medium",
         "large-v3-turbo",
         WHISPER_TURBO_Q5,
         "large-v3",
@@ -244,7 +244,7 @@ pub fn model_url(name: &str) -> Result<String> {
             "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-{name}.bin"
         ));
     }
-    if !ALLOWED.contains(&name) {
+    if !ALLOWED.contains(&name) && !UNLISTED_MODELS.contains(&name) {
         bail!("unsupported model name: {name}")
     }
     Ok(format!(
@@ -408,7 +408,10 @@ fn remote_sha256(url: &str) -> Result<String> {
 /// not known profiles so a stray value cannot delete anything else.
 pub fn remove_model(name: &str) -> Result<()> {
     let name = canonical_model_name(name);
-    if !MODEL_PROFILES.iter().any(|profile| profile.name == name) && name != VAD_MODEL {
+    if !MODEL_PROFILES.iter().any(|profile| profile.name == name)
+        && !UNLISTED_MODELS.contains(&name)
+        && name != VAD_MODEL
+    {
         bail!("unknown model name: {name}")
     }
     let path = model_path(name);

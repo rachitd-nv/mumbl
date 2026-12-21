@@ -225,7 +225,7 @@ fn every_daily_setting_fits_even_with_full_history() {
         let (_, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
         let rows = [
             "Hold to dictate",
-            "Tap to toggle",
+            "Shortcut mode",
             "Microphone",
             "Indicator",
             "Speech model",
@@ -323,6 +323,14 @@ fn render_settings() {
                 };
                 app.settings_cache.last_copy = Some((target, Instant::now()));
                 capture(&mut app, "Copied", size, SessionPhase::Idle);
+            }
+            if page == SettingsPage::Dictation && size == MIN {
+                let mode = mumbl_core::ShortcutMode::DoubleTapOnly;
+                lock(&app.shared.config).set_shortcut_mode(mode);
+                capture(&mut app, "Double-tap", size, SessionPhase::Idle);
+                let mode = mumbl_core::ShortcutMode::HoldOrDoubleTap;
+                lock(&app.shared.config).set_shortcut_mode(mode);
+                capture(&mut app, "Hold or double-tap", size, SessionPhase::Idle);
             }
             if page == SettingsPage::Audio && size == DEFAULT {
                 lock(&app.shared.config).sound_effects = true;
@@ -909,7 +917,7 @@ fn keyboard_selects_the_focused_device_and_saves_only_its_id() {
 #[test]
 fn escape_used_by_the_global_listener_does_not_also_leave_models() {
     let mut app = fixture(SettingsPage::AllModels, "Studio");
-    lock(&app.shared.config).tap_to_toggle = true;
+    lock(&app.shared.config).set_shortcut_mode(mumbl_core::ShortcutMode::Tap);
     let (ctx, _) = frame(&mut app, DEFAULT, SessionPhase::Idle);
     lock(&app.shared.machine).start().unwrap();
     crate::input::cancel_on_escape(&app.shared);
@@ -1773,4 +1781,90 @@ fn more_menu_deletes_only_that_transcript() {
     let remaining = lock(&app.shared.history).clone();
     assert_eq!(remaining.len(), 1);
     assert_ne!(remaining[0].at, deleted);
+}
+
+#[test]
+fn vocabulary_csv_buttons_export_and_import_through_a_file() {
+    use super::output::{CsvAction, transfer_csv};
+    let dir = tempfile::tempdir().unwrap();
+    let source = Shared::from_files(dir.path().join("a.json"), dir.path().join("a.jsonl"), None);
+    source
+        .update_config(|c| {
+            c.add_vocabulary("NeMo", &["knee mo".into()]);
+            c.add_vocabulary("Mumbl", &[]);
+        })
+        .unwrap();
+    let file = dir.path().join("vocabulary.csv");
+    let exported = transfer_csv(&source, CsvAction::Export, &file).unwrap();
+    assert_eq!(exported, format!("Exported to {}.", file.display()));
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "NeMo,knee mo\nMumbl\n"
+    );
+
+    let target = Shared::from_files(dir.path().join("b.json"), dir.path().join("b.jsonl"), None);
+    target
+        .update_config(|c| {
+            c.add_vocabulary("nemo", &["neemo".into()]);
+        })
+        .unwrap();
+    let imported = transfer_csv(&target, CsvAction::Import, &file).unwrap();
+    assert_eq!(imported, "Imported 2 rows: 1 new terms.");
+    let entries = lock(&target.config).vocabulary_entries();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].sounds_like, ["neemo", "knee mo"]);
+    let missing = transfer_csv(&target, CsvAction::Import, &dir.path().join("none.csv"));
+    assert!(format!("{:#}", missing.unwrap_err()).contains("Could not read"));
+    // Export replaces an older backup whole, and a failed write leaves no file.
+    std::fs::write(&file, "old backup").unwrap();
+    transfer_csv(&target, CsvAction::Export, &file).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "nemo,neemo,knee mo\nMumbl\n"
+    );
+    let link = dir.path().join("link.csv");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    transfer_csv(&source, CsvAction::Export, &link).unwrap();
+    assert!(link.is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "NeMo,knee mo\nMumbl\n"
+    );
+    let pipe = std::ffi::CString::new(
+        dir.path()
+            .join("pipe.csv")
+            .into_os_string()
+            .into_encoded_bytes(),
+    )
+    .unwrap();
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+    let blocked = transfer_csv(&target, CsvAction::Import, &dir.path().join("pipe.csv"));
+    assert!(format!("{:#}", blocked.unwrap_err()).contains("not a regular file"));
+    let nowhere = dir.path().join("missing/vocabulary.csv");
+    assert!(transfer_csv(&target, CsvAction::Export, &nowhere).is_err());
+    assert!(!nowhere.exists());
+
+    // Tall enough to show the Vocabulary card without scrolling.
+    const TALL: [u32; 2] = [900, 1600];
+    let mut app = fixture(SettingsPage::Output, "Studio");
+    let (_, out) = frame(&mut app, TALL, SessionPhase::Idle);
+    label(&out, "Import CSV…");
+    label(&out, "Export CSV…");
+    app.settings_cache.vocabulary_file_done = Some("Exported to /tmp/v.csv.".into());
+    let (_, out) = frame(&mut app, TALL, SessionPhase::Idle);
+    label(&out, "Exported to /tmp/v.csv.");
+
+    // While a chooser is open, the editor is locked so an edit can't undo the import.
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.settings_cache.vocabulary_file = Some(rx);
+    let (ctx, _) = frame(&mut app, TALL, SessionPhase::Idle);
+    let editor = egui::Id::new("settings-vocabulary");
+    assert!(!ctx.read_response(editor).unwrap().enabled());
+    // A finished chooser that sent nothing unlocks it, and closing clears the message.
+    drop(tx);
+    let (ctx, _) = frame(&mut app, TALL, SessionPhase::Idle);
+    assert!(app.settings_cache.vocabulary_file.is_none());
+    assert!(ctx.read_response(editor).unwrap().enabled());
+    app.close_settings();
+    assert!(app.settings_cache.vocabulary_file_done.is_none());
 }
