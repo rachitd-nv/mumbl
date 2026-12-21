@@ -31,7 +31,7 @@ impl MumblApp {
             if switch_row(
                 ui,
                 "Escape cancels in Hold mode",
-                "Press Escape to drop a take while holding the keys. Other modes always do.",
+                "Escape drops a take, even one started from the dash. Other modes always do this.",
                 &mut cancel,
             ) {
                 self.edit_config(|c| c.cancel_any_mode = cancel);

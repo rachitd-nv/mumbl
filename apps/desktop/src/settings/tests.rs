@@ -927,6 +927,30 @@ fn escape_used_by_the_global_listener_does_not_also_leave_models() {
     *lock(&app.shared.escape_cancelled_at) = Some(Instant::now() - Duration::from_secs(1));
     key(&mut app, &ctx, egui::Key::Escape);
     assert_eq!(app.settings_page, SettingsPage::Dictation);
+
+    // Hold mode with Escape cancels on: a recording keeps the dialog open too.
+    let mut app = fixture(SettingsPage::AllModels, "Studio");
+    lock(&app.shared.config).cancel_any_mode = true;
+    let (ctx, _) = frame(&mut app, DEFAULT, SessionPhase::Idle);
+    let escape_while_recording = |app: &mut MumblApp| {
+        let events = [true, false].map(|pressed| egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        for events in [events.to_vec(), vec![]] {
+            draw(app, &ctx, DEFAULT, SessionPhase::Recording, events)
+                .textures_delta
+                .clear();
+        }
+    };
+    escape_while_recording(&mut app);
+    assert_eq!(app.settings_page, SettingsPage::AllModels);
+    lock(&app.shared.config).cancel_any_mode = false;
+    escape_while_recording(&mut app);
+    assert_eq!(app.settings_page, SettingsPage::Dictation);
 }
 
 #[test]

@@ -159,7 +159,7 @@ pub(crate) fn cancel_on_escape(shared: &Shared) {
     }
 }
 
-fn escape_cancels(config: &mumbl_core::UserConfig) -> bool {
+pub(crate) fn escape_cancels(config: &mumbl_core::UserConfig) -> bool {
     config.shortcut_mode().hands_free() || config.cancel_any_mode
 }
 
