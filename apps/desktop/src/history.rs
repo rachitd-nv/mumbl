@@ -67,22 +67,28 @@ pub(crate) fn load_from(path: &Path) -> Vec<HistoryEntry> {
 /// Like `load_from`, but fails when the file exists and can't be read, so a
 /// caller about to rewrite it never mistakes that for an empty history.
 pub(crate) fn read_from(path: &Path) -> Result<Vec<HistoryEntry>> {
-    let bytes = match fs::read(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        read => read.context("read transcript history")?,
-    };
-    // Lossy, so one corrupt line can't hide every entry after it.
-    let mut entries: Vec<HistoryEntry> = String::from_utf8_lossy(&bytes)
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect();
+    let mut entries = read_all(path)?;
     let excess = entries.len().saturating_sub(MAX_ENTRIES);
     entries.drain(..excess);
     Ok(entries)
 }
 
-/// Drop entries older than `keep_for` allows. True when a saved entry went,
-/// so the file needs a rewrite. Entries dated after `now` (clock moved back) stay.
+/// Every readable entry, even past `MAX_ENTRIES`, so pruning sees the whole file.
+pub(crate) fn read_all(path: &Path) -> Result<Vec<HistoryEntry>> {
+    let bytes = match fs::read(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        read => read.context("read transcript history")?,
+    };
+    // Lossy, so one corrupt line can't hide every entry after it.
+    Ok(String::from_utf8_lossy(&bytes)
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect())
+}
+
+/// Drop saved entries older than `keep_for` allows; true when any went.
+/// Session-only entries stay until quit, and entries dated after `now`
+/// (the clock moved back) stay too.
 pub(crate) fn drop_expired(
     entries: &mut Vec<HistoryEntry>,
     keep_for: mumbl_core::HistoryKeepFor,
@@ -91,13 +97,9 @@ pub(crate) fn drop_expired(
     let Some(max_age) = keep_for.max_age_ms() else {
         return false;
     };
-    let mut saved_dropped = false;
-    entries.retain(|entry| {
-        let keep = now.saturating_sub(entry.at) <= max_age;
-        saved_dropped |= !keep && !entry.memory_only;
-        keep
-    });
-    saved_dropped
+    let before = entries.len();
+    entries.retain(|entry| entry.memory_only || now.saturating_sub(entry.at) <= max_age);
+    entries.len() != before
 }
 
 fn open(append: bool, path: &Path) -> Result<fs::File> {
@@ -301,7 +303,7 @@ mod tests {
     }
 
     #[test]
-    fn expired_entries_are_dropped_and_saved_ones_flag_a_rewrite() {
+    fn expired_saved_entries_are_dropped_but_session_ones_stay() {
         use mumbl_core::HistoryKeepFor;
         let entry = |at| HistoryEntry {
             at,
@@ -322,13 +324,12 @@ mod tests {
         assert_eq!(entries, all);
         assert!(drop_expired(&mut entries, HistoryKeepFor::Day, now));
         assert_eq!(entries, all[1..]);
-        // Session-only entries expire too, but need no rewrite.
         let mut session = vec![HistoryEntry {
             memory_only: true,
             ..entry(0)
         }];
         assert!(!drop_expired(&mut session, HistoryKeepFor::Week, now));
-        assert!(session.is_empty());
+        assert_eq!(session.len(), 1);
     }
 
     #[test]
