@@ -323,6 +323,13 @@ fn render_settings() {
                 };
                 app.settings_cache.last_copy = Some((target, Instant::now()));
                 capture(&mut app, "Copied", size, SessionPhase::Idle);
+                app.history_query.clear();
+                {
+                    let mut config = lock(&app.shared.config);
+                    config.keep_history = true;
+                    config.history_keep_for = mumbl_core::HistoryKeepFor::Week;
+                }
+                capture(&mut app, "History kept", size, SessionPhase::Idle);
             }
             if page == SettingsPage::Dictation && size == MIN {
                 let mode = mumbl_core::ShortcutMode::DoubleTapOnly;

@@ -37,6 +37,35 @@ impl MumblApp {
                 self.history_clear_armed = None;
                 self.set_retention(keep);
             }
+            if keep {
+                rule(ui);
+                let mut keep_for = lock(&self.shared.config).history_keep_for;
+                control_row(
+                    ui,
+                    "Keep for",
+                    "Older transcripts are deleted.",
+                    120.,
+                    |ui| {
+                        let response = value_button(ui, "Keep for", keep_for.label(), Icon::Down);
+                        let before = keep_for;
+                        dictation::picker(
+                            &response,
+                            150.,
+                            &mut keep_for,
+                            mumbl_core::HistoryKeepFor::ALL.map(|k| (k, k.label())),
+                        );
+                        if keep_for != before && self.edit_config(|c| c.history_keep_for = keep_for)
+                        {
+                            self.history_clear_armed = None;
+                            if let Err(error) = self.shared.prune_history() {
+                                self.shared.set_error(format!(
+                                    "Could not delete old transcripts. {error:#}"
+                                ));
+                            }
+                        }
+                    },
+                );
+            }
         });
         if self.settings_cache.retry_clear {
             ui.add_space(8.);

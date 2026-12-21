@@ -103,6 +103,8 @@ The installed app starts automatically when you sign in. Select **Quit Mumbl** i
 
 History starts in **Session only** mode. **Keep transcripts after quitting** saves up to 500 recent transcripts locally. Mumbl checks this preference at both the start and end of a recording. Enabling it leaves earlier session-only entries in memory until you quit or clear them.
 
+With it on, **Keep for** sets how long saved transcripts last: **1 day**, **1 week**, **30 days** or **Forever** (the default). Older ones are hidden when Mumbl starts and deleted from disk at your next dictation. Picking a shorter time deletes them right away.
+
 To remove a single transcript, click **⋯** beside it and choose **Delete transcript**. It is removed from History and from the saved file right away. Its audio snippet, if you save them, stays in the snippets folder. If it was the latest transcript, `mumblctl copy-last` and `paste-last` have nothing to paste until your next dictation, rather than falling back to an older one.
 
 Search matches the final text, the raw recognition output and the app name. Typing the start of a speech model name, such as `parakeet` or `base`, also finds transcripts made with that model (from this version on), and shows the model beside each match.

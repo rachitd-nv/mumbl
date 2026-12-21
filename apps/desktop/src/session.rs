@@ -207,7 +207,14 @@ impl Shared {
             config.model = mumbl_asr::PARAKEET_MODEL.into();
         }
         let history = if config.keep_history {
-            crate::history::load_from(&history_path)
+            // Expired lines leave the file on the next dictation, not at startup.
+            let mut saved = crate::history::load_from(&history_path);
+            crate::history::drop_expired(
+                &mut saved,
+                config.history_keep_for,
+                crate::history::now_ms(),
+            );
+            saved
         } else {
             Vec::new()
         };
@@ -912,8 +919,12 @@ impl Shared {
     ) {
         let mut history = lock(&self.history);
         let keep_on_disk = keep_at_start && lock(&self.config).keep_history;
+        let now = crate::history::now_ms();
+        if let Err(error) = self.drop_expired_history(&mut history, now) {
+            self.set_error(format!("remove old transcripts: {error:#}"));
+        }
         let entry = crate::history::HistoryEntry {
-            at: crate::history::now_ms(),
+            at: now,
             // Copy-last and History must reproduce the delivered text, even
             // when the entire dictation was a spoken line break.
             text: transcript.cleaned.clone(),
@@ -940,6 +951,44 @@ impl Shared {
                 self.set_error(format!("save transcripts: {error:#}"));
             }
         }
+    }
+
+    /// Drop transcripts older than the chosen retention, from disk, then memory.
+    pub(crate) fn prune_history(&self) -> Result<()> {
+        let mut history = lock(&self.history);
+        self.drop_expired_history(&mut history, crate::history::now_ms())
+    }
+
+    fn drop_expired_history(
+        &self,
+        history: &mut Vec<crate::history::HistoryEntry>,
+        now: i64,
+    ) -> Result<()> {
+        let (keep, keep_for) = {
+            let config = lock(&self.config);
+            (config.keep_history, config.history_keep_for)
+        };
+        if !keep || keep_for.max_age_ms().is_none() {
+            return Ok(());
+        }
+        // Filter the file itself, like delete_history_entry: memory may hold less.
+        let mut saved = crate::history::read_from(&self.history_path)?;
+        if crate::history::drop_expired(&mut saved, keep_for, now) {
+            crate::history::rewrite_to(&self.history_path, &saved)?;
+        }
+        let latest = history.last().cloned();
+        let before = history.len();
+        crate::history::drop_expired(history, keep_for, now);
+        if history.len() != before {
+            if history.last() != latest.as_ref() {
+                // copy-last and paste-last must not fall back to an older entry.
+                self.last_take_available.store(false, Ordering::SeqCst);
+                *lock(&self.last_delivery) = None;
+            }
+            self.history_clear_epoch.fetch_add(1, Ordering::SeqCst);
+            self.history_revision.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
     }
 
     /// Remove one entry from disk, then memory. Equal entries are interchangeable.
@@ -1462,6 +1511,54 @@ mod tests {
         );
         assert_eq!(*lock(&restarted.history), *lock(&shared.history));
         assert!(restarted.last_text().is_err());
+    }
+
+    #[test]
+    fn history_retention_drops_expired_transcripts_on_load_and_from_disk() {
+        use crate::history::{HistoryEntry, append_to, load_from, now_ms};
+        let dir = tempfile::tempdir().unwrap();
+        let shared = isolated_shared(dir.path().join("history.jsonl"));
+        shared
+            .update_config(|c| {
+                c.keep_history = true;
+                c.history_keep_for = mumbl_core::HistoryKeepFor::Week;
+            })
+            .unwrap();
+        let day = 86_400_000;
+        let old = |at, text: &str| HistoryEntry {
+            at,
+            text: text.into(),
+            raw: String::new(),
+            app: None,
+            model: None,
+            memory_only: false,
+        };
+        append_to(&shared.history_path, &old(now_ms() - 8 * day, "stale")).unwrap();
+        append_to(&shared.history_path, &old(now_ms() - 6 * day, "recent")).unwrap();
+        let restarted = Shared::from_files(
+            shared.config_path.clone(),
+            shared.history_path.clone(),
+            None,
+        );
+        let texts = |entries: &[HistoryEntry]| -> Vec<String> {
+            entries.iter().map(|e| e.text.clone()).collect()
+        };
+        assert_eq!(texts(&lock(&restarted.history)), ["recent"]);
+        // Loading leaves the file alone; the next dictation rewrites it.
+        assert_eq!(load_from(&shared.history_path).len(), 2);
+        restarted.remember(&transcript(1), None, None, true);
+        assert_eq!(
+            texts(&load_from(&shared.history_path)),
+            ["recent", "clean 1"]
+        );
+        // Shortening retention prunes memory and disk right away.
+        restarted
+            .update_config(|c| c.history_keep_for = mumbl_core::HistoryKeepFor::Day)
+            .unwrap();
+        restarted.prune_history().unwrap();
+        assert_eq!(texts(&lock(&restarted.history)), ["clean 1"]);
+        assert_eq!(texts(&load_from(&shared.history_path)), ["clean 1"]);
+        assert_eq!(restarted.last_text().unwrap(), "clean 1");
     }
 
     #[test]

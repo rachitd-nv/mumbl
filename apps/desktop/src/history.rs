@@ -81,6 +81,25 @@ pub(crate) fn read_from(path: &Path) -> Result<Vec<HistoryEntry>> {
     Ok(entries)
 }
 
+/// Drop entries older than `keep_for` allows. True when a saved entry went,
+/// so the file needs a rewrite. Entries dated after `now` (clock moved back) stay.
+pub(crate) fn drop_expired(
+    entries: &mut Vec<HistoryEntry>,
+    keep_for: mumbl_core::HistoryKeepFor,
+    now: i64,
+) -> bool {
+    let Some(max_age) = keep_for.max_age_ms() else {
+        return false;
+    };
+    let mut saved_dropped = false;
+    entries.retain(|entry| {
+        let keep = now.saturating_sub(entry.at) <= max_age;
+        saved_dropped |= !keep && !entry.memory_only;
+        keep
+    });
+    saved_dropped
+}
+
 fn open(append: bool, path: &Path) -> Result<fs::File> {
     fs::create_dir_all(path.parent().context("history path has no parent")?)?;
     Ok(fs::OpenOptions::new()
@@ -279,6 +298,37 @@ mod tests {
         delete_at(&path).unwrap();
         delete_at(&path).unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn expired_entries_are_dropped_and_saved_ones_flag_a_rewrite() {
+        use mumbl_core::HistoryKeepFor;
+        let entry = |at| HistoryEntry {
+            at,
+            text: String::new(),
+            raw: String::new(),
+            app: None,
+            model: None,
+            memory_only: false,
+        };
+        let day = HistoryKeepFor::Day.max_age_ms().unwrap();
+        let now = 100 * day;
+        let mut entries: Vec<_> = [now - 2 * day, now - day + 1, now, now + day]
+            .into_iter()
+            .map(entry)
+            .collect();
+        let all = entries.clone();
+        assert!(!drop_expired(&mut entries, HistoryKeepFor::Forever, now));
+        assert_eq!(entries, all);
+        assert!(drop_expired(&mut entries, HistoryKeepFor::Day, now));
+        assert_eq!(entries, all[1..]);
+        // Session-only entries expire too, but need no rewrite.
+        let mut session = vec![HistoryEntry {
+            memory_only: true,
+            ..entry(0)
+        }];
+        assert!(!drop_expired(&mut session, HistoryKeepFor::Week, now));
+        assert!(session.is_empty());
     }
 
     #[test]
