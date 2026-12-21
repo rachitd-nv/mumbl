@@ -30,6 +30,17 @@ Open **5 more models** for the other option and the English-only Whisper models 
 
 **Download** installs and selects a model. **Use** switches to an installed model. Open **…** beside an installed model to verify or repair it. Repairing another model also selects it. To remove a model, first switch to another one. The command `mumblctl install-model NAME` installs a verified copy without changing your selection.
 
+From a terminal, with Mumbl running:
+
+```bash
+mumblctl model list          # every model, * marks the one in use
+mumblctl model list --json   # name, label, size, multilingual, installed, active
+mumblctl model use tiny.en   # switch to an installed model
+mumblctl model remove large-v3
+```
+
+`model use` verifies the installed copy before switching, like **Use**, and refuses while you are dictating. `model remove` refuses the model in use. Both accept the CLI names above, including `parakeet`, and refuse while Settings is installing or switching a model. They also accept the multilingual Whisper models `tiny`, `base`, `small` and `medium`, which Settings does not offer; `model list` shows those only once installed or in use. To download a model, use `mumblctl install-model NAME`, then `mumblctl model use NAME`.
+
 ### Parakeet Unified English
 
 If you already use Whisper, choose **Download** or **Use** under Parakeet Unified to switch. Mumbl checks the [731 MB Q8_0 conversion](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf) of [NVIDIA Parakeet Unified English](https://huggingface.co/nvidia/parakeet-unified-en-0.6b) against its pinned SHA-256 checksum. Recognition runs locally with [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp).
@@ -57,7 +68,13 @@ The Settings sidebar and **Diagnostics → Copy diagnostics** show the build. `v
    Click **Start dictating** at the end, or **Skip** at any time. To run it again, choose **Diagnostics → Run setup again** or run `mumblctl setup`. Later, right-click the dash or open **Mumbl** from the application menu to open Settings on **Dictation**.
 4. Focus a text field. Hold the left mouse button on the dash while speaking, then release it. You can instead hold **Windows-logo key + Ctrl** and release either key. Linux calls the Windows-logo key `Super` internally. On Wayland, first [enable keyboard access](#enable-wayland-hold-to-talk), or use the dash or a desktop-configured toggle shortcut.
 
-   To dictate hands-free, turn on **Tap to toggle** in **Dictation → Recording**. Then tap the chord to start, and press it again to finish. Escape cancels. Holding the chord still works as before.
+   To dictate hands-free, choose a **Shortcut mode** in **Dictation → Recording**:
+   - **Hold** (default): hold the chord while you speak and release it to finish.
+   - **Hold or tap**: holding works as above. A quick tap starts a take that keeps recording until you press the chord again.
+   - **Hold or double-tap**: holding works as above. Double-tap the chord to keep recording until your next press. A single quick tap ends its take after the double-tap window (0.4 s), like a short hold.
+   - **Double-tap**: double-tap the chord to start and press it once to finish. Holding or a single tap does nothing, so the chord never opens the microphone by accident.
+
+   In every mode except **Hold**, Escape cancels the recording. **Hold or tap** is the former **Tap to toggle** switch, and an older Mumbl still reads it. Older Mumbl versions treat the double-tap modes as **Hold**.
 5. The dash expands into a live volume waveform while recording and a small pulsing indicator while transcribing. Mumbl then copies the cleaned text and attempts automatic paste when the current desktop supports it. A recording stops by itself after 30 minutes, and what you said is still transcribed. Automatic transforms and voice prompts skip takes longer than about 1,000 words (or 1,000 characters in Chinese or Japanese) and insert them as dictated, because a local model could cut them short.
 
    To move the dash, choose **Dictation → Recording → Indicator**: **Bottom** (the default) or **Top**. Top needs an X display, which GNOME and KDE Wayland sessions provide through XWayland.
@@ -72,7 +89,7 @@ The installed app starts automatically when you sign in. Select **Quit Mumbl** i
 ## Finding settings
 
 - **Dictation** controls the shortcut, microphone, model, language and transcription timing. **System default** follows the desktop input, except that when the default is a Bluetooth headset and an unmuted built-in, USB or other sound-card microphone is plugged in, Mumbl records from that one instead, and the Microphone row says so. Virtual inputs such as noise filters are not used for this. Mumbl checks every few seconds, so right after you connect a headset one dictation may still use it, and right after you unplug the wired microphone one dictation may fail with a message that the microphone is unavailable. Opening a headset microphone switches most headsets to low-quality call audio for as long as you record, which you would hear in music and calls. Turn off **Settings → Audio → Avoid Bluetooth microphones** to record from the headset anyway, or choose it as a specific device. If the headset is the only microphone, Mumbl uses it. Choosing a device pins that microphone. Select the speech model to compare options. If the selected model fails to load, choose **Verify / repair**.
-- **Audio** shows silence detection and manages audio snippets. **Change microphone** returns to the input picker. **Compute** picks where speech recognition runs: **Automatic** uses an NVIDIA GPU when one is present and falls back to the CPU, **GPU** always uses the GPU worker, and **CPU** never touches the GPU. Changing it reloads the model. With **GPU** chosen and no usable GPU, dictation fails until you switch back; installs built without GPU support refuse **GPU**. The `MUMBL_ASR_BACKEND` environment variable (`auto`, `gpu`, `cuda`, `vulkan` or `cpu`), when set, overrides it.
+- **Audio** shows silence detection and manages audio snippets. **Change microphone** returns to the input picker. **Compute** picks where speech recognition runs: **Automatic** uses an NVIDIA GPU when one is present and falls back to the CPU, **GPU** always uses the GPU worker, and **CPU** never touches the GPU. Changing it reloads the model. With **GPU** chosen and no usable GPU, dictation fails until you switch back; installs built without GPU support refuse **GPU**. The `MUMBL_ASR_BACKEND` environment variable (`auto`, `gpu`, `cuda`, `vulkan` or `cpu`), when set, overrides it. **Unload when idle** frees the memory (and GPU memory) the loaded model takes once Mumbl has not transcribed for 5, 15 or 30 minutes or an hour; it never unloads during a dictation or a transcription. The next dictation loads the model again while you speak, so a short one may take a few seconds longer. The default, **Never**, keeps the model loaded.
 - **Output** controls cleanup, spoken clipboard splice, vocabulary, screen context, app styles, dictation signature, whether pasted text stays on the clipboard, and phrase replacements.
 - **Transforms** discovers installed local Ollama models, configures the mode, timeout, inline voice prompt and instructions.
 - **History** lets you search, compare raw vs. final diffs, copy or copy rewritten transcripts, delete one transcript or clear them all, and keep them after quitting.
@@ -307,7 +324,7 @@ mumblctl vocabulary remove NeMo
 
 Each spelling becomes a whole-word replacement that ignores case, so `nemo` and `Neemo` both become `NeMo`, while `nemotron` stays as it is. Spellings run after your phrase replacements, so a phrase replacement still sees what the speech model heard, and a spelling also applies to the text a phrase replacement wrote. Only the term itself is passed to the speech model. `add` merges new spellings into a term that is already listed, ignoring case. A term or spelling can't contain a comma. Settings lists the spellings under the vocabulary; removing a term there removes its spellings too. If you are editing the vocabulary in Settings when `mumblctl` changes it, the list you save in Settings replaces the change, as with any other setting. A spelling whose term contains a period can still produce stray text; see #142. Older Mumbl versions keep the terms but ignore the spellings.
 
-To move a vocabulary between machines or edit it in a spreadsheet, use CSV:
+To move a vocabulary between machines or edit it in a spreadsheet, use CSV. In **Settings → Output**, **Import CSV…** and **Export CSV…** under the vocabulary open a file chooser (zenity, or kdialog on KDE; with neither installed, Settings says so and the commands below still work). Export saves to `mumbl-vocabulary.csv` in your home folder unless you pick another name, and asks before replacing a file. From a terminal:
 
 ```bash
 mumblctl vocabulary export > vocabulary.csv
@@ -340,6 +357,7 @@ mumblctl paste-last
 mumblctl transform
 mumblctl transform-field
 mumblctl vocabulary list
+mumblctl model list
 mumblctl show
 mumblctl setup
 ```
