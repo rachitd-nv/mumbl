@@ -160,6 +160,47 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
                     Ok(())
                 })
         }
+        ControlCommand::ModelList { json } => {
+            let active = lock(&shared.config).model.clone();
+            message = Some(model_list(&active, json, |name| {
+                mumbl_asr::model_path(name).is_file()
+            }));
+            Ok(())
+        }
+        ControlCommand::ModelUse { name } => change_model(&shared, &name, |name| {
+            anyhow::ensure!(
+                mumbl_asr::model_path(name).is_file(),
+                "{name} is not installed. Run mumblctl install-model {name} first."
+            );
+            // A model that failed to load is verified and reloaded again.
+            if mumbl_asr::canonical_model_name(&lock(&shared.config).model) == name
+                && !shared.model_load_failed.load(Ordering::SeqCst)
+            {
+                return Ok(format!("Already using {name}."));
+            }
+            anyhow::ensure!(
+                !crate::session::phase_busy(lock(&shared.machine).phase()),
+                "Finish dictating, then try again."
+            );
+            mumbl_asr::verify_installed_model(name).map_err(|error| {
+                anyhow::anyhow!("{error:#}. Or run mumblctl install-model {name} to repair it.")
+            })?;
+            shared.activate_model(name)?;
+            // Like Use in Settings, the worker loads in the background.
+            Ok(format!(
+                "Switched to {name}. It is loading now; mumblctl status shows when it is ready."
+            ))
+        })
+        .map(|text| message = Some(text)),
+        ControlCommand::ModelRemove { name } => change_model(&shared, &name, |name| {
+            anyhow::ensure!(
+                mumbl_asr::canonical_model_name(&lock(&shared.config).model) != name,
+                "{name} is in use. Switch with mumblctl model use NAME before removing it."
+            );
+            mumbl_asr::remove_model(name)?;
+            Ok(format!("Removed {name}."))
+        })
+        .map(|text| message = Some(text)),
         // The onboarding teaches the shortcut on its own example text.
         ControlCommand::TransformSelection | ControlCommand::TransformField
             if shared.onboarding_active.load(Ordering::SeqCst) =>
@@ -215,6 +256,86 @@ fn invalid_vocabulary(term: &str, sounds_like: &[String]) -> bool {
         || std::iter::once(term)
             .chain(sounds_like.iter().map(String::as_str))
             .any(|w| w.contains(|c: char| c == ',' || c.is_control()))
+}
+
+/// One line per speech model, or a JSON array with `--json`. Models Settings
+/// doesn't offer are listed only when installed or in use.
+fn model_list(active: &str, json: bool, installed: impl Fn(&str) -> bool) -> String {
+    let active = mumbl_asr::canonical_model_name(active);
+    let listed = mumbl_asr::MODEL_PROFILES
+        .iter()
+        .map(|p| (p.name, p.label, p.approximate_size, p.multilingual));
+    let unlisted = mumbl_asr::UNLISTED_MODELS
+        .iter()
+        .map(|&name| (name, "Whisper (CLI only)", "", true))
+        .filter(|row| row.0 == active || installed(row.0));
+    let rows = listed
+        .chain(unlisted)
+        .map(|(name, label, size, multilingual)| {
+            (
+                name,
+                label,
+                size,
+                multilingual,
+                installed(name),
+                name == active,
+            )
+        });
+    if json {
+        let rows: Vec<_> = rows
+            .map(|(name, label, size, multilingual, installed, active)| {
+                serde_json::json!({
+                    "name": name,
+                    "label": label,
+                    "size": size,
+                    "multilingual": multilingual,
+                    "installed": installed,
+                    "active": active,
+                })
+            })
+            .collect();
+        return serde_json::Value::from(rows).to_string();
+    }
+    rows.map(|(name, label, size, _, installed, active)| {
+        let state = match (active, installed) {
+            (true, true) => "in use",
+            (true, false) => "in use, not installed",
+            (false, true) => "installed",
+            (false, false) => "not installed",
+        };
+        let marker = if active { '*' } else { ' ' };
+        format!("{marker} {name:<24} {label:<18} {size:>7}  {state}")
+    })
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
+/// Runs a `mumblctl model` change on a known speech model, one at a time
+/// with Settings' own model changes.
+fn change_model(
+    shared: &Shared,
+    name: &str,
+    change: impl FnOnce(&'static str) -> Result<String>,
+) -> Result<String> {
+    let canonical = mumbl_asr::canonical_model_name(name.trim());
+    let Some(known) = mumbl_asr::MODEL_PROFILES
+        .iter()
+        .map(|p| p.name)
+        .chain(mumbl_asr::UNLISTED_MODELS.iter().copied())
+        .find(|&known| known == canonical)
+    else {
+        bail!(
+            "Unknown model {}. Run mumblctl model list to see the names.",
+            name.trim()
+        )
+    };
+    if shared.model_installing.swap(true, Ordering::SeqCst) {
+        bail!("A model change is already in progress. Try again when it finishes.")
+    }
+    let result = change(known);
+    shared.model_installing.store(false, Ordering::SeqCst);
+    shared.repaint();
+    result
 }
 
 fn wait_for_transform(shared: &Shared, message: &mut Option<String>, subject: &str) -> Result<()> {
@@ -519,6 +640,97 @@ mod tests {
             exchange(shared.clone(), ControlCommand::VocabularyExport).message,
             "NeMo,nemo,neemo,knee mo\nMumbl,mumble"
         );
+    }
+
+    #[test]
+    fn model_list_marks_the_installed_and_active_models() {
+        let installed = |name: &str| name == "tiny.en" || name == mumbl_asr::PARAKEET_MODEL;
+        let text = model_list("parakeet", false, installed);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), mumbl_asr::MODEL_PROFILES.len());
+        let line = |name: &str| *lines.iter().find(|l| l[2..].starts_with(name)).unwrap();
+        assert!(line(mumbl_asr::PARAKEET_MODEL).starts_with('*'));
+        assert!(line(mumbl_asr::PARAKEET_MODEL).ends_with("  in use"));
+        assert!(line("tiny.en").ends_with("  installed"));
+        assert!(line("large-v3 ").ends_with("not installed"));
+        assert!(model_list("base.en", false, installed).contains("in use, not installed"));
+
+        let json: Vec<serde_json::Value> =
+            serde_json::from_str(&model_list("tiny.en", true, installed)).unwrap();
+        let tiny = json.iter().find(|m| m["name"] == "tiny.en").unwrap();
+        assert_eq!(tiny["active"], true);
+        assert_eq!(tiny["installed"], true);
+        assert_eq!(tiny["multilingual"], false);
+        assert_eq!(tiny["label"], "Whisper Tiny");
+        assert_eq!(json.iter().filter(|m| m["active"] == true).count(), 1);
+
+        // CLI-only models appear when installed or in use.
+        assert!(!text.contains("small "));
+        let small = model_list("small", false, |name| name == "medium");
+        assert!(small.contains("* small"));
+        assert!(small.contains("  medium "));
+        assert!(!small.contains("  base "));
+    }
+
+    #[test]
+    fn model_commands_refuse_unknown_busy_and_in_use_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Arc::new(Shared::from_files(
+            dir.path().join("config.json"),
+            dir.path().join("history.jsonl"),
+            None,
+        ));
+        let active = lock(&shared.config).model.clone();
+        let run = |command| exchange(shared.clone(), command);
+        for command in [
+            ControlCommand::ModelUse {
+                name: "silero-vad".into(),
+            },
+            ControlCommand::ModelRemove {
+                name: "../config".into(),
+            },
+        ] {
+            let response = run(command);
+            assert!(!response.ok);
+            assert!(
+                response.message.starts_with("Unknown model"),
+                "{}",
+                response.message
+            );
+        }
+        // The alias names the same model as the canonical name.
+        lock(&shared.config).model = mumbl_asr::PARAKEET_MODEL.into();
+        let in_use = run(ControlCommand::ModelRemove {
+            name: "parakeet".into(),
+        });
+        assert!(!in_use.ok);
+        assert!(in_use.message.contains("is in use"), "{}", in_use.message);
+
+        // The gate is released after a refusal.
+        assert!(!shared.model_installing.load(Ordering::SeqCst));
+        lock(&shared.config).model = active;
+
+        // A Settings change in progress blocks the CLI, and the gate stays set.
+        // The target is in use too, so nothing is deleted if the gate breaks.
+        lock(&shared.config).model = "small".into();
+        shared.model_installing.store(true, Ordering::SeqCst);
+        let busy = run(ControlCommand::ModelRemove {
+            name: "small".into(),
+        });
+        assert!(busy.message.contains("already in progress"));
+        assert!(shared.model_installing.load(Ordering::SeqCst));
+        shared.model_installing.store(false, Ordering::SeqCst);
+        assert!(
+            run(ControlCommand::ModelRemove {
+                name: "small".into(),
+            })
+            .message
+            .contains("is in use")
+        );
+
+        let list = run(ControlCommand::ModelList { json: false });
+        assert!(list.ok);
+        assert!(list.message.contains("* small "), "{}", list.message);
     }
 
     #[test]
