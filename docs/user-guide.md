@@ -41,6 +41,21 @@ mumblctl model remove large-v3
 
 `model use` verifies the installed copy before switching, like **Use**, and refuses while you are dictating. `model remove` refuses the model in use. Both accept the CLI names above, including `parakeet`, and refuse while Settings is installing or switching a model. They also accept the multilingual Whisper models `tiny`, `base`, `small` and `medium`, which Settings does not offer; `model list` shows those only once installed or in use. To download a model, use `mumblctl install-model NAME`, then `mumblctl model use NAME`.
 
+### Settings from the terminal
+
+With Mumbl running, `mumblctl settings` reads and changes the same settings as the Settings window:
+
+```bash
+mumblctl settings list                       # key = value, nested ones as group.key
+mumblctl settings list --json                # every setting as one JSON object
+mumblctl settings get indicator_position     # "bottom"
+mumblctl settings set indicator_position top
+mumblctl settings set text_cleanup.remove_fillers false
+mumblctl settings set language null          # back to detecting the language
+```
+
+`set` takes a JSON value, or plain text for text settings. Each change is saved right away and acts like its control in Settings: `compute_device` reloads the model, `shortcut_mode` takes `hold`, `tap`, `hold_or_double_tap` or `double_tap_only`, and `language` takes a code Settings offers or `null`. Settings that hold lists are changed elsewhere: phrase replacements and app styles in Settings, and the vocabulary in Settings or with `mumblctl vocabulary`. Switch models with `mumblctl model use`, and pick the microphone in Settings. Turn **Keep transcripts after quitting** on or off in Settings, since turning it off clears History.
+
 ### Parakeet Unified English
 
 If you already use Whisper, choose **Download** or **Use** under Parakeet Unified to switch. Mumbl checks the [731 MB Q8_0 conversion](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf) of [NVIDIA Parakeet Unified English](https://huggingface.co/nvidia/parakeet-unified-en-0.6b) against its pinned SHA-256 checksum. Recognition runs locally with [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp).

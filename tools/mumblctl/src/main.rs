@@ -64,9 +64,10 @@ fn main() -> Result<()> {
             }
         }
         Some("model") => send(model_command(&args[2..])?)?,
+        Some("settings") => send(settings_command(&args[2..])?)?,
         _ => {
             println!(
-                "mumblctl <doctor [--json]|install-model [NAME|parakeet|silero-vad]|bind-gnome|test-insert TEXT|toggle [--raw]|start [--raw]|stop|cancel|show|setup|status|copy-last|paste-last|transform|transform-field|vocabulary list|vocabulary add TERM [--sounds-like A,B]|vocabulary remove TERM|vocabulary export|vocabulary import FILE.csv|model list [--json]|model use NAME|model remove NAME|transcribe FILE [--model NAME] [--language CODE] [--json]>"
+                "mumblctl <doctor [--json]|install-model [NAME|parakeet|silero-vad]|bind-gnome|test-insert TEXT|toggle [--raw]|start [--raw]|stop|cancel|show|setup|status|copy-last|paste-last|transform|transform-field|vocabulary list|vocabulary add TERM [--sounds-like A,B]|vocabulary remove TERM|vocabulary export|vocabulary import FILE.csv|model list [--json]|model use NAME|model remove NAME|settings list [--json]|settings get KEY|settings set KEY VALUE|transcribe FILE [--model NAME] [--language CODE] [--json]>"
             );
         }
     }
@@ -114,6 +115,22 @@ fn model_command(args: &[String]) -> Result<ControlCommand> {
             name: (*name).to_owned(),
         },
         _ => bail!("usage: mumblctl model list [--json] | use NAME | remove NAME"),
+    })
+}
+
+fn settings_command(args: &[String]) -> Result<ControlCommand> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    Ok(match args.as_slice() {
+        ["list"] => ControlCommand::SettingsList { json: false },
+        ["list", "--json"] => ControlCommand::SettingsList { json: true },
+        ["get", key] => ControlCommand::SettingsGet {
+            key: (*key).to_owned(),
+        },
+        ["set", key, value] => ControlCommand::SettingsSet {
+            key: (*key).to_owned(),
+            value: (*value).to_owned(),
+        },
+        _ => bail!("usage: mumblctl settings list [--json] | get KEY | set KEY VALUE"),
     })
 }
 
@@ -166,7 +183,8 @@ fn exchange(socket: &Path, command: &ControlCommand) -> Result<ControlResponse> 
         ControlCommand::TransformSelection
             | ControlCommand::TransformField
             | ControlCommand::ModelUse { .. }
-    ) {
+    ) && !matches!(command, ControlCommand::SettingsSet { key, .. } if key == "compute_device")
+    {
         stream.set_read_timeout(Some(REPLY_TIMEOUT))?;
     }
     serde_json::to_writer(&mut stream, &command)?;
@@ -509,6 +527,28 @@ mod tests {
         assert!(parse(&["import", "/nonexistent/vocabulary.csv"]).is_err());
         assert!(parse(&["add"]).is_err());
         assert!(parse(&["add", "NeMo", "--sounds-like"]).is_err());
+    }
+
+    #[test]
+    fn parses_settings_subcommands() {
+        let parse = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|&a| a.into()).collect();
+            settings_command(&args).map(|c| serde_json::to_string(&c).unwrap())
+        };
+        assert_eq!(
+            parse(&["list", "--json"]).unwrap(),
+            r#"{"command":"settings_list","json":true}"#
+        );
+        assert_eq!(
+            parse(&["get", "language"]).unwrap(),
+            r#"{"command":"settings_get","key":"language"}"#
+        );
+        assert_eq!(
+            parse(&["set", "language", "de"]).unwrap(),
+            r#"{"command":"settings_set","key":"language","value":"de"}"#
+        );
+        assert!(parse(&["set", "language"]).is_err());
+        assert!(parse(&["get"]).is_err());
     }
 
     #[test]
