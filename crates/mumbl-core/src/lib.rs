@@ -323,6 +323,9 @@ pub struct UserConfig {
     /// Always written, so a save replaces a value this build can't read.
     #[serde(default)]
     pub shortcut_mode: Option<ShortcutMode>,
+    /// Escape also cancels in Hold mode, where it otherwise does nothing.
+    #[serde(default)]
+    pub cancel_any_mode: bool,
     /// Optional short signature appended to dictated text (never in terminals).
     #[serde(default)]
     pub dictation_signature: String,
@@ -531,6 +534,7 @@ impl Default for UserConfig {
             setup_done: false,
             tap_to_toggle: false,
             shortcut_mode: None,
+            cancel_any_mode: false,
             dictation_signature: String::new(),
             sound_effects: false,
             avoid_bluetooth_microphone: true,
@@ -1345,6 +1349,7 @@ mod tests {
         assert_eq!(config.unload_idle_minutes, None);
         assert!(config.avoid_bluetooth_microphone);
         assert!(!config.keep_on_clipboard);
+        assert!(!config.cancel_any_mode);
         let opted_in: UserConfig = serde_json::from_str(
             r#"{"microphone":null,"model":"base.en","automatic_delivery":true,"keep_history":true}"#,
         )

@@ -27,6 +27,16 @@ impl MumblApp {
                 self.edit_config(|c| c.avoid_bluetooth_microphone = avoid);
             }
             rule(ui);
+            let mut cancel = lock(&self.shared.config).cancel_any_mode;
+            if switch_row(
+                ui,
+                "Escape cancels in Hold mode",
+                "Escape drops a take, even one started from the dash. Other modes always do this.",
+                &mut cancel,
+            ) {
+                self.edit_config(|c| c.cancel_any_mode = cancel);
+            }
+            rule(ui);
             let current = lock(&self.shared.config).recording_playback;
             let mut next = current;
             control_row(
