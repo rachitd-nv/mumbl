@@ -368,6 +368,10 @@ fn set_setting(shared: &Arc<Shared>, key: &str, value: &str) -> Result<String> {
     let next = lock(&shared.config)
         .with_setting(key, value)
         .map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(
+        key != "sound_effect_volume" || (0.0..=1.0).contains(&next.sound_effect_volume),
+        "sound_effect_volume goes from 0 to 1."
+    );
     if key == "language"
         && let Some(code) = &next.language
     {
@@ -874,6 +878,7 @@ mod tests {
             ("model", "tiny.en", "mumblctl model use"),
             ("keep_history", "false", "Settings"),
             ("language", "xx", "Unknown language"),
+            ("sound_effect_volume", "2", "from 0 to 1"),
             ("vocabulary.0", "bad,term", "Unknown setting"),
             ("tap_to_toggle", "true", "shortcut_mode"),
             ("nope", "1", "Unknown setting"),
