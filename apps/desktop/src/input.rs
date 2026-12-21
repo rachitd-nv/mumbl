@@ -4,7 +4,7 @@
 use crate::session::{Shared, lock};
 use anyhow::{Context, Result, bail};
 use eframe::egui;
-use mumbl_core::SessionPhase;
+use mumbl_core::{SessionPhase, ShortcutMode};
 use std::{
     sync::{Arc, atomic::Ordering},
     thread,
@@ -16,40 +16,133 @@ mod wayland;
 
 /// A chord released sooner than this after its press is a tap.
 const TAP: Duration = Duration::from_millis(300);
+/// The second tap of a double-tap starts within this long of the first's release.
+pub(crate) const DOUBLE_TAP: Duration = Duration::from_millis(400);
+/// A press this long after a tap no longer belongs to its take.
+const STALE_TAP: Duration = Duration::from_secs(1);
+
+/// Counts chord presses. A press and a delayed stop each hold it while they
+/// decide, so one never acts on a take the other just changed.
+pub(crate) type Presses = Arc<std::sync::Mutex<u64>>;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ChordAction {
     Start,
     Stop,
+    /// Stop after [`DOUBLE_TAP`] unless the chord is pressed again first.
+    StopLater,
     Nothing,
 }
 
-/// Hold-to-talk with optional tap-to-toggle: a tap leaves the recording
-/// running, and the next press stops it.
+/// Turns chord presses and releases into recording starts and stops for the
+/// chosen [`ShortcutMode`]. A latched take keeps recording until the next press.
 #[derive(Default)]
 pub(crate) struct ChordLatch {
     pressed_at: Option<Instant>,
+    /// When the last tap was released, for a double-tap.
+    tapped_at: Option<Instant>,
     latched: bool,
+    /// The mode at the last press, so a change in Settings mid-press can't
+    /// strand the take.
+    mode: ShortcutMode,
 }
 
 impl ChordLatch {
-    pub(crate) fn press(&mut self, now: Instant, recording: bool) -> ChordAction {
+    pub(crate) fn press(
+        &mut self,
+        now: Instant,
+        recording: bool,
+        mode: ShortcutMode,
+    ) -> ChordAction {
+        let tapped = self.tapped_at.take();
+        // A Hold or double-tap tap whose take is still waiting for this press,
+        // even if the mode changed since.
+        let waiting = self.mode == ShortcutMode::HoldOrDoubleTap
+            && recording
+            && tapped.is_some_and(|at| now.duration_since(at) < STALE_TAP);
+        self.mode = mode;
         if std::mem::take(&mut self.latched) && recording {
             return ChordAction::Stop;
         }
-        self.pressed_at = Some(now);
-        ChordAction::Start
+        let second_tap = tapped.is_some_and(|at| now.duration_since(at) < DOUBLE_TAP);
+        match mode {
+            // The first tap's take is still waiting for this press.
+            _ if waiting => {
+                if second_tap && mode == ShortcutMode::HoldOrDoubleTap {
+                    self.latched = true;
+                } else {
+                    // Too late for a double-tap, or the mode changed: carry on
+                    // as a hold, so the release ends the take.
+                    self.pressed_at = Some(now);
+                    if mode == ShortcutMode::DoubleTapOnly {
+                        self.mode = ShortcutMode::Hold;
+                    }
+                }
+                ChordAction::Nothing
+            }
+            ShortcutMode::DoubleTapOnly if second_tap && !recording => {
+                self.latched = true;
+                ChordAction::Start
+            }
+            ShortcutMode::DoubleTapOnly => {
+                self.pressed_at = Some(now);
+                ChordAction::Nothing
+            }
+            _ => {
+                self.pressed_at = Some(now);
+                ChordAction::Start
+            }
+        }
     }
 
-    pub(crate) fn release(&mut self, now: Instant, tap_to_toggle: bool) -> ChordAction {
-        match self.pressed_at.take() {
-            None => ChordAction::Nothing,
-            Some(at) if tap_to_toggle && now.duration_since(at) < TAP => {
+    pub(crate) fn release(&mut self, now: Instant) -> ChordAction {
+        let Some(at) = self.pressed_at.take() else {
+            return ChordAction::Nothing;
+        };
+        let tap = now.duration_since(at) < TAP;
+        match self.mode {
+            ShortcutMode::Tap if tap => {
                 self.latched = true;
                 ChordAction::Nothing
             }
-            Some(_) => ChordAction::Stop,
+            ShortcutMode::HoldOrDoubleTap if tap => {
+                self.tapped_at = Some(now);
+                ChordAction::StopLater
+            }
+            ShortcutMode::DoubleTapOnly => {
+                self.tapped_at = tap.then_some(now);
+                ChordAction::Nothing
+            }
+            _ => ChordAction::Stop,
         }
+    }
+}
+
+/// Stops take `id` after [`DOUBLE_TAP`] unless the chord is pressed first.
+pub(crate) fn stop_unless_tapped_again(shared: &Arc<Shared>, id: u64, presses: &Presses) {
+    let seen = *lock(presses);
+    let stop = {
+        let (shared, presses) = (shared.clone(), presses.clone());
+        move |wait| {
+            thread::sleep(wait);
+            let count = lock(&presses);
+            if *count == seen
+                && let Err(error) = shared.stop_recording_if_id(id)
+            {
+                shared.set_error(format!("stop push-to-talk: {error:#}"));
+            }
+            drop(count);
+        }
+    };
+    let spawned = thread::Builder::new()
+        .name("mumbl-double-tap".into())
+        .spawn({
+            let stop = stop.clone();
+            move || stop(DOUBLE_TAP)
+        });
+    if spawned.is_err() {
+        // Never leave a single tap recording: treat it as a short hold.
+        stop(Duration::ZERO);
     }
 }
 
@@ -57,10 +150,10 @@ pub(crate) fn is_recording(shared: &Shared) -> bool {
     lock(&shared.machine).phase() == SessionPhase::Recording
 }
 
-/// Escape cancels a recording only when tap-to-toggle is on, since that is
-/// when hands are off the chord.
+/// Escape cancels a recording only in a hands-free shortcut mode, since that
+/// is when hands are off the chord.
 pub(crate) fn cancel_on_escape(shared: &Shared) {
-    if lock(&shared.config).tap_to_toggle && is_recording(shared) {
+    if lock(&shared.config).shortcut_mode().hands_free() && is_recording(shared) {
         *lock(&shared.escape_cancelled_at) = Some(Instant::now());
         shared.cancel();
     }
@@ -261,6 +354,8 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
 
     let mut held = false;
     let mut latch = ChordLatch::default();
+    let presses = Presses::default();
+    let mut started = None;
     loop {
         let event = connection
             .wait_for_event()
@@ -272,20 +367,35 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
                 let down = chord_down()?;
                 let action = if down && !held {
                     held = true;
-                    latch.press(Instant::now(), is_recording(&shared))
+                    let mode = lock(&shared.config).shortcut_mode();
+                    let mut count = lock(&presses);
+                    *count += 1;
+                    latch.press(Instant::now(), is_recording(&shared), mode)
                 } else if !down && held {
                     held = false;
-                    latch.release(Instant::now(), lock(&shared.config).tap_to_toggle)
+                    latch.release(Instant::now())
                 } else {
                     ChordAction::Nothing
                 };
                 match action {
-                    ChordAction::Start => {
-                        if let Err(error) = shared.start_recording() {
-                            shared.set_error(format!("start push-to-talk: {error:#}"));
+                    ChordAction::Start => match shared.start_recording_with_id() {
+                        Ok(id) => started = Some(id),
+                        // Keep the last id: a late delayed stop's take still ends on release.
+                        Err(error) => shared.set_error(format!("start push-to-talk: {error:#}")),
+                    },
+                    // Only the take the chord started, as on Wayland.
+                    ChordAction::Stop => {
+                        if let Some(id) = started.take()
+                            && let Err(error) = shared.stop_recording_if_id(id)
+                        {
+                            shared.set_error(format!("stop push-to-talk: {error:#}"));
                         }
                     }
-                    ChordAction::Stop => stop_if_recording("push-to-talk"),
+                    ChordAction::StopLater => {
+                        if let Some(id) = started {
+                            stop_unless_tapped_again(&shared, id, &presses);
+                        }
+                    }
                     ChordAction::Nothing => {}
                 }
             }
@@ -350,27 +460,144 @@ mod tests {
 
     #[test]
     fn chord_latch_holds_taps_and_toggles() {
+        use ShortcutMode::{Hold, Tap};
         let start = Instant::now();
         let ms = |n| start + Duration::from_millis(n);
 
         // Hold: a long press stops on release, whatever the setting.
         let mut latch = ChordLatch::default();
-        assert_eq!(latch.press(ms(0), false), ChordAction::Start);
-        assert_eq!(latch.release(ms(800), true), ChordAction::Stop);
+        assert_eq!(latch.press(ms(0), false, Tap), ChordAction::Start);
+        assert_eq!(latch.release(ms(800)), ChordAction::Stop);
 
         // Setting off: a tap still stops on release.
-        assert_eq!(latch.press(ms(1000), false), ChordAction::Start);
-        assert_eq!(latch.release(ms(1100), false), ChordAction::Stop);
+        assert_eq!(latch.press(ms(1000), false, Hold), ChordAction::Start);
+        assert_eq!(latch.release(ms(1100)), ChordAction::Stop);
 
         // Tap: keep recording; the next press stops and its release is ignored.
-        assert_eq!(latch.press(ms(2000), false), ChordAction::Start);
-        assert_eq!(latch.release(ms(2100), true), ChordAction::Nothing);
-        assert_eq!(latch.press(ms(5000), true), ChordAction::Stop);
-        assert_eq!(latch.release(ms(5050), true), ChordAction::Nothing);
+        assert_eq!(latch.press(ms(2000), false, Tap), ChordAction::Start);
+        assert_eq!(latch.release(ms(2100)), ChordAction::Nothing);
+        assert_eq!(latch.press(ms(5000), true, Tap), ChordAction::Stop);
+        assert_eq!(latch.release(ms(5050)), ChordAction::Nothing);
 
         // A latched take that ended elsewhere (Escape, cap): the press starts anew.
-        assert_eq!(latch.press(ms(6000), false), ChordAction::Start);
-        assert_eq!(latch.release(ms(6100), true), ChordAction::Nothing);
-        assert_eq!(latch.press(ms(9000), false), ChordAction::Start);
+        assert_eq!(latch.press(ms(6000), false, Tap), ChordAction::Start);
+        assert_eq!(latch.release(ms(6100)), ChordAction::Nothing);
+        assert_eq!(latch.press(ms(9000), false, Tap), ChordAction::Start);
+    }
+
+    #[test]
+    fn chord_latch_double_tap_locks_a_hold() {
+        use ShortcutMode::HoldOrDoubleTap as Mode;
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        let mut latch = ChordLatch::default();
+
+        // A hold still stops on release.
+        assert_eq!(latch.press(ms(0), false, Mode), ChordAction::Start);
+        assert_eq!(latch.release(ms(800)), ChordAction::Stop);
+
+        // Double-tap: one take that keeps recording until the next press.
+        assert_eq!(latch.press(ms(1000), false, Mode), ChordAction::Start);
+        assert_eq!(latch.release(ms(1100)), ChordAction::StopLater);
+        assert_eq!(latch.press(ms(1300), true, Mode), ChordAction::Nothing);
+        assert_eq!(latch.release(ms(1350)), ChordAction::Nothing);
+        assert_eq!(latch.press(ms(9000), true, Mode), ChordAction::Stop);
+        assert_eq!(latch.release(ms(9050)), ChordAction::Nothing);
+
+        // A single tap's take stops after the window; the next press starts anew.
+        assert_eq!(latch.press(ms(10_000), false, Mode), ChordAction::Start);
+        assert_eq!(latch.release(ms(10_100)), ChordAction::StopLater);
+        assert_eq!(latch.press(ms(12_000), false, Mode), ChordAction::Start);
+        assert_eq!(latch.release(ms(13_000)), ChordAction::Stop);
+
+        // A press just after the window, before the delayed stop landed,
+        // continues that take as a hold.
+        assert_eq!(latch.press(ms(14_000), false, Mode), ChordAction::Start);
+        assert_eq!(latch.release(ms(14_100)), ChordAction::StopLater);
+        assert_eq!(latch.press(ms(14_520), true, Mode), ChordAction::Nothing);
+        assert_eq!(latch.release(ms(16_000)), ChordAction::Stop);
+    }
+
+    #[test]
+    fn chord_latch_double_tap_only_ignores_holds_and_single_taps() {
+        use ShortcutMode::DoubleTapOnly as Mode;
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        let mut latch = ChordLatch::default();
+
+        // Holds and lone taps do nothing.
+        assert_eq!(latch.press(ms(0), false, Mode), ChordAction::Nothing);
+        assert_eq!(latch.release(ms(800)), ChordAction::Nothing);
+        assert_eq!(latch.press(ms(900), false, Mode), ChordAction::Nothing);
+        assert_eq!(latch.release(ms(1000)), ChordAction::Nothing);
+        assert_eq!(latch.press(ms(2000), false, Mode), ChordAction::Nothing);
+
+        // Double-tap starts; one press finishes.
+        assert_eq!(latch.release(ms(2100)), ChordAction::Nothing);
+        assert_eq!(latch.press(ms(2300), false, Mode), ChordAction::Start);
+        assert_eq!(latch.release(ms(2350)), ChordAction::Nothing);
+        assert_eq!(latch.press(ms(8000), true, Mode), ChordAction::Stop);
+        assert_eq!(latch.release(ms(8050)), ChordAction::Nothing);
+
+        // A long first press is not the first tap of a double-tap.
+        assert_eq!(latch.press(ms(9000), false, Mode), ChordAction::Nothing);
+        assert_eq!(latch.release(ms(9500)), ChordAction::Nothing);
+        assert_eq!(latch.press(ms(9600), false, Mode), ChordAction::Nothing);
+    }
+
+    #[test]
+    fn a_release_uses_the_mode_of_its_press() {
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        // Switching to Double-tap during a hold still ends the hold.
+        let mut latch = ChordLatch::default();
+        assert_eq!(
+            latch.press(ms(0), false, ShortcutMode::Hold),
+            ChordAction::Start
+        );
+        assert_eq!(latch.release(ms(900)), ChordAction::Stop);
+        // A press long after a lone tap is not part of that tap's take.
+        let mode = ShortcutMode::HoldOrDoubleTap;
+        assert_eq!(latch.press(ms(1000), false, mode), ChordAction::Start);
+        assert_eq!(latch.release(ms(1100)), ChordAction::StopLater);
+        assert_eq!(latch.press(ms(5000), true, mode), ChordAction::Start);
+        assert_eq!(latch.release(ms(5900)), ChordAction::Stop);
+
+        // Switching to Hold inside the window: the press holds the tapped
+        // take, and its release ends it.
+        assert_eq!(latch.press(ms(6000), false, mode), ChordAction::Start);
+        assert_eq!(latch.release(ms(6100)), ChordAction::StopLater);
+        let hold = ShortcutMode::Hold;
+        assert_eq!(latch.press(ms(6200), true, hold), ChordAction::Nothing);
+        assert_eq!(latch.release(ms(7000)), ChordAction::Stop);
+        // The same with a switch to Double-tap, where a press alone does nothing.
+        assert_eq!(latch.press(ms(8000), false, mode), ChordAction::Start);
+        assert_eq!(latch.release(ms(8100)), ChordAction::StopLater);
+        let double = ShortcutMode::DoubleTapOnly;
+        assert_eq!(latch.press(ms(8200), true, double), ChordAction::Nothing);
+        assert_eq!(latch.release(ms(8250)), ChordAction::Stop);
+    }
+
+    #[test]
+    fn the_delayed_stop_skips_a_take_pressed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Arc::new(Shared::from_files(
+            dir.path().join("config.json"),
+            dir.path().join("history.jsonl"),
+            None,
+        ));
+        let id = lock(&shared.machine).start().unwrap();
+        let presses = Presses::default();
+        stop_unless_tapped_again(&shared, id, &presses);
+        *lock(&presses) += 1;
+        thread::sleep(DOUBLE_TAP + Duration::from_millis(200));
+        assert!(lock(&shared.error).is_none());
+        assert!(is_recording(&shared));
+
+        // Without a press it stops the take. This one has no recorder, so
+        // the attempt shows up as an error.
+        stop_unless_tapped_again(&shared, id, &presses);
+        thread::sleep(DOUBLE_TAP + Duration::from_millis(200));
+        assert!(lock(&shared.error).is_some());
     }
 }
