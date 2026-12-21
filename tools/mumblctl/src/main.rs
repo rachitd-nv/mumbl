@@ -10,8 +10,15 @@ use std::{
     time::Duration,
 };
 
+mod transcribe;
+
 fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().collect();
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    // Commands take UTF-8 text; only `transcribe` reads a file name as is.
+    let args: Vec<String> = raw_args
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
     match args.get(1).map(String::as_str) {
         Some("doctor") => {
             let report = mumbl_platform::doctor();
@@ -50,10 +57,16 @@ fn main() -> Result<()> {
         Some("transform") => send(ControlCommand::TransformSelection)?,
         Some("transform-field") => send(ControlCommand::TransformField)?,
         Some("vocabulary") => send(vocabulary_command(&args[2..])?)?,
+        Some("transcribe") => {
+            let code = transcribe::run(&transcribe::parse(&raw_args[2..])?)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
         Some("model") => send(model_command(&args[2..])?)?,
         _ => {
             println!(
-                "mumblctl <doctor [--json]|install-model [NAME|parakeet|silero-vad]|bind-gnome|test-insert TEXT|toggle [--raw]|start [--raw]|stop|cancel|show|setup|status|copy-last|paste-last|transform|transform-field|vocabulary list|vocabulary add TERM [--sounds-like A,B]|vocabulary remove TERM|vocabulary export|vocabulary import FILE.csv|model list [--json]|model use NAME|model remove NAME>"
+                "mumblctl <doctor [--json]|install-model [NAME|parakeet|silero-vad]|bind-gnome|test-insert TEXT|toggle [--raw]|start [--raw]|stop|cancel|show|setup|status|copy-last|paste-last|transform|transform-field|vocabulary list|vocabulary add TERM [--sounds-like A,B]|vocabulary remove TERM|vocabulary export|vocabulary import FILE.csv|model list [--json]|model use NAME|model remove NAME|transcribe FILE [--model NAME] [--language CODE] [--json]>"
             );
         }
     }
