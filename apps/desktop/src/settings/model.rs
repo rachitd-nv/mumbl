@@ -1,6 +1,8 @@
 use super::*;
 use egui::{Align, Layout, Rect, RichText, Sense, Stroke, Ui, UiBuilder, vec2};
-use mumbl_asr::{MODEL_PROFILES, ModelProfile, PARAKEET_MODEL, WHISPER_TURBO_Q5, english_only};
+use mumbl_asr::{
+    MODEL_PROFILES, ModelProfile, PARAKEET_MODEL, WHISPER_TURBO_Q5, english_only, is_parakeet,
+};
 
 // Keep three columns at every window size. For a specific non-English
 // language, lead with Whisper Turbo Q5 and include multilingual Turbo.
@@ -12,6 +14,8 @@ fn featured(profile: &ModelProfile, english: bool) -> bool {
     match profile.name {
         PARAKEET_MODEL => english,
         "large-v3-turbo" => !english,
+        // Keep the three Whisper columns for any language; these cover 25.
+        name if is_parakeet(name) => false,
         _ => profile.multilingual,
     }
 }
@@ -22,8 +26,22 @@ pub(super) fn selection_is_featured(config: &UserConfig) -> bool {
         .any(|p| p.name == config.model && featured(p, for_english(config)))
 }
 
+/// The language a model always uses, shown in place of the picker.
+fn fixed_language(model: &str) -> Option<&'static str> {
+    if english_only(model) {
+        Some("English")
+    } else if is_parakeet(model) {
+        // Multilingual Parakeet detects the language and ignores a hint.
+        Some("Detected automatically")
+    } else {
+        None
+    }
+}
+
 fn languages(profile: &ModelProfile) -> &'static str {
-    if profile.multilingual {
+    if is_parakeet(profile.name) && profile.multilingual {
+        "25 European languages"
+    } else if profile.multilingual {
         "Multilingual"
     } else {
         "English only"
@@ -141,7 +159,7 @@ impl MumblApp {
                     .corner_radius(6)
                     .inner_margin(egui::Margin::symmetric(4, 0))
                     .show(ui, |ui| {
-                        self.language_picker(ui, english_only(model), "Any language")
+                        self.language_picker(ui, fixed_language(model), "Any language")
                     });
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -469,11 +487,11 @@ impl MumblApp {
     }
 
     pub(super) fn language_row(&self, ui: &mut egui::Ui) {
-        let english = english_only(&lock(&self.shared.config).model);
-        let description = if english {
-            "For other languages, choose Whisper Turbo Q5."
-        } else {
-            ""
+        let fixed = fixed_language(&lock(&self.shared.config).model);
+        let description = match fixed {
+            Some("English") => "For other languages, choose Whisper Turbo Q5.",
+            Some(_) => "Parakeet detects one of 25 European languages.",
+            None => "",
         };
         row(
             ui,
@@ -482,25 +500,20 @@ impl MumblApp {
             description,
             136.,
             |ui| {
-                self.language_picker(ui, english, "Automatic");
+                self.language_picker(ui, fixed, "Automatic");
             },
         );
     }
 
-    fn language_picker(&self, ui: &mut Ui, english: bool, automatic: &str) {
+    fn language_picker(&self, ui: &mut Ui, fixed: Option<&str>, automatic: &str) {
         let mut language = lock(&self.shared.config).language.clone();
         let before = language.clone();
-        ui.add_enabled_ui(!english, |ui| {
+        ui.add_enabled_ui(fixed.is_none(), |ui| {
             let selected = language
                 .as_deref()
                 .and_then(|code| mumbl_asr::LANGUAGES.iter().find(|(c, _)| *c == code))
                 .map_or(automatic, |(_, name)| *name);
-            let response = value_button(
-                ui,
-                "Language",
-                if english { "English" } else { selected },
-                Icon::Down,
-            );
+            let response = value_button(ui, "Language", fixed.unwrap_or(selected), Icon::Down);
             dictation::picker(
                 &response,
                 214.,

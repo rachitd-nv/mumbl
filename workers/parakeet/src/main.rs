@@ -59,7 +59,7 @@ fn main() -> Result<()> {
 }
 
 fn run_options(request: &WorkerRequest) -> RunOptions {
-    // Unified English can bias the decoder toward terms. It has no free-form
+    // Parakeet models can bias the decoder toward terms. They have no free-form
     // prompt slot for screen text or the transcript of an earlier chunk.
     RunOptions {
         timestamps: TimestampKind::None,
@@ -136,7 +136,7 @@ fn transcribe(
         }
         result => result,
     }
-    .context("transcribe English speech")?;
+    .context("transcribe speech")?;
     Ok(output.text.trim().to_owned())
 }
 
@@ -165,5 +165,61 @@ mod tests {
         assert_eq!(options.language, None);
         assert_eq!(options.prompt, None);
         assert_eq!(options.prefix, None);
+    }
+
+    /// espeak speech, resampled from its 22.05 kHz WAV to the worker's 16 kHz s16le.
+    fn spoken(dir: &std::path::Path, voice: &str, text: &str) -> std::path::PathBuf {
+        let wav = std::process::Command::new("espeak")
+            .args(["-v", voice, "--stdout", text])
+            .output()
+            .expect("install espeak")
+            .stdout;
+        let samples: Vec<&[u8]> = wav[44..].chunks_exact(2).collect();
+        let raw: Vec<u8> = (0..samples.len() * 16_000 / 22_050)
+            .flat_map(|i| samples[i * 22_050 / 16_000].to_vec())
+            .collect();
+        let path = dir.join(format!("{voice}.raw"));
+        std::fs::write(&path, raw).unwrap();
+        path
+    }
+
+    #[test]
+    #[ignore = "requires installed parakeet-tdt-0.6b-v3 and parakeet-ultra models and espeak"]
+    fn multilingual_models_detect_the_language_and_accept_a_vocabulary() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            mumbl_asr::PARAKEET_V3_MODEL,
+            mumbl_asr::PARAKEET_ULTRA_MODEL,
+        ] {
+            let model = Model::load(mumbl_asr::model_path(name)).expect("install the model");
+            assert!(model.supports(transcribe_cpp::Feature::Vocabulary));
+            let mut session = model.session().unwrap();
+            for (voice, text, word) in [
+                (
+                    "en",
+                    "Please send the report to the team tomorrow morning.",
+                    "report",
+                ),
+                (
+                    "de",
+                    "Guten Morgen, ich schreibe heute eine Nachricht.",
+                    "Nachricht",
+                ),
+                (
+                    "es",
+                    "Hola, quiero escribir un mensaje a mi hermana.",
+                    "hermana",
+                ),
+            ] {
+                let mut request =
+                    WorkerRequest::whole_file(1, spoken(dir.path(), voice, text), None);
+                request.vocabulary = vec!["Mumbl".into()];
+                // Without the fallback that drops a rejected vocabulary.
+                let samples = worker::read_audio(&request).unwrap();
+                assert!(session.run(&samples, &run_options(&request)).is_ok());
+                let text = transcribe(&mut session, None, &request).unwrap();
+                assert!(text.contains(word), "{name} {voice}: {text}");
+            }
+        }
     }
 }

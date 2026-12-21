@@ -12,3 +12,6 @@ transcribe-cpp = { version = "=0.6.0", default-features = false }
 [features]
 cuda = ["transcribe-cpp/cuda"]
 vulkan = ["transcribe-cpp/vulkan"]
+
+[dev-dependencies]
+tempfile.workspace = true

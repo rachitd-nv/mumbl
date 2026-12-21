@@ -536,7 +536,7 @@ fn assert_recommended(out: &egui::FullOutput, model: &str) {
 fn model_comparison_features_parakeet_and_keeps_every_whisper_choice() {
     let mut app = fixture(SettingsPage::AllModels, "Studio");
     let (ctx, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
-    let more = label(&out, "5 more models");
+    let more = label(&out, "7 more models");
     let profiles = mumbl_asr::MODEL_PROFILES;
     let featured = ["Parakeet Unified", "Whisper Turbo Q5", "Whisper Large v3"];
     assert_recommended(&out, "Parakeet Unified");
@@ -561,7 +561,7 @@ fn model_comparison_features_parakeet_and_keeps_every_whisper_choice() {
     }
     assert!(!labels(&expanded).any(|(s, _)| s == "Whisper Large v3"));
     let closed = key(&mut app, &ctx, egui::Key::Escape);
-    let more = label(&closed, "5 more models").center();
+    let more = label(&closed, "7 more models").center();
     let focus = ctx.memory(|m| m.focused()).unwrap();
     assert!(ctx.read_response(focus).unwrap().rect.contains(more));
     assert_eq!(app.settings_page, SettingsPage::AllModels);
@@ -594,12 +594,27 @@ fn model_chooser_respects_language_and_surfaces_parakeet_repairs() {
     label(&out, "English");
     assert_recommended(&out, "Parakeet Unified");
     assert!(label(&out, "In use").right() < label(&out, "Whisper Turbo Q5").left());
-    assert!(label(&out, "5 more models").bottom() < MIN[1] as f32);
+    assert!(label(&out, "7 more models").bottom() < MIN[1] as f32);
     assert_eq!(lock(&app.shared.config).language.as_deref(), Some("fr"));
     app.shared.model_load_failed.store(true, Ordering::SeqCst);
     let (_, out) = frame(&mut app, MIN, SessionPhase::Idle);
     label(&out, "Verify / repair");
     assert!(!labels(&out).any(|(s, _)| s == "In use"));
+}
+
+#[test]
+fn multilingual_parakeet_shows_detected_language_and_keeps_the_saved_one() {
+    let mut app = fixture(SettingsPage::Dictation, "Studio");
+    {
+        let mut config = lock(&app.shared.config);
+        config.model = mumbl_asr::PARAKEET_V3_MODEL.into();
+        config.language = Some("ja".into());
+    }
+    let (_, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
+    label(&out, "Detected automatically");
+    label(&out, "Parakeet detects one of 25 European languages.");
+    assert!(!labels(&out).any(|(s, _)| s == "Japanese"));
+    assert_eq!(lock(&app.shared.config).language.as_deref(), Some("ja"));
 }
 
 #[test]
@@ -674,7 +689,7 @@ fn model_chooser_surfaces_english_selection_and_repair_at_minimum_size() {
         .insert("tiny.en".into(), Some(75_000_000));
     let (_, out) = frame(&mut app, MIN, SessionPhase::Idle);
     label(&out, "Whisper Tiny in use");
-    assert!(label(&out, "5 more models").bottom() < MIN[1] as f32);
+    assert!(label(&out, "7 more models").bottom() < MIN[1] as f32);
     app.shared.model_load_failed.store(true, Ordering::SeqCst);
     let (_, out) = frame(&mut app, MIN, SessionPhase::Idle);
     label(&out, "Repair Whisper Tiny");
@@ -716,7 +731,12 @@ fn model_error_is_reachable_after_scrolling_more_models() {
     for _ in 0..8 {
         update(vec![]);
     }
-    assert!(label(&update(vec![]), &error).top() < start - 30.);
+    // Seven rows scroll the error out of view entirely.
+    assert!(
+        labels(&update(vec![]))
+            .find(|(s, _)| *s == error)
+            .is_none_or(|(_, r)| r.top() < start - 30.)
+    );
     for pressed in [true, false] {
         update(pointer(reveal, pressed));
     }

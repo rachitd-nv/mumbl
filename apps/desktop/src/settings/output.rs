@@ -324,10 +324,7 @@ impl MumblApp {
             }
             let (mut context, parakeet) = {
                 let config = lock(&self.shared.config);
-                (
-                    config.screen_context,
-                    config.model == mumbl_asr::PARAKEET_MODEL,
-                )
+                (config.screen_context, mumbl_asr::is_parakeet(&config.model))
             };
             if parakeet {
                 ui.add_enabled_ui(false, |ui| {

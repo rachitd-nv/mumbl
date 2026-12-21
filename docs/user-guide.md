@@ -26,7 +26,7 @@ New profiles start with Parakeet Unified English. Upgrading preserves your saved
 | Whisper Turbo | 1.6 GB | Shorter waits on a GPU | `large-v3-turbo` |
 | Whisper Large v3 | 3.1 GB | Accuracy when a longer wait is acceptable | `large-v3` |
 
-Open **5 more models** for the other option and the English-only Whisper models Tiny (`tiny.en`, 75 MB), Base (`base.en`, 142 MB), Small (`small.en`, 466 MB) and Medium (`medium.en`, 1.5 GB). English-only models preserve your language preference for the next time you use a multilingual model.
+Open **7 more models** for the other option, the multilingual Parakeet models below, and the English-only Whisper models Tiny (`tiny.en`, 75 MB), Base (`base.en`, 142 MB), Small (`small.en`, 466 MB) and Medium (`medium.en`, 1.5 GB). English-only models preserve your language preference for the next time you use a multilingual model.
 
 **Download** installs and selects a model. **Use** switches to an installed model. Open **…** beside an installed model to verify or repair it. Repairing another model also selects it. To remove a model, first switch to another one. The command `mumblctl install-model NAME` installs a verified copy without changing your selection.
 
@@ -46,6 +46,10 @@ mumblctl model remove large-v3
 If you already use Whisper, choose **Download** or **Use** under Parakeet Unified to switch. Mumbl checks the [731 MB Q8_0 conversion](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf) of [NVIDIA Parakeet Unified English](https://huggingface.co/nvidia/parakeet-unified-en-0.6b) against its pinned SHA-256 checksum. Recognition runs locally with [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp).
 
 Parakeet uses your vocabulary and the same **Transcribe while recording** setting as Whisper. Mumbl recognises completed phrases at pauses and delivers the text when you stop. Turn this setting off to process the entire recording at once. Parakeet skips screen context. Your saved preference applies again with Whisper.
+
+### Parakeet v3 and Parakeet Ultra
+
+Under **More models**, **Parakeet v3** (`parakeet-tdt-0.6b-v3`, 740 MB) and **Parakeet Ultra** (`parakeet-ultra`, 740 MB) bring Parakeet's speed to 25 European languages: Bulgarian, Croatian, Czech, Danish, Dutch, English, Estonian, Finnish, French, German, Greek, Hungarian, Italian, Latvian, Lithuanian, Maltese, Polish, Portuguese, Romanian, Russian, Slovak, Slovenian, Spanish, Swedish and Ukrainian. Parakeet Ultra is [Moondream's retrained Parakeet v3](https://huggingface.co/handy-computer/parakeet-ultra-gguf) with fewer errors. Both detect the spoken language on their own, so Settings shows **Language** as detected automatically while one of them is in use, and keeps your saved choice for Whisper, and they can't transcribe languages outside this list, such as Chinese or Japanese. Like Parakeet Unified, they use your vocabulary, skip screen context, and are checked against pinned SHA-256 checksums. To install one from a terminal, run `mumblctl install-model parakeet-tdt-0.6b-v3` or `mumblctl install-model parakeet-ultra`.
 
 ### Which build am I running?
 
