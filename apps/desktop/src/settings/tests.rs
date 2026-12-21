@@ -323,6 +323,13 @@ fn render_settings() {
                 };
                 app.settings_cache.last_copy = Some((target, Instant::now()));
                 capture(&mut app, "Copied", size, SessionPhase::Idle);
+                app.history_query.clear();
+                {
+                    let mut config = lock(&app.shared.config);
+                    config.keep_history = true;
+                    config.history_keep_for = mumbl_core::HistoryKeepFor::Week;
+                }
+                capture(&mut app, "History kept", size, SessionPhase::Idle);
             }
             if page == SettingsPage::Dictation && size == MIN {
                 let mode = mumbl_core::ShortcutMode::DoubleTapOnly;
@@ -1354,6 +1361,7 @@ fn history_diff_expands_side_by_side_and_copy_rewritten_never_mutates_history() 
     app.history_rewrite_job = Some(crate::transforms::HistoryRewriteJob {
         at: entry.at,
         epoch: stale_epoch,
+        clear_epoch: app.shared.history_clear_epoch.load(Ordering::SeqCst),
         receiver: rx,
         cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
@@ -1362,6 +1370,26 @@ fn history_diff_expands_side_by_side_and_copy_rewritten_never_mutates_history() 
     app.poll_history_rewrite(&ctx);
     assert!(app.history_rewrite_job.is_none());
     assert!(app.settings_cache.pending_copy.is_none());
+    assert!(app.settings_cache.last_copy.is_none());
+
+    // So is one whose transcript was deleted or expired while it ran.
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.history_rewrite_job = Some(crate::transforms::HistoryRewriteJob {
+        at: entry.at,
+        epoch: app.settings_cache.history_epoch,
+        clear_epoch: app.shared.history_clear_epoch.load(Ordering::SeqCst),
+        receiver: rx,
+        cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+    app.shared
+        .history_clear_epoch
+        .fetch_add(1, Ordering::SeqCst);
+    tx.send(Ok("expired secret".into())).unwrap();
+    app.poll_history_rewrite(&ctx);
+    for _ in 0..50 {
+        app.poll_copy(&ctx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert!(app.settings_cache.last_copy.is_none());
 }
 

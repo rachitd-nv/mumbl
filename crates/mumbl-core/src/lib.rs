@@ -306,6 +306,9 @@ pub struct UserConfig {
     /// Opt in to saving transcript history so it survives restarts.
     #[serde(default)]
     pub keep_history: bool,
+    /// How long saved transcripts are kept when `keep_history` is on.
+    #[serde(default)]
+    pub history_keep_for: HistoryKeepFor,
     #[serde(default)]
     pub text_cleanup: TextCleanupOptions,
     /// Set after the first successful dictation; Settings then collapses the
@@ -381,6 +384,41 @@ impl SoundTheme {
             Self::Classic => "Classic",
             Self::Soft => "Soft",
             Self::Click => "Click",
+        }
+    }
+}
+
+/// How long History keeps a saved transcript.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryKeepFor {
+    Day,
+    Week,
+    Month,
+    #[default]
+    Forever,
+}
+
+impl HistoryKeepFor {
+    pub const ALL: [Self; 4] = [Self::Day, Self::Week, Self::Month, Self::Forever];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Day => "1 day",
+            Self::Week => "1 week",
+            Self::Month => "30 days",
+            Self::Forever => "Forever",
+        }
+    }
+
+    /// Oldest age in milliseconds a transcript may reach, or `None` to keep it.
+    pub fn max_age_ms(self) -> Option<i64> {
+        const DAY: i64 = 24 * 60 * 60 * 1000;
+        match self {
+            Self::Day => Some(DAY),
+            Self::Week => Some(7 * DAY),
+            Self::Month => Some(30 * DAY),
+            Self::Forever => None,
         }
     }
 }
@@ -526,6 +564,7 @@ impl Default for UserConfig {
             app_profiles: Vec::new(),
             screen_context: false,
             keep_history: false,
+            history_keep_for: HistoryKeepFor::default(),
             text_cleanup: TextCleanupOptions::default(),
             has_dictated: false,
             setup_done: false,
@@ -1350,6 +1389,12 @@ mod tests {
         )
         .unwrap();
         assert!(opted_in.keep_history);
+        assert_eq!(opted_in.history_keep_for, HistoryKeepFor::Forever);
+        let week: UserConfig =
+            serde_json::from_str(r#"{"model":"base.en","history_keep_for":"week"}"#).unwrap();
+        assert_eq!(week.history_keep_for, HistoryKeepFor::Week);
+        assert_eq!(HistoryKeepFor::Week.max_age_ms(), Some(7 * 24 * 3_600_000));
+        assert_eq!(HistoryKeepFor::Forever.max_age_ms(), None);
     }
     fn entry(term: &str, sounds_like: &[&str]) -> VocabularyEntry {
         VocabularyEntry {

@@ -89,6 +89,10 @@ fn main() -> Result<()> {
             let idle = shared.clone();
             std::thread::spawn(move || {
                 loop {
+                    // Expired transcripts leave memory and disk even when nobody dictates.
+                    if let Err(error) = idle.prune_history() {
+                        idle.set_error(format!("remove old transcripts: {error:#}"));
+                    }
                     std::thread::sleep(std::time::Duration::from_secs(30));
                     idle.unload_idle_worker();
                 }
