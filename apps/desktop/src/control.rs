@@ -332,7 +332,8 @@ fn model_list(active: &str, json: bool, installed: impl Fn(&str) -> bool) -> Str
 fn settings_list(config: &mumbl_core::UserConfig, json: bool) -> String {
     fn flatten(prefix: &str, value: &serde_json::Value, lines: &mut Vec<String>) {
         match value.as_object() {
-            Some(group) => {
+            // A map keyed by user text, like `Node.js`, stays one value so every key is reachable.
+            Some(group) if !group.keys().any(|key| key.contains('.')) => {
                 for (key, value) in group {
                     let key = if prefix.is_empty() {
                         key.clone()
@@ -342,7 +343,7 @@ fn settings_list(config: &mumbl_core::UserConfig, json: bool) -> String {
                     flatten(&key, value, lines);
                 }
             }
-            None => lines.push(format!("{prefix} = {value}")),
+            _ => lines.push(format!("{prefix} = {value}")),
         }
     }
     let all = serde_json::to_value(config).unwrap_or_default();
@@ -358,6 +359,8 @@ fn settings_list(config: &mumbl_core::UserConfig, json: bool) -> String {
 fn set_setting(shared: &Arc<Shared>, key: &str, value: &str) -> Result<String> {
     match key {
         "model" => bail!("Switch models with mumblctl model use NAME."),
+        // Settings lists only real, non-monitor sources; a free-form name could record speaker output.
+        "microphone" => bail!("Pick the microphone in Settings → Dictation."),
         // Opting out clears History, so it stays a deliberate choice in Settings.
         "keep_history" => bail!("Change keep_history in Settings → History."),
         "tap_to_toggle" => {
@@ -382,6 +385,12 @@ fn set_setting(shared: &Arc<Shared>, key: &str, value: &str) -> Result<String> {
     }
     match key {
         "compute_device" => {
+            if std::env::var("MUMBL_ASR_BACKEND").is_ok() {
+                bail!("MUMBL_ASR_BACKEND overrides compute_device. Unset it first.")
+            }
+            if next.compute_device == lock(&shared.config).compute_device {
+                return Ok(format!("{key} = {}", next.setting(key).unwrap_or_default()));
+            }
             if shared.model_installing.swap(true, Ordering::SeqCst) {
                 bail!("A model change is already in progress. Try again when it finishes.")
             }
@@ -852,6 +861,17 @@ mod tests {
             list.message
         );
         assert!(list.message.contains("text_cleanup.english = true"));
+        // A dotted vocabulary term stays inside its map's one value.
+        lock(&shared.config)
+            .vocabulary_sounds_like
+            .insert("Node.js".into(), vec!["node jay ess".into()]);
+        let list = run(ControlCommand::SettingsList { json: false });
+        assert!(
+            list.message
+                .contains(r#"vocabulary_sounds_like = {"Node.js":["node jay ess"]}"#),
+            "{}",
+            list.message
+        );
         let json = run(ControlCommand::SettingsList { json: true });
         let parsed: serde_json::Value = serde_json::from_str(&json.message).unwrap();
         assert_eq!(parsed["indicator_position"], "bottom");
@@ -876,6 +896,7 @@ mod tests {
 
         for (key, value, error) in [
             ("model", "tiny.en", "mumblctl model use"),
+            ("microphone", "alsa_output.monitor", "Settings"),
             ("keep_history", "false", "Settings"),
             ("language", "xx", "Unknown language"),
             ("sound_effect_volume", "2", "from 0 to 1"),
