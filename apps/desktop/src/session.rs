@@ -377,7 +377,7 @@ impl Shared {
         }
     }
 
-    /// Mutes or lowers the speakers once take `id` has recorded for
+    /// Mutes or lowers the speakers, or pauses media, once take `id` has recorded for
     /// [`crate::playback::QUIET_AFTER`].
     fn quiet_playback(self: &Arc<Self>, id: u64, mode: mumbl_core::RecordingPlayback) {
         if mode == mumbl_core::RecordingPlayback::Unchanged {
@@ -401,8 +401,8 @@ impl Shared {
             });
     }
 
-    /// Puts back the speakers take `id` (or with `None`, any take) muted or
-    /// lowered. Call after the take has left Recording.
+    /// Puts back the speakers or media take `id` (or with `None`, any take)
+    /// muted, lowered or paused. Call after the take has left Recording.
     pub(crate) fn restore_playback(&self, id: Option<u64>) {
         crate::playback::restore_slot(&self.playback, id);
     }

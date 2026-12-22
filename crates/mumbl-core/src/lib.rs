@@ -394,16 +394,19 @@ pub enum RecordingPlayback {
     Mute,
     /// Lower to a fifth of the current volume.
     Lower,
+    /// Pause media players (MPRIS) that are playing, and resume them after.
+    Pause,
 }
 
 impl RecordingPlayback {
-    pub const ALL: [Self; 3] = [Self::Unchanged, Self::Mute, Self::Lower];
+    pub const ALL: [Self; 4] = [Self::Unchanged, Self::Mute, Self::Lower, Self::Pause];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Unchanged => "Leave as is",
             Self::Mute => "Mute",
             Self::Lower => "Lower",
+            Self::Pause => "Pause media",
         }
     }
 }
