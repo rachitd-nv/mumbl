@@ -295,7 +295,7 @@ fn dbus_send(args: &[&str]) -> Option<String> {
 }
 
 /// The `string "…"` values in `dbus-send --print-reply` output, in order.
-pub fn parse_dbus_strings(output: &str) -> Vec<String> {
+fn parse_dbus_strings(output: &str) -> Vec<String> {
     output
         .lines()
         .filter_map(|line| {
