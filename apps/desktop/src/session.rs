@@ -602,9 +602,10 @@ impl Shared {
         self.silent_take
             .store(!recorder.heard_speech(), Ordering::SeqCst);
         let pump = lock(&self.pump).take();
-        *lock(&self.live_text) = None;
         let id = lock(&self.machine).id();
         lock(&self.machine).transition(id, SessionPhase::Finalizing)?;
+        // After leaving Recording, so a late phrase cannot publish again.
+        *lock(&self.live_text) = None;
         self.set_status("Finalizing audio…");
         let shared = self.clone();
         thread::spawn(move || {
