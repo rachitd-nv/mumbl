@@ -1,6 +1,7 @@
-//! Mutes or lowers the speakers while a take records, then puts back only
-//! what Mumbl changed. Uses `pactl`, like microphone discovery; without it
-//! nothing changes.
+//! Mutes or lowers the speakers, or pauses media players, while a take
+//! records, then puts back only what Mumbl changed. Uses `pactl`, like
+//! microphone discovery, and `dbus-send` for players; without them nothing
+//! changes.
 
 use mumbl_core::RecordingPlayback;
 use mumbl_platform::SinkState;
@@ -12,18 +13,20 @@ use std::{
 /// A take must record this long first, so a quick tap never touches the speakers.
 pub(crate) const QUIET_AFTER: Duration = Duration::from_millis(300);
 
-/// The output before Mumbl changed it, and as it read right after.
+/// What Mumbl changed, so it can be undone.
 #[derive(Debug)]
-pub(crate) struct Quieted {
-    before: SinkState,
-    after: SinkState,
+pub(crate) enum Quieted {
+    /// The output before Mumbl changed it, and as it read right after.
+    Output { before: SinkState, after: SinkState },
+    /// The media players Mumbl paused.
+    Paused(Vec<String>),
 }
 
 /// The state to set, or `None` when the output is already that quiet.
 fn quieter(before: &SinkState, mode: RecordingPlayback) -> Option<SinkState> {
     let mut after = before.clone();
     match mode {
-        RecordingPlayback::Unchanged => return None,
+        RecordingPlayback::Unchanged | RecordingPlayback::Pause => return None,
         RecordingPlayback::Mute => after.muted = true,
         RecordingPlayback::Lower => after.volumes.iter_mut().for_each(|v| *v /= 5),
     }
@@ -31,6 +34,14 @@ fn quieter(before: &SinkState, mode: RecordingPlayback) -> Option<SinkState> {
 }
 
 pub(crate) fn quiet(mode: RecordingPlayback) -> Option<Quieted> {
+    if mode == RecordingPlayback::Pause {
+        let paused = pause_playing(
+            mumbl_platform::mpris_players(),
+            mumbl_platform::mpris_status,
+            |player| mumbl_platform::mpris_call(player, "Pause"),
+        );
+        return (!paused.is_empty()).then_some(Quieted::Paused(paused));
+    }
     let before = mumbl_platform::default_sink_state()?;
     let planned = quieter(&before, mode)?;
     let applied = if planned.muted != before.muted {
@@ -46,7 +57,36 @@ pub(crate) fn quiet(mode: RecordingPlayback) -> Option<Quieted> {
         &planned,
         now.as_ref().or(applied.then_some(&planned)),
     )?;
-    Some(Quieted { before, after })
+    Some(Quieted::Output { before, after })
+}
+
+/// Pauses each player that is playing and returns those it paused. A pause
+/// that timed out still counts if the player now reads as paused.
+fn pause_playing(
+    players: Vec<String>,
+    status: impl Fn(&str) -> Option<String>,
+    pause: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    players
+        .into_iter()
+        .filter(|player| status(player).as_deref() == Some("Playing"))
+        .filter(|player| pause(player) || status(player).as_deref() == Some("Paused"))
+        .collect()
+}
+
+/// Plays each player Mumbl paused that is still paused, so one the user
+/// stopped, resumed or closed during the take is left alone. Each status is
+/// read just before its play, so a player that resumed with another is skipped.
+fn resume_paused(
+    paused: &[String],
+    status: impl Fn(&str) -> Option<String>,
+    mut play: impl FnMut(&str),
+) {
+    for player in paused {
+        if status(player).as_deref() == Some("Paused") {
+            play(player);
+        }
+    }
 }
 
 /// `before` with only the part Mumbl changed taken from `now`, so a mixer
@@ -68,8 +108,11 @@ fn took_effect(
 
 /// What to put back: each part only while it still reads as Mumbl left it,
 /// so a change the user made during the take is kept.
-fn restoring(quieted: &Quieted, now: &SinkState) -> (Option<bool>, Option<Vec<u32>>) {
-    let Quieted { before, after } = quieted;
+fn restoring(
+    before: &SinkState,
+    after: &SinkState,
+    now: &SinkState,
+) -> (Option<bool>, Option<Vec<u32>>) {
     let mute = (after.muted != before.muted && now.muted == after.muted).then_some(before.muted);
     let volumes = (after.volumes != before.volumes && now.volumes == after.volumes)
         .then(|| before.volumes.clone());
@@ -93,12 +136,20 @@ pub(crate) fn restore_slot(slot: &Mutex<Option<(u64, Quieted)>>, id: Option<u64>
 }
 
 fn restore(quieted: Quieted) {
+    let (before, after) = match quieted {
+        Quieted::Output { before, after } => (before, after),
+        Quieted::Paused(players) => {
+            return resume_paused(&players, mumbl_platform::mpris_status, |player| {
+                mumbl_platform::mpris_call(player, "Play");
+            });
+        }
+    };
     // shortcut: an output unplugged mid-take is not restored and may come back
     // quiet; remember it per sink name if users hit that.
-    let Some(now) = mumbl_platform::sink_state(quieted.after.name.clone()) else {
+    let Some(now) = mumbl_platform::sink_state(after.name.clone()) else {
         return;
     };
-    let (mute, volumes) = restoring(&quieted, &now);
+    let (mute, volumes) = restoring(&before, &after, &now);
     if let Some(muted) = mute {
         mumbl_platform::set_sink_mute(&now.name, muted);
     }
@@ -113,7 +164,7 @@ mod tests {
 
     #[test]
     fn a_restore_undoes_only_its_own_take() {
-        let quieted = || Quieted {
+        let quieted = || Quieted::Output {
             before: sink(false, &[100]),
             after: sink(false, &[20]),
         };
@@ -125,6 +176,57 @@ mod tests {
         *slot.lock().unwrap() = None;
         restore_slot(&slot, None);
         assert!(slot.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn pauses_only_playing_players_and_resumes_only_those_still_paused() {
+        use std::{cell::RefCell, collections::HashMap};
+        let status: RefCell<HashMap<String, &str>> = RefCell::new(
+            [
+                ("org.mpris.MediaPlayer2.spotify", "Playing"),
+                ("org.mpris.MediaPlayer2.vlc", "Paused"),
+                ("org.mpris.MediaPlayer2.firefox", "Playing"),
+                ("org.mpris.MediaPlayer2.slow", "Playing"),
+                ("org.mpris.MediaPlayer2.stuck", "Playing"),
+            ]
+            .map(|(p, s)| (p.to_owned(), s))
+            .into(),
+        );
+        let read = |p: &str| status.borrow().get(p).map(|s| s.to_string());
+        let names = [
+            "org.mpris.MediaPlayer2.spotify",
+            "org.mpris.MediaPlayer2.vlc",
+            "org.mpris.MediaPlayer2.firefox",
+            "org.mpris.MediaPlayer2.slow",
+            "org.mpris.MediaPlayer2.stuck",
+            "org.mpris.MediaPlayer2.gone",
+        ]
+        .map(String::from)
+        .to_vec();
+        let paused = pause_playing(names, read, |p| {
+            // "slow" times out but pauses; "stuck" times out and keeps playing.
+            if p != "org.mpris.MediaPlayer2.stuck" {
+                status.borrow_mut().insert(p.to_owned(), "Paused");
+            }
+            !p.ends_with("slow") && !p.ends_with("stuck")
+        });
+        assert_eq!(
+            paused,
+            [
+                "org.mpris.MediaPlayer2.spotify",
+                "org.mpris.MediaPlayer2.firefox",
+                "org.mpris.MediaPlayer2.slow",
+            ]
+        );
+        // During the take the user resumes Firefox themselves and closes "slow".
+        status
+            .borrow_mut()
+            .insert("org.mpris.MediaPlayer2.firefox".into(), "Playing");
+        status.borrow_mut().remove("org.mpris.MediaPlayer2.slow");
+        let mut played = Vec::new();
+        resume_paused(&paused, read, |p| played.push(p.to_owned()));
+        // VLC was already paused, so Mumbl never touches it.
+        assert_eq!(played, ["org.mpris.MediaPlayer2.spotify"]);
     }
 
     fn sink(muted: bool, volumes: &[u32]) -> SinkState {
@@ -143,6 +245,7 @@ mod tests {
     fn quiets_only_what_needs_it_and_restores_only_what_is_untouched() {
         let loud = sink(false, &[65536, 32768]);
         assert_eq!(quieter(&loud, RecordingPlayback::Unchanged), None);
+        assert_eq!(quieter(&loud, RecordingPlayback::Pause), None);
         assert_eq!(
             quieter(&loud, RecordingPlayback::Mute),
             Some(sink(true, &[65536, 32768]))
@@ -158,26 +261,20 @@ mod tests {
             None
         );
 
-        let muted = Quieted {
-            before: loud.clone(),
-            after: sink(true, &[65536, 32768]),
-        };
+        let muted = (loud.clone(), sink(true, &[65536, 32768]));
         assert_eq!(
-            restoring(&muted, &sink(true, &[65536, 32768])),
+            restoring(&muted.0, &muted.1, &sink(true, &[65536, 32768])),
             (Some(false), None)
         );
         // The user unmuted during the take: leave it.
         assert_eq!(
-            restoring(&muted, &sink(false, &[65536, 32768])),
+            restoring(&muted.0, &muted.1, &sink(false, &[65536, 32768])),
             (None, None)
         );
 
-        let lowered = Quieted {
-            before: loud,
-            after: sink(false, &[13107, 6554]),
-        };
+        let lowered = (loud, sink(false, &[13107, 6554]));
         assert_eq!(
-            restoring(&lowered, &sink(false, &[13107, 6554])),
+            restoring(&lowered.0, &lowered.1, &sink(false, &[13107, 6554])),
             (None, Some(vec![65536, 32768]))
         );
         // Mute mode: a volume change made while muting is the user's, not ours.
@@ -200,11 +297,11 @@ mod tests {
 
         // The user turned it up or muted meanwhile: their volume stays.
         assert_eq!(
-            restoring(&lowered, &sink(false, &[40000, 40000])),
+            restoring(&lowered.0, &lowered.1, &sink(false, &[40000, 40000])),
             (None, None)
         );
         assert_eq!(
-            restoring(&lowered, &sink(true, &[13107, 6554])),
+            restoring(&lowered.0, &lowered.1, &sink(true, &[13107, 6554])),
             (None, Some(vec![65536, 32768]))
         );
     }
