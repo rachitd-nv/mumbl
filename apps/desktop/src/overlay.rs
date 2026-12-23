@@ -617,6 +617,9 @@ impl MumblApp {
                     eprintln!("meter loudness={loudness:.2} peak={level:.2} energy={energy:.2}");
                 }
                 self.paint_waveform(painter, rect, pill, energy, elapsed, t);
+                if let Some(text) = self.shared.live_text() {
+                    paint_live_text(painter, visual, window.width(), &text, t);
+                }
                 ui.ctx().request_repaint_after(Duration::from_millis(33));
             }
             OverlayMode::Processing => {
@@ -924,6 +927,40 @@ impl MumblApp {
             });
         }
     }
+}
+
+/// Live words in a bubble just above the recording pill, at most two wrapped
+/// lines so it fits the window; older words drop off the front.
+fn paint_live_text(
+    painter: &egui::Painter,
+    visual: egui::Rect,
+    width: f32,
+    text: &str,
+    alpha: f32,
+) {
+    let color = crate::palette::BRAND_TEXT.gamma_multiply(alpha);
+    let layout =
+        |text: String| painter.layout(text, egui::FontId::proportional(12.0), color, width - 16.0);
+    let mut galley = layout(text.to_owned());
+    if galley.rows.len() > 2 {
+        let skip: usize = galley.rows[..galley.rows.len() - 2]
+            .iter()
+            .map(|row| row.char_count_including_newline().0)
+            .sum();
+        galley = layout(text.chars().skip(skip).collect());
+    }
+    let size = galley.size() + egui::vec2(12.0, 6.0);
+    let bubble = egui::Rect::from_center_size(
+        egui::pos2(visual.center().x, visual.top() - size.y / 2.0),
+        size,
+    );
+    painter.rect_filled(
+        bubble,
+        egui::CornerRadius::same(8),
+        crate::hover::PILL.gamma_multiply(alpha),
+    );
+    MumblApp::paint_pill_border(painter, bubble, 8, alpha);
+    painter.galley(bubble.min + egui::vec2(6.0, 3.0), galley, color);
 }
 
 /// How far processing dot `index` is lifted at `time` seconds, in 0..=1.
@@ -1308,5 +1345,39 @@ mod tests {
         assert!((0..50).any(|ms| alert_shake(0.08 + ms as f32 / 100.0).abs() > 1.5));
         assert!(alert_shake(0.5).abs() < 1e-3);
         assert_eq!(alert_shake(2.0), 0.0);
+    }
+
+    #[test]
+    fn live_text_keeps_its_newest_two_lines_inside_the_window() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, OVERLAY_WINDOW_SIZE.into());
+        let visual = egui::Rect::from_center_size(
+            egui::pos2(window.center().x, window.bottom() - 27.0),
+            OverlayMode::Recording.size(),
+        );
+        let text = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen";
+        let mut shown = Vec::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                paint_live_text(ui.painter(), visual, window.width(), text, 1.0);
+            });
+            output.textures_delta.clear();
+            shown = output
+                .shapes
+                .into_iter()
+                .filter_map(|clipped| match clipped.shape {
+                    egui::Shape::Text(t) => Some((t.galley.clone(), t.pos)),
+                    _ => None,
+                })
+                .collect();
+        }
+        let (galley, pos) = &shown[0];
+        assert_eq!(galley.rows.len(), 2);
+        assert!(galley.text().ends_with("fourteen fifteen"));
+        assert!(!galley.text().starts_with("one "));
+        assert!(
+            pos.y >= window.top() && galley.rect.translate(pos.to_vec2()).bottom() < visual.top()
+        );
     }
 }

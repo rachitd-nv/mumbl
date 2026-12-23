@@ -157,6 +157,29 @@ pub(crate) struct Shared {
     pub(crate) silent_take: AtomicBool,
     /// Outcome of the latest highlighted-text transform, shown on the overlay until `until`.
     pub(crate) selection_note: Mutex<Option<SelectionNote>>,
+    /// The latest committed words of a take, by take id, for the overlay's
+    /// live text. Read through [`Shared::live_text`].
+    live_text: Mutex<Option<(u64, String)>>,
+}
+
+/// Characters of live text the overlay shows; about two lines above the pill.
+const LIVE_TEXT_CHARS: usize = 60;
+
+/// The last `max` characters of `text` on one line, starting at a whole word
+/// when the cut falls inside one.
+pub(crate) fn live_tail(text: &str, max: usize) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let skip = line.chars().count().saturating_sub(max);
+    let Some((start, _)) = line.char_indices().nth(skip).filter(|_| skip > 0) else {
+        return line;
+    };
+    let tail = &line[start..];
+    if line[..start].ends_with(' ') {
+        return tail.to_owned();
+    }
+    tail.split_once(' ')
+        .map_or(tail, |(_, rest)| rest)
+        .to_owned()
 }
 
 #[derive(Debug, Clone)]
@@ -274,6 +297,7 @@ impl Shared {
             selection_busy: AtomicBool::new(false),
             silent_take: AtomicBool::new(false),
             selection_note: Mutex::new(None),
+            live_text: Mutex::new(None),
         }
     }
     pub(crate) fn set_context(&self, ctx: egui::Context) {
@@ -296,6 +320,32 @@ impl Shared {
     pub(crate) fn set_error(&self, value: impl Into<String>) {
         *lock(&self.error) = Some(value.into());
         self.repaint();
+    }
+
+    /// Publishes take `id`'s committed words while it is still recording.
+    fn publish_live_text(&self, id: u64, pieces: &[SpokenPiece]) {
+        let text = live_tail(&mumbl_core::join_pieces(pieces), LIVE_TEXT_CHARS);
+        // Checked and written under the machine lock, so a take that stops or
+        // is replaced meanwhile never gets this take's words.
+        let machine = lock(&self.machine);
+        if machine.id() == id && machine.phase() == SessionPhase::Recording {
+            *lock(&self.live_text) = Some((id, text));
+            drop(machine);
+            self.repaint();
+        }
+    }
+
+    /// Live text for the take being recorded; never an older take's, and
+    /// nothing once recording stops.
+    pub(crate) fn live_text(&self) -> Option<String> {
+        let machine = lock(&self.machine);
+        if machine.phase() != SessionPhase::Recording {
+            return None;
+        }
+        lock(&self.live_text)
+            .as_ref()
+            .filter(|(take, text)| *take == machine.id() && !text.is_empty())
+            .map(|(_, text)| text.clone())
     }
 
     pub(crate) fn cue(&self, cue: crate::cues::Cue) {
@@ -332,6 +382,7 @@ impl Shared {
             *lock(&self.last_app) = Some(app);
         }
         *lock(&self.focus_target) = focus;
+        *lock(&self.live_text) = None;
         // Reload a model unloaded while idle during the recording, not after it.
         if self.worker.try_lock().is_ok_and(|slot| slot.is_none()) {
             self.prewarm_worker(false);
@@ -472,6 +523,9 @@ impl Shared {
                 end_ms: chunk.speech_end_ms,
                 text,
             });
+            if config.live_text && config.streaming {
+                self.publish_live_text(id, &pieces);
+            }
         }
         Ok(pieces)
     }
@@ -550,6 +604,8 @@ impl Shared {
         let pump = lock(&self.pump).take();
         let id = lock(&self.machine).id();
         lock(&self.machine).transition(id, SessionPhase::Finalizing)?;
+        // After leaving Recording, so a late phrase cannot publish again.
+        *lock(&self.live_text) = None;
         self.set_status("Finalizing audio…");
         let shared = self.clone();
         thread::spawn(move || {
@@ -892,6 +948,7 @@ impl Shared {
         // The segmenter closes its channel on cancel, so the pump winds down on
         // its own; its result is discarded.
         drop(lock(&self.pump).take());
+        *lock(&self.live_text) = None;
         // An already committed paste can finish, but none may start after
         // cancellation has returned to its caller.
         let _delivery = lock(&self.delivery_gate);
@@ -1887,6 +1944,7 @@ mod tests {
         let config = UserConfig {
             model: mumbl_asr::WHISPER_TURBO_Q5.into(),
             vocabulary: vec!["Kubernetes".into()],
+            live_text: true,
             ..UserConfig::default()
         };
         let model = mumbl_asr::model_path(&config.model);
@@ -1903,13 +1961,7 @@ mod tests {
         let shared = Arc::new(Shared::new());
         *lock(&shared.worker) =
             Some((model.clone(), WorkerClient::spawn(&worker, &model).unwrap()));
-        let id = {
-            let mut machine = lock(&shared.machine);
-            let id = machine.start().unwrap();
-            machine.transition(id, SessionPhase::Finalizing).unwrap();
-            machine.transition(id, SessionPhase::Transcribing).unwrap();
-            id
-        };
+        let id = lock(&shared.machine).start().unwrap();
         let audio = home.join("audio.raw");
         fs::write(&audio, vec![0_u8; 12_800]).unwrap();
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -1927,12 +1979,54 @@ mod tests {
         drop(sender);
         let pieces = shared.pump_chunks(id, receiver, &audio, &config).unwrap();
         assert_eq!(pieces.len(), 2);
+        // Phrases committed while recording show as live text, until it stops.
+        assert_eq!(shared.live_text().as_deref(), Some("Hello. world."));
+        {
+            let mut machine = lock(&shared.machine);
+            machine.transition(id, SessionPhase::Finalizing).unwrap();
+            machine.transition(id, SessionPhase::Transcribing).unwrap();
+        }
+        assert_eq!(shared.live_text(), None);
         let raw = mumbl_core::join_pieces(&pieces);
         assert_eq!(raw, "Hello. world.");
         let result = lock(&shared.machine)
             .finish(id, raw, &[], &config.text_cleanup)
             .unwrap();
         assert_eq!(result.cleaned, "Hello. World.");
+    }
+
+    #[test]
+    fn live_text_shows_only_the_recording_take() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = isolated_shared(dir.path().join("history.jsonl"));
+        let piece = |text: &str| SpokenPiece {
+            start_ms: 0,
+            end_ms: 100,
+            text: text.into(),
+        };
+        let first = lock(&shared.machine).start().unwrap();
+        shared.publish_live_text(first, &[piece("one"), piece("two")]);
+        assert_eq!(shared.live_text().as_deref(), Some("one two"));
+        lock(&shared.machine).cancel();
+        let second = lock(&shared.machine).start().unwrap();
+        // An old take's late phrase never shows on the new take.
+        assert_eq!(shared.live_text(), None);
+        shared.publish_live_text(first, &[piece("stale")]);
+        assert_eq!(shared.live_text(), None);
+        shared.publish_live_text(second, &[piece("fresh")]);
+        assert_eq!(shared.live_text().as_deref(), Some("fresh"));
+    }
+
+    #[test]
+    fn live_tail_keeps_whole_words_of_multibyte_text() {
+        assert_eq!(live_tail("  short\n\ntext ", 60), "short text");
+        assert_eq!(live_tail("one two three", 8), "three");
+        assert_eq!(live_tail("one two three", 9), "two three");
+        assert_eq!(live_tail("one two three", 10), "two three");
+        assert_eq!(live_tail("café crème brûlée", 8), "brûlée");
+        assert_eq!(live_tail("日本語のテキスト", 4), "テキスト");
+        assert_eq!(live_tail("abcdef", 3), "def");
+        assert_eq!(live_tail("", 4), "");
     }
 
     #[test]

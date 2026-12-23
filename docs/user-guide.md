@@ -82,6 +82,8 @@ The Settings sidebar and **Diagnostics → Copy diagnostics** show the build. `v
 5. The dash expands into a live volume waveform while recording and a small pulsing indicator while transcribing. Mumbl then copies the cleaned text and attempts automatic paste when the current desktop supports it. A recording stops by itself after 30 minutes, and what you said is still transcribed. Automatic transforms and voice prompts skip takes longer than about 1,000 words (or 1,000 characters in Chinese or Japanese) and insert them as dictated, because a local model could cut them short.
 
    To move the dash, choose **Dictation → Recording → Indicator**: **Bottom** (the default) or **Top**. Top needs an X display, which GNOME and KDE Wayland sessions provide through XWayland.
+
+   To see your words as you speak, set **Dictation → Recognition → Transcribe while recording** to **On, show words**. It is off by default. As Mumbl finishes recognising each phrase, usually after you pause, its last few words appear above the waveform. They are the raw recognition, before cleanup and phrase replacements, and they disappear when you stop. The text you get is still delivered when you stop.
 6. If insertion is unavailable, open **Settings → History** and click the copy icon beside the latest transcript. A checkmark confirms the copy.
 
 Mumbl never presses Enter. To stop a recording or cancel processing, use **Cancel** at the top of any Settings page. Changes to recording preferences apply to your next recording.

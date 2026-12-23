@@ -4,11 +4,12 @@ use egui::{Response, Ui};
 impl MumblApp {
     pub(super) fn settings_dictation(&mut self, ui: &mut Ui) {
         let hold = self.shared.push_to_talk_ready.load(Ordering::SeqCst);
-        let (mode, mut streaming, first) = {
+        let (mode, streaming, live_text, first) = {
             let config = lock(&self.shared.config);
             (
                 config.shortcut_mode(),
                 config.streaming,
+                config.live_text,
                 !config.has_dictated,
             )
         };
@@ -99,20 +100,39 @@ impl MumblApp {
             rule(ui);
             self.language_row(ui);
             rule(ui);
+            // One row for both settings: words can only show while transcribing.
+            let current = (streaming, streaming && live_text);
+            let mut next = current;
             row(
                 ui,
                 Some(Icon::Clock),
                 "Transcribe while recording",
                 "Process finished phrases as you pause.",
-                42.,
+                130.,
                 |ui| {
-                    let response = switch(ui, "Transcribe while recording", &mut streaming);
+                    let label = match current {
+                        (false, _) => "Off",
+                        (true, false) => "On",
+                        (true, true) => "On, show words",
+                    };
+                    let response =
+                        value_button(ui, "Transcribe while recording", label, Icon::Down);
                     self.focus_destination(Destination::Timing, &response);
-                    if response.changed() {
-                        self.edit_config(|c| c.streaming = streaming);
-                    }
+                    picker(
+                        &response,
+                        170.,
+                        &mut next,
+                        [
+                            ((false, false), "Off"),
+                            ((true, false), "On"),
+                            ((true, true), "On, show words"),
+                        ],
+                    );
                 },
             );
+            if next != current {
+                self.edit_config(|c| (c.streaming, c.live_text) = next);
+            }
         });
         ui.add_space(12.);
         let paste_unavailable = !self.shared.automatic_paste_allowed()

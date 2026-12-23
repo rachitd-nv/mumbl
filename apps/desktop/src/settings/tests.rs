@@ -397,6 +397,9 @@ fn render_settings() {
     }
     let mut app = fixture(SettingsPage::Dictation, "Studio microphone");
     capture(&mut app, "Recording", DEFAULT, SessionPhase::Recording);
+    lock(&app.shared.config).live_text = true;
+    capture(&mut app, "Show words", DEFAULT, SessionPhase::Idle);
+    lock(&app.shared.config).live_text = false;
     capture(&mut app, "Wide", [1834, 1016], SessionPhase::Idle);
     app.shared
         .set_error("Could not load the speech model. Open All models to repair it.");
