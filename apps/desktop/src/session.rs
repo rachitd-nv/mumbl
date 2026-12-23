@@ -324,30 +324,28 @@ impl Shared {
 
     /// Publishes take `id`'s committed words while it is still recording.
     fn publish_live_text(&self, id: u64, pieces: &[SpokenPiece]) {
-        if !self.recording(id) {
-            return;
-        }
         let text = live_tail(&mumbl_core::join_pieces(pieces), LIVE_TEXT_CHARS);
-        *lock(&self.live_text) = Some((id, text));
-        self.repaint();
+        // Checked and written under the machine lock, so a take that stops or
+        // is replaced meanwhile never gets this take's words.
+        let machine = lock(&self.machine);
+        if machine.id() == id && machine.phase() == SessionPhase::Recording {
+            *lock(&self.live_text) = Some((id, text));
+            drop(machine);
+            self.repaint();
+        }
     }
 
     /// Live text for the take being recorded; never an older take's, and
     /// nothing once recording stops.
     pub(crate) fn live_text(&self) -> Option<String> {
-        let id = lock(&self.machine).id();
-        if !self.recording(id) {
+        let machine = lock(&self.machine);
+        if machine.phase() != SessionPhase::Recording {
             return None;
         }
         lock(&self.live_text)
             .as_ref()
-            .filter(|(take, text)| *take == id && !text.is_empty())
+            .filter(|(take, text)| *take == machine.id() && !text.is_empty())
             .map(|(_, text)| text.clone())
-    }
-
-    fn recording(&self, id: u64) -> bool {
-        let machine = lock(&self.machine);
-        machine.id() == id && machine.phase() == SessionPhase::Recording
     }
 
     pub(crate) fn cue(&self, cue: crate::cues::Cue) {
@@ -2006,10 +2004,7 @@ mod tests {
             text: text.into(),
         };
         let first = lock(&shared.machine).start().unwrap();
-        // The overlay keeps reading while the pump publishes.
-        let reader = lock(&shared.config);
         shared.publish_live_text(first, &[piece("one"), piece("two")]);
-        drop(reader);
         assert_eq!(shared.live_text().as_deref(), Some("one two"));
         lock(&shared.machine).cancel();
         let second = lock(&shared.machine).start().unwrap();

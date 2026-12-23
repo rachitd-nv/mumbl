@@ -83,7 +83,7 @@ The Settings sidebar and **Diagnostics → Copy diagnostics** show the build. `v
 
    To move the dash, choose **Dictation → Recording → Indicator**: **Bottom** (the default) or **Top**. Top needs an X display, which GNOME and KDE Wayland sessions provide through XWayland.
 
-   To see your words as you speak, turn on **Dictation → Recognition → Show words while recording**. It is off by default and needs **Transcribe while recording**. Each time you pause, the last few words Mumbl heard appear above the waveform. They are the raw recognition, before cleanup and phrase replacements, and they disappear when you stop. The text you get is still delivered when you stop.
+   To see your words as you speak, turn on **Dictation → Recognition → Show words while recording**. It is off by default and needs **Transcribe while recording**. As Mumbl finishes recognising each phrase, usually after you pause, its last few words appear above the waveform. They are the raw recognition, before cleanup and phrase replacements, and they disappear when you stop. The text you get is still delivered when you stop.
 6. If insertion is unavailable, open **Settings → History** and click the copy icon beside the latest transcript. A checkmark confirms the copy.
 
 Mumbl never presses Enter. To stop a recording or cancel processing, use **Cancel** at the top of any Settings page. Changes to recording preferences apply to your next recording.
