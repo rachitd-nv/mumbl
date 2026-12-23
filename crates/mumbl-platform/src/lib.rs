@@ -245,6 +245,66 @@ pub fn set_sink_volumes(name: &str, volumes: &[u32]) -> bool {
     pactl_run(&args)
 }
 
+/// Media players on the session bus, such as `org.mpris.MediaPlayer2.spotify`.
+/// Empty without `dbus-send`.
+pub fn mpris_players() -> Vec<String> {
+    dbus_send(&[
+        "--dest=org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus.ListNames",
+    ])
+    .map(|out| parse_dbus_strings(&out))
+    .unwrap_or_default()
+    .into_iter()
+    // playerctld mirrors another player, so acting on it would act twice.
+    .filter(|name| {
+        name.starts_with("org.mpris.MediaPlayer2.") && name != "org.mpris.MediaPlayer2.playerctld"
+    })
+    .collect()
+}
+
+/// `Playing`, `Paused` or `Stopped`; `None` if the player is gone or slow.
+pub fn mpris_status(player: &str) -> Option<String> {
+    let out = dbus_send(&[
+        &format!("--dest={player}"),
+        "/org/mpris/MediaPlayer2",
+        "org.freedesktop.DBus.Properties.Get",
+        "string:org.mpris.MediaPlayer2.Player",
+        "string:PlaybackStatus",
+    ])?;
+    parse_dbus_strings(&out).into_iter().next()
+}
+
+/// Calls `Pause` or `Play` on a player; whether it answered in time.
+pub fn mpris_call(player: &str, method: &str) -> bool {
+    dbus_send(&[
+        &format!("--dest={player}"),
+        "/org/mpris/MediaPlayer2",
+        &format!("org.mpris.MediaPlayer2.Player.{method}"),
+    ])
+    .is_some()
+}
+
+fn dbus_send(args: &[&str]) -> Option<String> {
+    let mut command = Command::new("dbus-send");
+    command
+        .args(["--session", "--print-reply", "--reply-timeout=1000"])
+        .args(args);
+    // A void reply still prints its header line, so success is never empty.
+    bounded_output(command, Duration::from_secs(1), 64 * 1024, true)
+}
+
+/// The `string "…"` values in `dbus-send --print-reply` output, in order.
+fn parse_dbus_strings(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let value = line.trim().split_once("string \"")?.1;
+            Some(value.strip_suffix('"')?.to_owned())
+        })
+        .collect()
+}
+
 /// PipeWire names Bluetooth inputs `bluez_input.*`, PulseAudio `bluez_source.*`.
 pub fn is_bluetooth_source(name: &str) -> bool {
     name.starts_with("bluez_input.") || name.starts_with("bluez_source.")
@@ -1829,6 +1889,25 @@ mod tests {
         assert_eq!(parse_sink_volumes(mono), Some(vec![19661]));
         assert_eq!(parse_sink_volumes("Failure: No such entity\n"), None);
         assert_eq!(parse_sink_volumes("Volume: front-left: n/a\n"), None);
+    }
+
+    #[test]
+    fn reads_player_names_and_status_from_dbus_send() {
+        let names = "method return time=1.0 sender=org.freedesktop.DBus -> destination=:1.9 serial=3 reply_serial=2\n   array [\n      string \"org.freedesktop.DBus\"\n      string \":1.107\"\n      string \"org.mpris.MediaPlayer2.firefox.instance_1_23\"\n   ]\n";
+        assert_eq!(
+            parse_dbus_strings(names),
+            [
+                "org.freedesktop.DBus",
+                ":1.107",
+                "org.mpris.MediaPlayer2.firefox.instance_1_23"
+            ]
+        );
+        let status = "method return time=1.0 sender=:1.50 -> destination=:1.9 serial=7 reply_serial=2\n   variant       string \"Playing\"\n";
+        assert_eq!(parse_dbus_strings(status), ["Playing"]);
+        assert!(
+            parse_dbus_strings("Error org.freedesktop.DBus.Error.ServiceUnknown: gone\n")
+                .is_empty()
+        );
     }
 
     #[test]
