@@ -4,11 +4,12 @@ use egui::{Response, Ui};
 impl MumblApp {
     pub(super) fn settings_dictation(&mut self, ui: &mut Ui) {
         let hold = self.shared.push_to_talk_ready.load(Ordering::SeqCst);
-        let (mode, mut streaming, first) = {
+        let (mode, mut streaming, mut live_text, first) = {
             let config = lock(&self.shared.config);
             (
                 config.shortcut_mode(),
                 config.streaming,
+                config.live_text,
                 !config.has_dictated,
             )
         };
@@ -92,7 +93,7 @@ impl MumblApp {
                 self.edit_config(|c| c.indicator_position = next);
             }
         });
-        ui.add_space(20.);
+        ui.add_space(12.);
         section(ui, "Recognition");
         group(ui, |ui| {
             self.model_summary(ui);
@@ -111,6 +112,21 @@ impl MumblApp {
                     if response.changed() {
                         self.edit_config(|c| c.streaming = streaming);
                     }
+                },
+            );
+            rule(ui);
+            row(
+                ui,
+                Some(Icon::Text),
+                "Show words while recording",
+                "",
+                42.,
+                |ui| {
+                    ui.add_enabled_ui(streaming, |ui| {
+                        if switch(ui, "Show words while recording", &mut live_text).changed() {
+                            self.edit_config(|c| c.live_text = live_text);
+                        }
+                    });
                 },
             );
         });

@@ -231,11 +231,12 @@ fn every_daily_setting_fits_even_with_full_history() {
             "Speech model",
             "Language",
             "Transcribe while recording",
+            "Show words while recording",
             "How to dictate",
         ]
         .map(|title| label(&out, title));
         assert!(rows.windows(2).all(|r| r[0].bottom() < r[1].top()));
-        assert!(rows[7].bottom() < 620.);
+        assert!(rows[8].bottom() < 620.);
         assert!(!labels(&out).any(|(s, _)| matches!(s, "Delivery" | "Paste automatically")));
         assert_eq!(first.get_or_insert(rows), &rows);
         assert!(!labels(&out).any(|(s, _)| s.contains("microphone test")));

@@ -617,6 +617,9 @@ impl MumblApp {
                     eprintln!("meter loudness={loudness:.2} peak={level:.2} energy={energy:.2}");
                 }
                 self.paint_waveform(painter, rect, pill, energy, elapsed, t);
+                if let Some(text) = self.shared.live_text() {
+                    paint_live_text(painter, visual, window.width(), &text, t);
+                }
                 ui.ctx().request_repaint_after(Duration::from_millis(33));
             }
             OverlayMode::Processing => {
@@ -929,6 +932,36 @@ impl MumblApp {
 /// How far processing dot `index` is lifted at `time` seconds, in 0..=1.
 /// The dots rise one after another, then all rest briefly, like a typing
 /// indicator, so the motion reads as "working" rather than as a blink.
+/// Live words in a bubble just above the recording pill. It grows upward from
+/// the pill, so text that wraps too tall loses its oldest line off the window.
+fn paint_live_text(
+    painter: &egui::Painter,
+    visual: egui::Rect,
+    width: f32,
+    text: &str,
+    alpha: f32,
+) {
+    let color = crate::palette::BRAND_TEXT.gamma_multiply(alpha);
+    let galley = painter.layout(
+        text.to_owned(),
+        egui::FontId::proportional(12.0),
+        color,
+        width - 16.0,
+    );
+    let size = galley.size() + egui::vec2(12.0, 6.0);
+    let bubble = egui::Rect::from_center_size(
+        egui::pos2(visual.center().x, visual.top() - size.y / 2.0),
+        size,
+    );
+    painter.rect_filled(
+        bubble,
+        egui::CornerRadius::same(8),
+        crate::hover::PILL.gamma_multiply(alpha),
+    );
+    MumblApp::paint_pill_border(painter, bubble, 8, alpha);
+    painter.galley(bubble.min + egui::vec2(6.0, 3.0), galley, color);
+}
+
 pub(crate) fn processing_dot_lift(time: f32, index: usize) -> f32 {
     const CYCLE: f32 = 1.2;
     const RISE: f32 = 0.5;

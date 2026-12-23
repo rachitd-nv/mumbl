@@ -283,6 +283,10 @@ pub struct UserConfig {
     /// Transcribe committed phrases while the recording is still in progress.
     #[serde(default = "default_true")]
     pub streaming: bool,
+    /// Opt-in: show the latest committed phrases above the recording pill.
+    /// Needs `streaming`.
+    #[serde(default)]
+    pub live_text: bool,
     /// Retain completed dictations as local WAV files for troubleshooting.
     #[serde(default)]
     pub save_audio_snippets: bool,
@@ -518,6 +522,7 @@ impl Default for UserConfig {
             microphone: None,
             model: DEFAULT_MODEL.into(),
             streaming: true,
+            live_text: false,
             save_audio_snippets: false,
             replacements: Vec::new(),
             vocabulary: Vec::new(),
@@ -1345,6 +1350,7 @@ mod tests {
         assert_eq!(config.unload_idle_minutes, None);
         assert!(config.avoid_bluetooth_microphone);
         assert!(!config.keep_on_clipboard);
+        assert!(!config.live_text);
         let opted_in: UserConfig = serde_json::from_str(
             r#"{"microphone":null,"model":"base.en","automatic_delivery":true,"keep_history":true}"#,
         )
@@ -1486,6 +1492,16 @@ mod tests {
             serde_json::to_string(&IndicatorPosition::Top).unwrap(),
             r#""top""#
         );
+    }
+
+    #[test]
+    fn live_text_round_trips() {
+        let config = UserConfig {
+            live_text: true,
+            ..UserConfig::default()
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(serde_json::from_str::<UserConfig>(&json).unwrap().live_text);
     }
     #[test]
     fn cleanup_is_conservative_and_ordered() {
