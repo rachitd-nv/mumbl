@@ -298,6 +298,35 @@ fn missing_model_has_one_download_and_cancel_takes_priority() {
 }
 
 #[test]
+fn dragging_a_file_explains_the_drop_and_the_result_stays_until_closed() {
+    let mut app = fixture(SettingsPage::History, "Studio");
+    let ctx = egui::Context::default();
+    crate::fonts::install(&ctx);
+    let hint = "Drop a recording to write its transcript beside it";
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(780., 640.),
+        )),
+        hovered_files: vec![egui::HoveredFile {
+            path: Some("/tmp/talk.mp3".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(input, |ui| app.settings_ui(ui, &ctx, SessionPhase::Idle));
+    out.textures_delta.clear();
+    label(&out, hint);
+    lock(&app.settings_cache.dropped).message = "Wrote /tmp/talk.txt".into();
+    let (_, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
+    label(&out, "Wrote /tmp/talk.txt");
+    assert!(!labels(&out).any(|(s, _)| s == hint));
+    app.close_settings();
+    let (_, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
+    assert!(!labels(&out).any(|(s, _)| s == "Wrote /tmp/talk.txt"));
+}
+
+#[test]
 #[ignore = "requires libosmesa6 for software rendering"]
 fn render_settings() {
     let mut passed = true;
@@ -336,6 +365,11 @@ fn render_settings() {
                 lock(&app.shared.config).sound_effects = true;
                 capture(&mut app, "Sound cues", size, SessionPhase::Idle);
                 lock(&app.shared.config).sound_effects = false;
+            }
+            if page == SettingsPage::History && size == DEFAULT {
+                lock(&app.settings_cache.dropped).message =
+                    "Wrote /home/user/Recordings/standup.txt".into();
+                capture(&mut app, "Dropped file", size, SessionPhase::Idle);
             }
             // Below the fold at the minimum size since the Sound cues card.
             if page == SettingsPage::Audio && size == DEFAULT {
