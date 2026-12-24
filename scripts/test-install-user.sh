@@ -59,4 +59,11 @@ for config in "$XDG_CONFIG_HOME" "$HOME/.config"; do
     unset XDG_CONFIG_HOME
 done
 XDG_CONFIG_HOME=relative "$installer" >/dev/null
-echo 'Fresh installation and offline profile upgrades verified.'
+
+# An upgrade keeps "Launch at login" off when the tray turned it off.
+autostart="$HOME/.config/autostart/io.mumbl.Mumbl.desktop"
+echo 'Hidden=true' >> "$autostart"
+"$installer" >/dev/null
+test "$(grep -cx 'Hidden=true' "$autostart")" = 1
+grep -Fxq "Exec=$XDG_BIN_HOME/mumbl" "$autostart"
+echo 'Fresh installation, offline profile upgrades and autostart preference verified.'

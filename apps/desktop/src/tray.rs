@@ -16,6 +16,7 @@ const AUTOSTART_FILE: &str = "io.mumbl.Mumbl.desktop";
 enum Action {
     Command(ControlCommand),
     Quit,
+    Failed(String),
 }
 
 struct MumblTray {
@@ -23,7 +24,11 @@ struct MumblTray {
     models: Vec<(&'static str, &'static str)>,
     active: String,
     launch_at_login: bool,
+    /// Quitting now would throw away the take in progress.
+    busy: bool,
     config_home: PathBuf,
+    /// Where the system-wide autostart entries are, from XDG_CONFIG_DIRS.
+    system_autostart: Vec<PathBuf>,
     act: Box<dyn Fn(Action) + Send>,
     reload: Box<dyn Fn(&mut MumblTray) + Send>,
 }
@@ -41,7 +46,9 @@ pub(crate) fn spawn(shared: Arc<Shared>) {
         models: Vec::new(),
         active: String::new(),
         launch_at_login: false,
+        busy: false,
         config_home,
+        system_autostart: system_autostart_dirs(),
         act: Box::new({
             let shared = shared.clone();
             move |action| act(&shared, action)
@@ -50,14 +57,16 @@ pub(crate) fn spawn(shared: Arc<Shared>) {
             tray.active = lock(&shared.config).model.clone();
             tray.models =
                 installed_models(&tray.active, |name| mumbl_asr::model_path(name).is_file());
-            tray.launch_at_login = launch_at_login(&tray.config_home, &system_autostart_dirs());
+            tray.launch_at_login = launch_at_login(&tray.config_home, &tray.system_autostart);
+            tray.busy = crate::session::phase_busy(lock(&shared.machine).phase());
         }),
     };
     // Connecting to D-Bus can be slow; never hold up the window for it.
     thread::spawn(move || {
         let mut tray = tray;
         tray.reload();
-        match tray.spawn() {
+        // At login the panel may register its watcher after Mumbl starts.
+        match tray.assume_sni_available(true).spawn() {
             // The service runs until the process exits.
             Ok(handle) => std::mem::forget(handle),
             Err(error) => eprintln!("No tray icon: {error}"),
@@ -72,12 +81,19 @@ fn act(shared: &Arc<Shared>, action: Action) {
             // Paste waits for the focused window; keep the tray responsive.
             thread::spawn(move || {
                 let response = crate::control::execute(shared.clone(), command);
+                // Settings shows the error; the tray has nowhere to.
                 if !response.ok {
-                    *lock(&shared.error) = Some(response.message);
-                    shared.repaint();
+                    shared.set_error(response.message);
+                    crate::control::execute(shared, ControlCommand::Show);
                 }
             });
         }
+        Action::Failed(message) => {
+            shared.set_error(message);
+            crate::control::execute(shared.clone(), ControlCommand::Show);
+        }
+        // The menu disables Quit mid-dictation, but it may be stale.
+        Action::Quit if crate::session::phase_busy(lock(&shared.machine).phase()) => {}
         Action::Quit => {
             if let Some(ctx) = lock(&shared.context).as_ref() {
                 ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
@@ -155,8 +171,8 @@ impl ksni::Tray for MumblTray {
                 .position(|(name, _)| *name == active)
                 .unwrap_or(usize::MAX),
             select: Box::new(|tray: &mut Self, index| {
+                // The radio follows the saved model on the next reload, not the click.
                 if let Some(&(name, _)) = tray.models.get(index) {
-                    tray.active = name.to_owned();
                     let name = name.to_owned();
                     (tray.act)(Action::Command(ControlCommand::ModelUse { name }));
                 }
@@ -173,6 +189,7 @@ impl ksni::Tray for MumblTray {
         let item = |label: &str, action: fn() -> Action| -> MenuItem<Self> {
             StandardItem {
                 label: label.into(),
+                enabled: !(self.busy && matches!(action(), Action::Quit)),
                 activate: Box::new(move |tray: &mut Self| (tray.act)(action())),
                 ..Default::default()
             }
@@ -195,10 +212,16 @@ impl ksni::Tray for MumblTray {
                 checked: self.launch_at_login,
                 activate: Box::new(|tray: &mut Self| {
                     let enable = !tray.launch_at_login;
-                    let exe = std::env::current_exe().unwrap_or_else(|_| "mumbl".into());
-                    match set_launch_at_login(&tray.config_home, enable, &exe) {
+                    match set_launch_at_login(
+                        &tray.config_home,
+                        &tray.system_autostart,
+                        enable,
+                        &exe_path(),
+                    ) {
                         Ok(()) => tray.launch_at_login = enable,
-                        Err(error) => eprintln!("Could not change Launch at login: {error}"),
+                        Err(error) => (tray.act)(Action::Failed(format!(
+                            "Could not change Launch at login: {error}"
+                        ))),
                     }
                 }),
                 ..Default::default()
@@ -214,7 +237,9 @@ impl ksni::Tray for MumblTray {
 /// else the one the .deb installs system-wide.
 fn launch_at_login(config_home: &Path, system: &[PathBuf]) -> bool {
     match std::fs::read_to_string(config_home.join("autostart").join(AUTOSTART_FILE)) {
-        Ok(entry) => !entry.lines().any(|l| l.trim() == "Hidden=true"),
+        Ok(entry) => !entry
+            .lines()
+            .any(|l| matches!(l.trim(), "Hidden=true" | "X-GNOME-Autostart-enabled=false")),
         Err(_) => system.iter().any(|dir| dir.join(AUTOSTART_FILE).is_file()),
     }
 }
@@ -229,10 +254,23 @@ fn system_autostart_dirs() -> Vec<PathBuf> {
         .collect()
 }
 
-/// Writes Mumbl's own entry in the user's autostart folder. Turning it off
-/// writes `Hidden=true`, which also overrides the .deb's system-wide entry.
-fn set_launch_at_login(config_home: &Path, enabled: bool, exe: &Path) -> std::io::Result<()> {
+/// Changes only Mumbl's own entry in the user's autostart folder. Off writes
+/// `Hidden=true`, which also overrides the .deb's system-wide entry; on
+/// removes that override when the system entry exists.
+fn set_launch_at_login(
+    config_home: &Path,
+    system: &[PathBuf],
+    enabled: bool,
+    exe: &Path,
+) -> std::io::Result<()> {
     let dir = config_home.join("autostart");
+    let path = dir.join(AUTOSTART_FILE);
+    if enabled && system.iter().any(|d| d.join(AUTOSTART_FILE).is_file()) {
+        return match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        };
+    }
     std::fs::create_dir_all(&dir)?;
     let entry = include_str!("../../../packaging/io.mumbl.Mumbl-autostart.desktop.in")
         .replace("@EXEC@", &exec_arg(exe));
@@ -243,28 +281,36 @@ fn set_launch_at_login(config_home: &Path, enabled: bool, exe: &Path) -> std::io
     };
     let mut file = tempfile::NamedTempFile::new_in(&dir)?;
     std::io::Write::write_all(&mut file, entry.as_bytes())?;
-    file.persist(dir.join(AUTOSTART_FILE))?;
+    file.persist(path)?;
     Ok(())
 }
 
-/// The desktop-entry Exec quoting for a path with spaces or quotes.
-fn exec_arg(path: &Path) -> String {
-    let path = path.to_string_lossy();
-    if path
-        .chars()
-        .any(|c| c.is_whitespace() || "\"'\\`$".contains(c))
-    {
-        let escaped: String = path
-            .chars()
-            .flat_map(|c| match c {
-                '"' | '`' | '$' | '\\' => vec!['\\', c],
-                c => vec![c],
-            })
-            .collect();
-        format!("\"{}\"", escaped.replace('\\', "\\\\"))
-    } else {
-        path.into_owned()
+/// This executable, without the " (deleted)" Linux adds after an upgrade
+/// replaces it while running.
+fn exe_path() -> PathBuf {
+    let exe = std::env::current_exe().unwrap_or_else(|_| "mumbl".into());
+    match exe.to_str().and_then(|e| e.strip_suffix(" (deleted)")) {
+        Some(path) => path.into(),
+        None => exe,
     }
+}
+
+/// `path` as one argument of a desktop entry's Exec key: quoted when it has
+/// a reserved character, with `%` doubled and backslashes escaped twice.
+fn exec_arg(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('%', "%%");
+    if !path.chars().any(|c| " \t\n\"'\\><~|&;$*?#()`".contains(c)) {
+        return path;
+    }
+    let mut quoted = String::from("\"");
+    for c in path.chars() {
+        match c {
+            '"' | '`' | '$' => quoted.push_str(&format!("\\\\{c}")),
+            '\\' => quoted.push_str("\\\\\\\\"),
+            c => quoted.push(c),
+        }
+    }
+    quoted + "\""
 }
 
 #[cfg(test)]
@@ -274,12 +320,15 @@ mod tests {
     use std::sync::Mutex;
 
     fn tray(config_home: &Path) -> (MumblTray, Arc<Mutex<Vec<Action>>>) {
+        let system = config_home.join("system-autostart");
         let seen = Arc::new(Mutex::new(Vec::new()));
         let tray = MumblTray {
             models: installed_models("tiny.en", |name| name == mumbl_asr::PARAKEET_MODEL),
             active: "tiny.en".into(),
             launch_at_login: false,
+            busy: false,
             config_home: config_home.to_owned(),
+            system_autostart: vec![system],
             act: Box::new({
                 let seen = seen.clone();
                 move |action| seen.lock().unwrap().push(action)
@@ -322,6 +371,16 @@ mod tests {
             "[Command(Show), Command(PasteLast), Quit, Command(Show)]"
         );
         let (mut tray, seen) = self::tray(dir.path());
+        tray.busy = true;
+        let quit = tray.menu().into_iter().find_map(|item| match item {
+            ksni::MenuItem::Standard(i) if i.label == "Quit Mumbl" => Some(i.enabled),
+            _ => None,
+        });
+        assert_eq!(
+            quit,
+            Some(false),
+            "Quit mid-dictation would discard the take"
+        );
         tray.models.swap(0, 1);
         click(&mut tray, "Speech model");
         assert_eq!(
@@ -336,11 +395,10 @@ mod tests {
     #[test]
     fn launch_at_login_writes_only_mumbls_own_autostart_entry() {
         let home = tempfile::tempdir().unwrap();
-        let system = tempfile::tempdir().unwrap();
         let autostart = home.path().join("autostart");
         std::fs::create_dir_all(&autostart).unwrap();
         std::fs::write(autostart.join("other.desktop"), "keep").unwrap();
-        let system = [system.path().join("autostart")];
+        let system = [home.path().join("system-autostart")];
         let enabled = || launch_at_login(home.path(), &system);
         assert!(!enabled());
         let (mut tray, _) = tray(home.path());
@@ -354,8 +412,15 @@ mod tests {
         std::fs::create_dir_all(&system[0]).unwrap();
         std::fs::write(system[0].join(AUTOSTART_FILE), "").unwrap();
         assert!(!enabled());
-        std::fs::remove_file(autostart.join(AUTOSTART_FILE)).unwrap();
-        assert!(enabled());
+        // On again just drops the override, leaving the .deb's entry to start it.
+        click(&mut tray, "Launch at login");
+        assert!(enabled() && !autostart.join(AUTOSTART_FILE).exists());
+        std::fs::write(
+            autostart.join(AUTOSTART_FILE),
+            "[Desktop Entry]\nX-GNOME-Autostart-enabled=false\n",
+        )
+        .unwrap();
+        assert!(!enabled());
         assert_eq!(
             std::fs::read_to_string(autostart.join("other.desktop")).unwrap(),
             "keep"
@@ -365,6 +430,9 @@ mod tests {
             exec_arg(Path::new("/home/a b/mumbl")),
             "\"/home/a b/mumbl\""
         );
+        assert_eq!(exec_arg(Path::new("/opt/100%/mumbl")), "/opt/100%%/mumbl");
+        assert_eq!(exec_arg(Path::new("/x/a&(b)/mumbl")), "\"/x/a&(b)/mumbl\"");
+        assert_eq!(exec_arg(Path::new(r#"/x/"$`\"#)), r#""/x/\\"\\$\\`\\\\""#);
     }
 
     #[test]
