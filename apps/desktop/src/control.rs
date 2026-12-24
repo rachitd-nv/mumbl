@@ -68,6 +68,14 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
         stream.write_all(b"\n")?;
         return Ok(());
     };
+    let response = execute(shared, command);
+    serde_json::to_writer(&mut stream, &response)?;
+    stream.write_all(b"\n")?;
+    Ok(())
+}
+
+/// Runs one command for `mumblctl` or the tray menu.
+pub(crate) fn execute(shared: Arc<Shared>, command: ControlCommand) -> ControlResponse {
     let mut message = None;
     let result = match command {
         ControlCommand::Toggle => shared.toggle(false),
@@ -203,7 +211,7 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
         }
     };
     let phase = lock(&shared.machine).phase();
-    let response = match result {
+    match result {
         Ok(()) => ControlResponse {
             ok: true,
             message: message.unwrap_or_else(|| format!("{phase:?}: {}", lock(&shared.status))),
@@ -214,10 +222,7 @@ pub(crate) fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> Resu
             message: format!("{error:#}"),
             phase: Some(phase),
         },
-    };
-    serde_json::to_writer(&mut stream, &response)?;
-    stream.write_all(b"\n")?;
-    Ok(())
+    }
 }
 
 /// The vocabulary as CSV, shared by `mumblctl vocabulary export` and Settings.
