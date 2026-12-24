@@ -101,7 +101,7 @@ pub(super) fn transfer_csv(
 }
 
 impl MumblApp {
-    pub(super) fn flush_vocabulary(&mut self) {
+    pub(crate) fn flush_vocabulary(&mut self) {
         let Some(draft) = self.vocabulary_draft.as_ref() else {
             return;
         };

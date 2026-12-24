@@ -124,6 +124,10 @@ and reopening the window while Mumbl runs, but are not saved when you quit.
 Mumbl pastes directly into the focused editor where supported. If the text
 is missing, use **Insert last transcript**.
 
+## Tray icon
+
+Where the panel shows tray icons (KDE Plasma, Ubuntu's GNOME with its AppIndicator extension, and most other desktops), Mumbl adds one. Click it to open Settings, or open its menu for **Open Settings**, **Paste last dictation**, a **Speech model** list of your installed models, **Launch at login** and **Quit Mumbl**. Choosing a model switches to it as `mumblctl model use` does. If an action fails, Settings opens to show why. **Quit Mumbl** is greyed out while you dictate, so a click can't throw away a take. **Launch at login** writes Mumbl's own entry, `io.mumbl.Mumbl.desktop`, in `~/.config/autostart`; turning it off marks that entry hidden, which also overrides the entry the .deb installs for every user, and reinstalling with `install-user.sh` keeps it off. On a desktop without a tray, such as plain GNOME, Mumbl runs as before without the icon.
+
 ## Local text transforms
 
 Hover the dash and click the sparkle to the right of the microphone to open a menu with
