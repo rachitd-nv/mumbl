@@ -163,6 +163,7 @@ pub(crate) struct SettingsCache {
     pub(super) last_copy: Option<(Copied, Instant)>,
     pub(super) target: Option<&'static str>,
     pub(crate) onboarding: Option<super::onboarding::Onboarding>,
+    pub(super) dropped: std::sync::Arc<std::sync::Mutex<super::dropped::Dropped>>,
 }
 
 impl SettingsCache {
