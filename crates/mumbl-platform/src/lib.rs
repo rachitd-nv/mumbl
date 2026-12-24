@@ -1243,7 +1243,7 @@ fn restore_after_paste(
 }
 
 /// Whether a helper exited successfully within `timeout`; a slow one is killed.
-fn bounded_status(mut command: Command, timeout: Duration) -> Result<bool> {
+pub fn bounded_status(mut command: Command, timeout: Duration) -> Result<bool> {
     let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1259,7 +1259,9 @@ fn wait_for_status(mut child: std::process::Child, deadline: Instant) -> Result<
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
-            let _ = child.wait();
+            // A process stuck in the kernel (a wedged driver) ignores SIGKILL
+            // until it returns, so reap it off the caller's thread.
+            thread::spawn(move || child.wait());
             return Ok(false);
         }
         thread::sleep(Duration::from_millis(10));

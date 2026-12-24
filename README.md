@@ -81,7 +81,7 @@ cargo test --workspace
 
 With `espeak` and the corresponding models installed, run `./scripts/test-worker-smoke.sh` for Parakeet and `./scripts/test-worker-smoke.sh whisper` for Whisper Turbo Q5.
 
-Release builds always include both CPU workers. Each engine can also build a separate GPU worker. Parakeet CUDA builds target the build machine’s GPU and require the matching CUDA Toolkit, cuBLAS and NVML development headers. The default backend tries the GPU worker when `nvidia-smi -L` succeeds and falls back to CPU if startup fails. Parakeet tests its GPU with one second of silence before reporting readiness. In automatic mode it also retries a failed GPU transcription on the CPU. Set `MUMBL_ASR_BACKEND=vulkan` to request an installed Vulkan worker on a non-NVIDIA system.
+Release builds always include both CPU workers. Each engine can also build a separate GPU worker. Parakeet CUDA builds target the build machine’s GPU and require the matching CUDA Toolkit, cuBLAS and NVML development headers. The default backend tries the GPU worker when `nvidia-smi -L` succeeds within 5 seconds and falls back to CPU if startup fails. Parakeet tests its GPU with one second of silence before reporting readiness. In automatic mode it also retries a failed GPU transcription on the CPU. Set `MUMBL_ASR_BACKEND=vulkan` to request an installed Vulkan worker on a non-NVIDIA system.
 
 Desktop paste and shortcut certification still requires the sessions listed in [the compatibility record](docs/compatibility.md).
 
