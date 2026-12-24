@@ -62,8 +62,11 @@ XDG_CONFIG_HOME=relative "$installer" >/dev/null
 
 # An upgrade keeps "Launch at login" off when the tray turned it off.
 autostart="$HOME/.config/autostart/io.mumbl.Mumbl.desktop"
-echo 'Hidden=true' >> "$autostart"
-"$installer" >/dev/null
-test "$(grep -cx 'Hidden=true' "$autostart")" = 1
-grep -Fxq "Exec=$XDG_BIN_HOME/mumbl" "$autostart"
+for off in 'Hidden=true' 'X-GNOME-Autostart-enabled=false'; do
+    sed -i '/^Hidden=/d; s/^X-GNOME-Autostart-enabled=.*/X-GNOME-Autostart-enabled=true/' "$autostart"
+    echo "$off" >> "$autostart"
+    "$installer" >/dev/null
+    test "$(grep -cx 'Hidden=true' "$autostart")" = 1
+    grep -Fxq "Exec=$XDG_BIN_HOME/mumbl" "$autostart"
+done
 echo 'Fresh installation, offline profile upgrades and autostart preference verified.'

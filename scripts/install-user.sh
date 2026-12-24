@@ -98,10 +98,10 @@ done
 sed "s|@EXEC@|$bin_dir/mumblctl|g" "$project_dir/packaging/io.mumbl.Mumbl.desktop.in" > "$applications_dir/io.mumbl.Mumbl.desktop"
 chmod 0644 "$applications_dir/io.mumbl.Mumbl.desktop"
 autostart_entry="$autostart_dir/io.mumbl.Mumbl.desktop"
-# Keep "Launch at login" off if it was turned off in the tray menu.
-autostart_hidden=$(grep -sx 'Hidden=true' "$autostart_entry" || true)
+# Keep "Launch at login" off if the tray menu or GNOME turned it off.
+autostart_off=$(grep -sxE 'Hidden=true|X-GNOME-Autostart-enabled=false' "$autostart_entry" || true)
 sed "s|@EXEC@|$bin_dir/mumbl|g" "$project_dir/packaging/io.mumbl.Mumbl-autostart.desktop.in" > "$autostart_entry"
-[ -z "$autostart_hidden" ] || printf '%s\n' "$autostart_hidden" >> "$autostart_entry"
+[ -z "$autostart_off" ] || echo 'Hidden=true' >> "$autostart_entry"
 chmod 0644 "$autostart_dir/io.mumbl.Mumbl.desktop"
 install -m 0644 "$project_dir/packaging/io.mumbl.Mumbl.svg" "$scalable_icons_dir/io.mumbl.Mumbl.svg"
 install -m 0644 "$project_dir/packaging/io.mumbl.Mumbl.png" "$raster_icons_dir/io.mumbl.Mumbl.png"

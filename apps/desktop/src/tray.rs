@@ -58,7 +58,7 @@ pub(crate) fn spawn(shared: Arc<Shared>) {
             tray.models =
                 installed_models(&tray.active, |name| mumbl_asr::model_path(name).is_file());
             tray.launch_at_login = launch_at_login(&tray.config_home, &tray.system_autostart);
-            tray.busy = crate::session::phase_busy(lock(&shared.machine).phase());
+            tray.busy = take_unfinished(&shared);
         }),
     };
     // Connecting to D-Bus can be slow; never hold up the window for it.
@@ -83,17 +83,15 @@ fn act(shared: &Arc<Shared>, action: Action) {
                 let response = crate::control::execute(shared.clone(), command);
                 // Settings shows the error; the tray has nowhere to.
                 if !response.ok {
-                    shared.set_error(response.message);
-                    crate::control::execute(shared, ControlCommand::Show);
+                    report(&shared, response.message);
                 }
             });
         }
         Action::Failed(message) => {
-            shared.set_error(message);
-            crate::control::execute(shared.clone(), ControlCommand::Show);
+            report(shared, message);
         }
         // The menu disables Quit mid-dictation, but it may be stale.
-        Action::Quit if crate::session::phase_busy(lock(&shared.machine).phase()) => {}
+        Action::Quit if take_unfinished(shared) => {}
         Action::Quit => {
             if let Some(ctx) = lock(&shared.context).as_ref() {
                 ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
@@ -101,6 +99,22 @@ fn act(shared: &Arc<Shared>, action: Action) {
             }
         }
     }
+}
+
+/// Opens Settings, where the error shows. An earlier dictation error stays:
+/// it explains more than a refused menu action does.
+fn report(shared: &Arc<Shared>, message: String) {
+    if lock(&shared.error).is_none() {
+        shared.set_error(message);
+    }
+    crate::control::execute(shared.clone(), ControlCommand::Show);
+}
+
+/// Recording, transcribing, or still delivering (`Ready`, which Quit's cancel
+/// would also discard).
+fn take_unfinished(shared: &Shared) -> bool {
+    let phase = lock(&shared.machine).phase();
+    crate::session::phase_busy(phase) || phase == mumbl_core::SessionPhase::Ready
 }
 
 fn installed_models(
@@ -439,7 +453,7 @@ mod tests {
     fn without_a_session_bus_the_tray_reports_an_error_instead_of_failing() {
         if std::env::var_os("MUMBL_TRAY_TEST").is_some() {
             let (tray, _) = tray(Path::new("/nonexistent"));
-            assert!(tray.spawn().is_err());
+            assert!(tray.assume_sni_available(true).spawn().is_err());
             return;
         }
         // In a child process, so no other test sees the changed environment.
