@@ -72,6 +72,7 @@ fn mumblctl() -> PathBuf {
     std::env::current_exe()
         .ok()
         .and_then(|exe| Some(exe.parent()?.join("mumblctl")))
+        .filter(|sibling| sibling.is_file())
         .unwrap_or_else(|| "mumblctl".into())
 }
 
