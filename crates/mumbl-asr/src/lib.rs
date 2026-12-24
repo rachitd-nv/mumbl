@@ -771,6 +771,8 @@ fn sibling_workers_for(model: &Path, device: ComputeDevice) -> Result<Vec<PathBu
 }
 
 /// Long enough for a cold driver load; a wedged driver hangs `nvidia-smi` forever.
+// shortcut: each worker start probes again, so a driver that stays wedged
+// leaves one unkillable nvidia-smi per start; remember a timeout if that's seen.
 const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Whether `nvidia-smi -L` succeeds within `timeout`; a hung one is killed.
