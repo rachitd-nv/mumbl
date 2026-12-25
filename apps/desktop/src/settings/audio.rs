@@ -216,6 +216,9 @@ impl MumblApp {
                         egui::Slider::new(&mut percent, 0.0..=100.0)
                             .step_by(5.)
                             .suffix("%")
+                            .custom_parser(|s| s.trim().trim_end_matches('%').trim().parse().ok())
+                            // Typing "75" must not save 5% after the first digit.
+                            .update_while_editing(false)
                             // Show a hand-edited level as is instead of snapping and saving it.
                             .clamping(egui::SliderClamping::Edits)
                             .trailing_fill(true)

@@ -388,7 +388,11 @@ impl Shared {
             .name("mumbl-quiet-playback".into())
             .spawn(move || {
                 thread::sleep(crate::playback::QUIET_AFTER);
-                if how.speakers_only && mumbl_platform::default_sink_uses_headphones() {
+                // Check and quiet the same output, even if the default changes meanwhile.
+                let Some(sink) = mumbl_platform::default_sink_name() else {
+                    return;
+                };
+                if how.speakers_only && mumbl_platform::sink_uses_headphones(&sink) {
                     return;
                 }
                 // Held while changing the volume: a restore after the take
@@ -399,7 +403,7 @@ impl Shared {
                     machine.id() == id && machine.phase() == SessionPhase::Recording
                 };
                 if recording && slot.is_none() {
-                    *slot = crate::playback::quiet(how).map(|q| (id, q));
+                    *slot = crate::playback::quiet(how, sink).map(|q| (id, q));
                 }
             });
     }

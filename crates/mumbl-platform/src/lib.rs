@@ -199,9 +199,12 @@ pub struct SinkState {
     pub volumes: Vec<u32>,
 }
 
+pub fn default_sink_name() -> Option<String> {
+    pactl_output(&["get-default-sink"]).map(|name| name.trim().to_owned())
+}
+
 pub fn default_sink_state() -> Option<SinkState> {
-    let name = pactl_output(&["get-default-sink"])?.trim().to_owned();
-    sink_state(name)
+    sink_state(default_sink_name()?)
 }
 
 /// `None` once the output is gone, such as unplugged headphones.
@@ -245,18 +248,15 @@ pub fn set_sink_volumes(name: &str, volumes: &[u32]) -> bool {
     pactl_run(&args)
 }
 
-/// Whether the default output plays through headphones or a headset.
-/// `false` when unsure, so the sound is still quieted.
-pub fn default_sink_uses_headphones() -> bool {
-    let Some(name) = pactl_output(&["get-default-sink"]) else {
-        return false;
-    };
+/// Whether output `name` plays through headphones or a headset. `false`
+/// when unsure, so the sound is still quieted.
+pub fn sink_uses_headphones(name: &str) -> bool {
     pactl_output(&["-f", "json", "list", "sinks"])
-        .is_some_and(|output| parse_headphone_sink(&output, name.trim()))
+        .is_some_and(|output| parse_headphone_sink(&output, name))
 }
 
-/// Reads `pactl -f json list sinks`: the device's form factor (set for
-/// Bluetooth and USB headsets), else the active port's type or name.
+/// Reads `pactl -f json list sinks`: the active port's type or name, else
+/// the device's form factor (set for Bluetooth and USB headsets).
 fn parse_headphone_sink(output: &str, name: &str) -> bool {
     let Ok(sinks) = serde_json::from_str::<Vec<serde_json::Value>>(output) else {
         return false;
@@ -264,21 +264,23 @@ fn parse_headphone_sink(output: &str, name: &str) -> bool {
     let Some(sink) = sinks.iter().find(|s| s["name"].as_str() == Some(name)) else {
         return false;
     };
-    let form = sink["properties"]["device.form_factor"].as_str();
-    if matches!(form, Some("headphone" | "headset" | "hands-free")) {
-        return true;
-    }
     let active = sink["active_port"].as_str();
-    sink["ports"].as_array().into_iter().flatten().any(|port| {
-        let port_name = port["name"].as_str();
-        active.is_some()
-            && port_name == active
-            && (matches!(port["type"].as_str(), Some("Headphones" | "Headset"))
-                || port_name.is_some_and(|n| {
-                    let n = n.to_ascii_lowercase();
-                    n.contains("headphone") || n.contains("headset")
-                }))
-    })
+    let port = sink["ports"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|port| active.is_some() && port["name"].as_str() == active);
+    match port.and_then(|p| p["type"].as_str()) {
+        Some("Headphones" | "Headset") => return true,
+        Some("Speaker") => return false,
+        _ => {}
+    }
+    let named = active.is_some_and(|n| {
+        let n = n.to_ascii_lowercase();
+        n.contains("headphone") || n.contains("headset")
+    });
+    let form = sink["properties"]["device.form_factor"].as_str();
+    named || matches!(form, Some("headphone" | "headset" | "hands-free"))
 }
 
 /// PipeWire names Bluetooth inputs `bluez_input.*`, PulseAudio `bluez_source.*`.
@@ -1886,6 +1888,9 @@ mod tests {
             {"name":"bluez_output.speaker.1","active_port":"speaker-output",
              "properties":{"device.form_factor":"speaker"},
              "ports":[{"name":"speaker-output","type":"Speaker"}]},
+            {"name":"usb-headset.speaker","active_port":"analog-output-speaker",
+             "properties":{"device.form_factor":"headset"},
+             "ports":[{"name":"analog-output-speaker","type":"Speaker"}]},
             {"name":"alsa_output.hdmi","active_port":"hdmi-output-0","properties":{},
              "ports":[{"name":"hdmi-output-0","type":"HDMI"}]}]"#;
         let headphones = |name| parse_headphone_sink(sinks, name);
@@ -1896,6 +1901,7 @@ mod tests {
         assert!(headphones("bluez_output.00_1B_66.1"));
         assert!(!headphones("bluez_output.speaker.1"));
         assert!(!headphones("alsa_output.hdmi"));
+        assert!(!headphones("usb-headset.speaker"));
         assert!(!headphones("gone"));
         assert!(!parse_headphone_sink(
             "Failed to connect",

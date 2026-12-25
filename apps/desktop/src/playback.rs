@@ -55,8 +55,9 @@ fn quieter(before: &SinkState, mode: RecordingPlayback, duck: f32) -> Option<Sin
     (after != *before).then_some(after)
 }
 
-pub(crate) fn quiet(how: Quieting) -> Option<Quieted> {
-    let before = mumbl_platform::default_sink_state()?;
+/// Quiets output `sink`, the default as the take started.
+pub(crate) fn quiet(how: Quieting, sink: String) -> Option<Quieted> {
+    let before = mumbl_platform::sink_state(sink)?;
     let planned = quieter(&before, how.mode, how.duck)?;
     let applied = if planned.muted != before.muted {
         mumbl_platform::set_sink_mute(&before.name, true)
@@ -252,11 +253,14 @@ mod tests {
     fn lowers_mutes_and_restores_the_real_default_output() {
         let start = mumbl_platform::default_sink_state().expect("pactl and a default output");
         for mode in [RecordingPlayback::Lower, RecordingPlayback::Mute] {
-            let quieted = quiet(Quieting {
-                mode,
-                duck: 0.2,
-                speakers_only: false,
-            });
+            let quieted = quiet(
+                Quieting {
+                    mode,
+                    duck: 0.2,
+                    speakers_only: false,
+                },
+                start.name.clone(),
+            );
             let during = mumbl_platform::sink_state(start.name.clone()).unwrap();
             if let Some(quieted) = quieted {
                 assert_ne!(during, start);
