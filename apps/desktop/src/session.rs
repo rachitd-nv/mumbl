@@ -340,7 +340,7 @@ impl Shared {
         if raw {
             config = config.raw();
         }
-        let playback = config.recording_playback;
+        let playback = crate::playback::Quieting::from_config(&config);
         match Recorder::start_with(
             self.capture_source(&config).as_deref(),
             SegmenterConfig::streaming(config.streaming),
@@ -379,8 +379,8 @@ impl Shared {
 
     /// Mutes or lowers the speakers once take `id` has recorded for
     /// [`crate::playback::QUIET_AFTER`].
-    fn quiet_playback(self: &Arc<Self>, id: u64, mode: mumbl_core::RecordingPlayback) {
-        if mode == mumbl_core::RecordingPlayback::Unchanged {
+    fn quiet_playback(self: &Arc<Self>, id: u64, how: crate::playback::Quieting) {
+        if how.mode == mumbl_core::RecordingPlayback::Unchanged {
             return;
         }
         let shared = self.clone();
@@ -396,7 +396,7 @@ impl Shared {
                     machine.id() == id && machine.phase() == SessionPhase::Recording
                 };
                 if recording && slot.is_none() {
-                    *slot = crate::playback::quiet(mode).map(|q| (id, q));
+                    *slot = crate::playback::quiet(how).map(|q| (id, q));
                 }
             });
     }

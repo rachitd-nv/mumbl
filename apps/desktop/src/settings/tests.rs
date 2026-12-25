@@ -336,6 +336,9 @@ fn render_settings() {
                 lock(&app.shared.config).sound_effects = true;
                 capture(&mut app, "Sound cues", size, SessionPhase::Idle);
                 lock(&app.shared.config).sound_effects = false;
+                lock(&app.shared.config).recording_playback = mumbl_core::RecordingPlayback::Lower;
+                capture(&mut app, "Lower playback", size, SessionPhase::Idle);
+                lock(&app.shared.config).recording_playback = Default::default();
             }
             // Below the fold at the minimum size since the Sound cues card.
             if page == SettingsPage::Audio && size == DEFAULT {
