@@ -52,6 +52,7 @@ impl MumblApp {
             if next != current {
                 self.edit_config(|c| c.recording_playback = next);
             }
+            self.quieting_options(ui, current);
             rule(ui);
             control_row(ui, "Recognition timing", "", 166., |ui| {
                 if value_button(ui, "Recognition timing", "Open Dictation", Icon::Chevron).clicked()
@@ -184,6 +185,63 @@ impl MumblApp {
             });
             ui.add_space(12.);
         });
+    }
+
+    /// How much Lower lowers, and whether headphones are left alone.
+    fn quieting_options(&mut self, ui: &mut egui::Ui, mode: mumbl_core::RecordingPlayback) {
+        if mode == mumbl_core::RecordingPlayback::Unchanged {
+            return;
+        }
+        let (mut percent, mut speakers_only) = {
+            let config = lock(&self.shared.config);
+            (
+                config.recording_duck_volume.clamp(0., 1.) * 100.,
+                config.speakers_only,
+            )
+        };
+        if mode == mumbl_core::RecordingPlayback::Lower {
+            rule(ui);
+            control_row(
+                ui,
+                "Lower to",
+                "Of the volume before recording.",
+                180.,
+                |ui| {
+                    // Save once the slider settles, not on every frame of a drag.
+                    let draft = egui::Id::new("duck-volume-draft");
+                    if let Some(value) = ui.data(|d| d.get_temp::<f32>(draft)) {
+                        percent = value;
+                    }
+                    let response = ui.add(
+                        egui::Slider::new(&mut percent, 0.0..=100.0)
+                            .step_by(5.)
+                            .suffix("%")
+                            .custom_parser(|s| s.trim().trim_end_matches('%').trim().parse().ok())
+                            // Typing "75" must not save 5% after the first digit.
+                            .update_while_editing(false)
+                            // Show a hand-edited level as is instead of snapping and saving it.
+                            .clamping(egui::SliderClamping::Edits)
+                            .trailing_fill(true)
+                            .handle_shape(egui::style::HandleShape::Circle),
+                    );
+                    if response.dragged() {
+                        ui.data_mut(|d| d.insert_temp(draft, percent));
+                    } else if response.drag_stopped() || response.changed() {
+                        ui.data_mut(|d| d.remove::<f32>(draft));
+                        self.edit_config(|c| c.recording_duck_volume = percent / 100.);
+                    }
+                },
+            );
+        }
+        rule(ui);
+        if switch_row(
+            ui,
+            "Only on speakers",
+            "Leave headphones alone; the microphone can't hear them.",
+            &mut speakers_only,
+        ) {
+            self.edit_config(|c| c.speakers_only = speakers_only);
+        }
     }
 
     fn sound_cues(&mut self, ui: &mut egui::Ui) {

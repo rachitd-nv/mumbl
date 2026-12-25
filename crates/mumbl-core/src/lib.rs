@@ -355,10 +355,21 @@ pub struct UserConfig {
     /// What happens to other sound (music, videos, calls) while recording.
     #[serde(default)]
     pub recording_playback: RecordingPlayback,
+    /// Lower sets the output to this fraction of its volume, 0.0 to 1.0.
+    #[serde(default = "default_duck_volume")]
+    pub recording_duck_volume: f32,
+    /// Leave the sound alone when it plays through headphones, which the
+    /// microphone can't hear.
+    #[serde(default)]
+    pub speakers_only: bool,
 }
 
 fn default_sound_volume() -> f32 {
     0.5
+}
+
+fn default_duck_volume() -> f32 {
+    0.2
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -392,7 +403,7 @@ pub enum RecordingPlayback {
     #[default]
     Unchanged,
     Mute,
-    /// Lower to a fifth of the current volume.
+    /// Lower to [`UserConfig::recording_duck_volume`] of the current volume.
     Lower,
 }
 
@@ -535,6 +546,8 @@ impl Default for UserConfig {
             sound_effects: false,
             avoid_bluetooth_microphone: true,
             recording_playback: RecordingPlayback::default(),
+            recording_duck_volume: default_duck_volume(),
+            speakers_only: false,
             sound_effect_volume: default_sound_volume(),
             sound_theme: SoundTheme::default(),
             indicator_position: IndicatorPosition::Bottom,
@@ -1163,6 +1176,8 @@ mod tests {
         let old: UserConfig = serde_json::from_str(r#"{"model":"tiny.en"}"#).unwrap();
         assert!(!old.sound_effects);
         assert_eq!(old.recording_playback, RecordingPlayback::Unchanged);
+        assert_eq!(old.recording_duck_volume, 0.2);
+        assert!(!old.speakers_only);
         assert_eq!(old.sound_effect_volume, 0.5);
         assert_eq!(old.sound_theme, SoundTheme::Classic);
         let new: UserConfig = serde_json::from_str(
@@ -1172,6 +1187,12 @@ mod tests {
         assert!(new.sound_effects);
         assert_eq!(new.sound_effect_volume, 0.2);
         assert_eq!(new.sound_theme, SoundTheme::Click);
+        let lowered: UserConfig = serde_json::from_str(
+            r#"{"model":"tiny.en","recording_duck_volume":0.4,"speakers_only":true}"#,
+        )
+        .unwrap();
+        assert_eq!(lowered.recording_duck_volume, 0.4);
+        assert!(lowered.speakers_only);
         let saved = serde_json::to_string(&new).unwrap();
         assert!(saved.contains(r#""sound_theme":"click""#));
     }
