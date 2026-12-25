@@ -25,6 +25,8 @@ pub(crate) struct Quieting {
     pub mode: RecordingPlayback,
     /// Fraction of the volume Lower keeps.
     pub duck: f32,
+    /// Checked by the caller before reading the volume, so a slow lookup
+    /// can't leave a stale volume to restore.
     pub speakers_only: bool,
 }
 
@@ -56,9 +58,6 @@ fn quieter(before: &SinkState, mode: RecordingPlayback, duck: f32) -> Option<Sin
 pub(crate) fn quiet(how: Quieting) -> Option<Quieted> {
     let before = mumbl_platform::default_sink_state()?;
     let planned = quieter(&before, how.mode, how.duck)?;
-    if how.speakers_only && mumbl_platform::sink_uses_headphones(&before.name) {
-        return None;
-    }
     let applied = if planned.muted != before.muted {
         mumbl_platform::set_sink_mute(&before.name, true)
     } else {

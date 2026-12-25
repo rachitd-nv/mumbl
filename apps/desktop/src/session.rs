@@ -388,6 +388,9 @@ impl Shared {
             .name("mumbl-quiet-playback".into())
             .spawn(move || {
                 thread::sleep(crate::playback::QUIET_AFTER);
+                if how.speakers_only && mumbl_platform::default_sink_uses_headphones() {
+                    return;
+                }
                 // Held while changing the volume: a restore after the take
                 // ends waits for this, and then undoes it.
                 let mut slot = lock(&shared.playback);

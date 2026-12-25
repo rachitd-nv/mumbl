@@ -192,10 +192,10 @@ impl MumblApp {
         if mode == mumbl_core::RecordingPlayback::Unchanged {
             return;
         }
-        let (mut level, mut speakers_only) = {
+        let (mut percent, mut speakers_only) = {
             let config = lock(&self.shared.config);
             (
-                config.recording_duck_volume.clamp(0., 1.),
+                config.recording_duck_volume.clamp(0., 1.) * 100.,
                 config.speakers_only,
             )
         };
@@ -210,20 +210,22 @@ impl MumblApp {
                     // Save once the slider settles, not on every frame of a drag.
                     let draft = egui::Id::new("duck-volume-draft");
                     if let Some(value) = ui.data(|d| d.get_temp::<f32>(draft)) {
-                        level = value;
+                        percent = value;
                     }
                     let response = ui.add(
-                        egui::Slider::new(&mut level, 0.0..=0.8)
-                            .step_by(0.05)
-                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.))
+                        egui::Slider::new(&mut percent, 0.0..=100.0)
+                            .step_by(5.)
+                            .suffix("%")
+                            // Show a hand-edited level as is instead of snapping and saving it.
+                            .clamping(egui::SliderClamping::Edits)
                             .trailing_fill(true)
                             .handle_shape(egui::style::HandleShape::Circle),
                     );
                     if response.dragged() {
-                        ui.data_mut(|d| d.insert_temp(draft, level));
+                        ui.data_mut(|d| d.insert_temp(draft, percent));
                     } else if response.drag_stopped() || response.changed() {
                         ui.data_mut(|d| d.remove::<f32>(draft));
-                        self.edit_config(|c| c.recording_duck_volume = level);
+                        self.edit_config(|c| c.recording_duck_volume = percent / 100.);
                     }
                 },
             );

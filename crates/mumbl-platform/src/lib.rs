@@ -245,11 +245,14 @@ pub fn set_sink_volumes(name: &str, volumes: &[u32]) -> bool {
     pactl_run(&args)
 }
 
-/// Whether output `name` plays through headphones or a headset. `false` when
-/// unsure, so the sound is still quieted.
-pub fn sink_uses_headphones(name: &str) -> bool {
+/// Whether the default output plays through headphones or a headset.
+/// `false` when unsure, so the sound is still quieted.
+pub fn default_sink_uses_headphones() -> bool {
+    let Some(name) = pactl_output(&["get-default-sink"]) else {
+        return false;
+    };
     pactl_output(&["-f", "json", "list", "sinks"])
-        .is_some_and(|output| parse_headphone_sink(&output, name))
+        .is_some_and(|output| parse_headphone_sink(&output, name.trim()))
 }
 
 /// Reads `pactl -f json list sinks`: the device's form factor (set for
@@ -271,7 +274,10 @@ fn parse_headphone_sink(output: &str, name: &str) -> bool {
         active.is_some()
             && port_name == active
             && (matches!(port["type"].as_str(), Some("Headphones" | "Headset"))
-                || port_name.is_some_and(|n| n.contains("headphone") || n.contains("headset")))
+                || port_name.is_some_and(|n| {
+                    let n = n.to_ascii_lowercase();
+                    n.contains("headphone") || n.contains("headset")
+                }))
     })
 }
 
@@ -1870,11 +1876,13 @@ mod tests {
             {"name":"alsa_output.laptop","active_port":"analog-output-speaker","properties":{},
              "ports":[{"name":"analog-output-speaker","type":"Speaker"},
                       {"name":"analog-output-headphones","type":"Headphones"}]},
-            {"name":"alsa_output.old-pactl","active_port":"analog-output-headphones",
-             "properties":{},"ports":[{"name":"analog-output-headphones"}]},
-            {"name":"bluez_output.00_1B_66.1","active_port":"headset-output",
+            {"name":"alsa_output.old-pactl","active_port":"[Out] Headphones",
+             "properties":{},"ports":[{"name":"[Out] Headphones"}]},
+            {"name":"alsa_output.typed","active_port":"port-2","properties":{},
+             "ports":[{"name":"port-2","type":"Headset"}]},
+            {"name":"bluez_output.00_1B_66.1","active_port":"output",
              "properties":{"device.form_factor":"headphone"},
-             "ports":[{"name":"headset-output","type":"Unknown"}]},
+             "ports":[{"name":"output","type":"Unknown"}]},
             {"name":"bluez_output.speaker.1","active_port":"speaker-output",
              "properties":{"device.form_factor":"speaker"},
              "ports":[{"name":"speaker-output","type":"Speaker"}]},
@@ -1884,6 +1892,7 @@ mod tests {
         assert!(headphones("alsa_output.pci.analog-stereo"));
         assert!(!headphones("alsa_output.laptop"));
         assert!(headphones("alsa_output.old-pactl"));
+        assert!(headphones("alsa_output.typed"));
         assert!(headphones("bluez_output.00_1B_66.1"));
         assert!(!headphones("bluez_output.speaker.1"));
         assert!(!headphones("alsa_output.hdmi"));
