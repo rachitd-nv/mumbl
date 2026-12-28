@@ -41,6 +41,9 @@ fn quieter(before: &SinkState, mode: RecordingPlayback) -> Option<SinkState> {
 
 /// Quiets the output or pauses players while `recording` holds.
 pub(crate) fn quiet(mode: RecordingPlayback, recording: impl Fn() -> bool) -> Option<Change> {
+    if !recording() {
+        return None;
+    }
     if mode == RecordingPlayback::Pause {
         let paused = pause_players(
             mumbl_platform::media_players(),
@@ -49,9 +52,6 @@ pub(crate) fn quiet(mode: RecordingPlayback, recording: impl Fn() -> bool) -> Op
             |p| mumbl_platform::set_media_player_playing(p, false),
         );
         return (!paused.is_empty()).then_some(Change::Paused(paused));
-    }
-    if !recording() {
-        return None;
     }
     let before = mumbl_platform::default_sink_state()?;
     let planned = quieter(&before, mode)?;
@@ -82,13 +82,13 @@ fn pause_players(
 ) -> Vec<String> {
     let mut paused = Vec::new();
     for player in players {
-        // Checked per player: each D-Bus call can take up to a second.
+        let playing = status(&player).as_deref() == Some("Playing");
+        // Checked after the status read, right before pausing: each D-Bus
+        // call can take up to a second, and the take may end meanwhile.
         if !recording() {
             break;
         }
-        if status(&player).as_deref() == Some("Playing")
-            && (pause(&player) || status(&player).as_deref() == Some("Paused"))
-        {
+        if playing && (pause(&player) || status(&player).as_deref() == Some("Paused")) {
             paused.push(player);
         }
     }
@@ -238,6 +238,19 @@ mod tests {
             |_| true,
         );
         assert_eq!(paused, names(&["music"]));
+
+        // The take ended during the status read: that player is not paused.
+        let ended = std::cell::Cell::new(false);
+        let paused = pause_players(
+            names(&["music"]),
+            || !ended.get(),
+            |_| {
+                ended.set(true);
+                Some("Playing".into())
+            },
+            |_| panic!("paused after the take ended"),
+        );
+        assert!(paused.is_empty());
 
         // The user pressed play on "slow" during the take; "gone" was closed
         // or didn't answer, so Play is tried and fails harmlessly if closed.
