@@ -41,6 +41,21 @@ mumblctl model remove large-v3
 
 `model use` verifies the installed copy before switching, like **Use**, and refuses while you are dictating. `model remove` refuses the model in use. Both accept the CLI names above, including `parakeet`, and refuse while Settings is installing or switching a model. They also accept the multilingual Whisper models `tiny`, `base`, `small` and `medium`, which Settings does not offer; `model list` shows those only once installed or in use. To download a model, use `mumblctl install-model NAME`, then `mumblctl model use NAME`.
 
+### Settings from the terminal
+
+With Mumbl running, `mumblctl settings` reads and changes the same settings as the Settings window:
+
+```bash
+mumblctl settings list                       # key = value, nested ones as group.key
+mumblctl settings list --json                # every setting as one JSON object
+mumblctl settings get indicator_position     # "bottom"
+mumblctl settings set indicator_position top
+mumblctl settings set text_cleanup.remove_fillers false
+mumblctl settings set language null          # back to detecting the language
+```
+
+`set` takes a JSON value, or plain text for text settings. Each change is saved right away and acts like its control in Settings: `compute_device` reloads the model, `shortcut_mode` takes `hold`, `tap`, `hold_or_double_tap` or `double_tap_only`, and `language` takes a code Settings offers or `null`. Settings that hold lists are changed elsewhere: phrase replacements and app styles in Settings, and the vocabulary in Settings or with `mumblctl vocabulary`. Switch models with `mumblctl model use`, and pick the microphone in Settings. Turn **Keep transcripts after quitting** on or off in Settings, since turning it off clears History.
+
 ### Parakeet Unified English
 
 If you already use Whisper, choose **Download** or **Use** under Parakeet Unified to switch. Mumbl checks the [731 MB Q8_0 conversion](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf) of [NVIDIA Parakeet Unified English](https://huggingface.co/nvidia/parakeet-unified-en-0.6b) against its pinned SHA-256 checksum. Recognition runs locally with [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp).
@@ -78,7 +93,7 @@ The Settings sidebar and **Diagnostics → Copy diagnostics** show the build. `v
    - **Hold or double-tap**: holding works as above. Double-tap the chord to keep recording until your next press. A single quick tap ends its take after the double-tap window (0.4 s), like a short hold.
    - **Double-tap**: double-tap the chord to start and press it once to finish. Holding or a single tap does nothing, so the chord never opens the microphone by accident.
 
-   In every mode except **Hold**, Escape cancels the recording. **Hold or tap** is the former **Tap to toggle** switch, and an older Mumbl still reads it. Older Mumbl versions treat the double-tap modes as **Hold**.
+   In every mode except **Hold**, Escape cancels the recording. In **Hold**, turn on **Audio → Recording → Escape cancels in Hold mode** to cancel with Escape too, including takes started from the dash or `mumblctl toggle`. On Wayland, Escape is seen only with [keyboard access](#enable-wayland-hold-to-talk). **Hold or tap** is the former **Tap to toggle** switch, and an older Mumbl still reads it. Older Mumbl versions treat the double-tap modes as **Hold**.
 5. The dash expands into a live volume waveform while recording and a small pulsing indicator while transcribing. Mumbl then copies the cleaned text and attempts automatic paste when the current desktop supports it. A recording stops by itself after 30 minutes, and what you said is still transcribed. Automatic transforms and voice prompts skip takes longer than about 1,000 words (or 1,000 characters in Chinese or Japanese) and insert them as dictated, because a local model could cut them short.
 
    To move the dash, choose **Dictation → Recording → Indicator**: **Bottom** (the default) or **Top**. Top needs an X display, which GNOME and KDE Wayland sessions provide through XWayland.
@@ -123,6 +138,10 @@ copy everything, or insert your last transcript. Its contents survive closing
 and reopening the window while Mumbl runs, but are not saved when you quit.
 Mumbl pastes directly into the focused editor where supported. If the text
 is missing, use **Insert last transcript**.
+
+## Tray icon
+
+Where the panel shows tray icons (KDE Plasma, Ubuntu's GNOME with its AppIndicator extension, and most other desktops), Mumbl adds one. Click it to open Settings, or open its menu for **Open Settings**, **Paste last dictation**, a **Speech model** list of your installed models, **Launch at login** and **Quit Mumbl**. Choosing a model switches to it as `mumblctl model use` does. If an action fails, Settings opens to show why. **Quit Mumbl** is greyed out while you dictate, so a click can't throw away a take. **Launch at login** writes Mumbl's own entry, `io.mumbl.Mumbl.desktop`, in `~/.config/autostart`; turning it off marks that entry hidden, which also overrides the entry the .deb installs for every user, and reinstalling with `install-user.sh` keeps it off. On a desktop without a tray, such as plain GNOME, Mumbl runs as before without the icon.
 
 ## Local text transforms
 
@@ -281,7 +300,7 @@ Turn on **Settings → Audio → Play sound cues** to hear a short tone when rec
 
 ## Quiet other sound while recording
 
-**Settings → Audio → Other sound while recording** can **Mute** your speakers or headphones, **Lower** them to a fifth of their volume, or **Pause media**, while you dictate. That stops music, videos and calls from playing over your voice. It starts once a take has recorded for 0.3 s, so a quick tap never touches the volume. When the recording stops, is cancelled or Mumbl quits, Mumbl puts back only what it changed: if you change the volume or unmute during the take, your change stays. Mute and Lower apply to the default output as it is 0.3 s into the take, using `pactl`; without `pactl` they change nothing. If that output is unplugged during the take, Mumbl can't put it back, and it may return muted or lowered. Playback keeps running while muted or lowered. **Pause media** instead pauses players that are playing, such as Spotify, VLC or a browser tab, through their media controls (MPRIS, using `dbus-send`), and when the take ends resumes only the ones Mumbl paused that are still paused: a player you resumed, stopped or closed during the take is left alone. Players without media controls keep playing, and without `dbus-send` nothing is paused. A player that takes more than a second to answer may stay paused after the take. If Mumbl crashes mid-take, set the volume back or resume your player yourself. The default is **Leave as is**.
+**Settings → Audio → Other sound while recording** can **Mute** your speakers or headphones, **Lower** them (**Lower to** sets how far, 20% of the volume by default), or **Pause media**, while you dictate. That stops music, videos and calls from playing over your voice. It starts once a take has recorded for 0.3 s, so a quick tap never touches the volume. When the recording stops, is cancelled or Mumbl quits, Mumbl puts back only what it changed: if you change the volume or unmute during the take, your change stays. Mute and Lower apply to the default output as it is 0.3 s into the take, using `pactl`; without `pactl` they change nothing. If that output is unplugged during the take, Mumbl can't put it back, and it may return muted or lowered. Turn on **Only on speakers** to leave the sound alone when it plays through headphones or a headset, which the microphone can't hear; Mumbl tells them apart from the output's port or device type in `pactl`, and quiets the sound or pauses media when it can't tell. Playback keeps running while muted or lowered. **Pause media** instead pauses players that are playing, such as Spotify, VLC or a browser tab, through their media controls (MPRIS, using `dbus-send`), and when the take ends resumes only the ones Mumbl paused that are still paused: a player you resumed, stopped or closed during the take is left alone. Players without media controls keep playing, and without `dbus-send` nothing is paused. A player that takes more than a second to answer may stay paused after the take. If Mumbl crashes mid-take, set the volume back or resume your player yourself. The default is **Leave as is**.
 
 ## Save an audio snippet
 
