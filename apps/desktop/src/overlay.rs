@@ -1193,6 +1193,10 @@ mod tests {
 
     fn exercise_dash(listener_ready: bool) {
         let shared = Arc::new(Shared::new());
+        // Recording refuses to start without an installed model.
+        let model = mumbl_asr::model_path(&lock(&shared.config).model);
+        fs::create_dir_all(model.parent().unwrap()).unwrap();
+        fs::write(&model, b"fake model").unwrap();
         shared
             .push_to_talk_ready
             .store(listener_ready, Ordering::SeqCst);
@@ -1241,9 +1245,14 @@ mod tests {
         draw(&mut app, vec![]);
         assert_eq!(lock(&shared.machine).phase(), SessionPhase::Recording);
         assert!(lock(&shared.recorder).is_some());
+        // The placeholder model cannot load in the background; any other
+        // error means the held button started a second take.
+        let error = lock(&shared.error).clone();
         assert!(
-            lock(&shared.error).is_none(),
-            "held button retriggered recording"
+            error
+                .as_deref()
+                .is_none_or(|e| e.starts_with("Could not load")),
+            "held button retriggered recording: {error:?}"
         );
         draw(&mut app, vec![button(false)]);
         assert!(!app.mouse_recording);

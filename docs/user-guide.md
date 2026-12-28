@@ -28,7 +28,7 @@ New profiles start with Parakeet Unified English. Upgrading preserves your saved
 
 Open **7 more models** for the other option, the multilingual Parakeet models below, and the English-only Whisper models Tiny (`tiny.en`, 75 MB), Base (`base.en`, 142 MB), Small (`small.en`, 466 MB) and Medium (`medium.en`, 1.5 GB). English-only models preserve your language preference for the next time you use a multilingual model.
 
-**Download** installs and selects a model. **Use** switches to an installed model. Open **…** beside an installed model to verify or repair it. Repairing another model also selects it. To remove a model, first switch to another one. The command `mumblctl install-model NAME` installs a verified copy without changing your selection.
+**Download** installs and selects a model. **Use** switches to an installed model. Open **…** beside an installed model to verify or repair it. Repairing another model also selects it. To remove a model, first switch to another one. The command `mumblctl install-model NAME` installs a verified copy without changing your selection. Until the selected model is installed, the dictation shortcut plays the error cue and says so instead of recording a take that could not be transcribed.
 
 From a terminal, with Mumbl running:
 
