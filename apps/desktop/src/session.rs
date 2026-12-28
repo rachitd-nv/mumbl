@@ -335,12 +335,17 @@ impl Shared {
         if !mumbl_asr::model_path(&model).is_file() {
             self.cue(crate::cues::Cue::Error);
             *lock(&self.selection_note) = Some(SelectionNote {
-                text: "Download a speech model first".into(),
+                // The dash pill fits 26 characters.
+                text: "Speech model not installed".into(),
                 failed: true,
                 until: Instant::now() + Duration::from_secs(5),
             });
-            self.repaint();
-            bail!("{model} is not installed. Download it in Settings → Dictation → Speech model.")
+            let message = format!(
+                "{model} is not installed. Download it in Settings → Dictation → Speech model."
+            );
+            // Also for mumblctl starts, whose own error only reaches a terminal.
+            self.set_error(message.clone());
+            bail!(message)
         }
         let focus = mumbl_platform::focused_window();
         // A rejected start must not change the target of an in-flight result.
@@ -1925,6 +1930,11 @@ mod tests {
             lock(&shared.selection_note)
                 .as_ref()
                 .is_some_and(|n| n.failed)
+        );
+        assert!(
+            lock(&shared.error)
+                .as_ref()
+                .is_some_and(|e| e.contains("Speech model"))
         );
         assert_eq!(lock(&shared.machine).phase(), SessionPhase::Idle);
         assert!(lock(&shared.recorder).is_none());
