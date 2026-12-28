@@ -303,6 +303,7 @@ fn run(shared: Arc<Shared>) {
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
         let action = match event {
+            Some(true) if !super::press_counts(&shared, &mut latch) => ChordAction::Nothing,
             Some(true) => {
                 let mode = lock(&shared.config).shortcut_mode();
                 let mut count = lock(&presses);
@@ -313,12 +314,11 @@ fn run(shared: Arc<Shared>) {
             None => ChordAction::Nothing,
         };
         match action {
-            // Paused from the tray; stopping a take still works.
-            ChordAction::Start if shared.shortcuts_paused.load(Ordering::SeqCst) => {}
-            ChordAction::Start => match shared.start_recording_with_id() {
-                Ok(id) => started_session = Some(id),
+            ChordAction::Start => match super::start_from_shortcut(&shared) {
+                Some(Ok(id)) => started_session = Some(id),
                 // Keep the last id: a late delayed stop's take still ends on release.
-                Err(error) => shared.set_error(format!("start push-to-talk: {error:#}")),
+                Some(Err(error)) => shared.set_error(format!("start push-to-talk: {error:#}")),
+                None => {}
             },
             ChordAction::Stop => {
                 if let Some(id) = started_session.take()

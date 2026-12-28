@@ -152,8 +152,13 @@ impl ksni::Tray for MumblTray {
         "io.mumbl.Mumbl".into()
     }
 
+    /// Shown on hover by most panels, so a forgotten pause is visible.
     fn title(&self) -> String {
-        "Mumbl".into()
+        if self.shortcuts_paused {
+            "Mumbl (shortcuts paused)".into()
+        } else {
+            "Mumbl".into()
+        }
     }
 
     fn icon_name(&self) -> String {
@@ -403,7 +408,9 @@ mod tests {
         click(&mut tray, "Open Settings");
         click(&mut tray, "Paste last dictation");
         click(&mut tray, "Pause shortcuts");
+        assert_eq!(tray.title(), "Mumbl (shortcuts paused)");
         click(&mut tray, "Resume shortcuts");
+        assert_eq!(tray.title(), "Mumbl");
         click(&mut tray, "Quit Mumbl");
         tray.activate(0, 0);
         assert_eq!(
