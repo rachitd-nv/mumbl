@@ -1195,6 +1195,8 @@ mod tests {
         let shared = Arc::new(Shared::new());
         // Recording refuses to start without an installed model.
         let model = mumbl_asr::model_path(&lock(&shared.config).model);
+        // Only ever inside the child's temporary HOME, never a real model.
+        assert!(model.starts_with(std::env::var("HOME").unwrap()));
         fs::create_dir_all(model.parent().unwrap()).unwrap();
         fs::write(&model, b"fake model").unwrap();
         shared
