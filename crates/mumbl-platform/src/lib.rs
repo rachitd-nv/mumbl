@@ -2050,10 +2050,7 @@ mod tests {
         let out = dir.path().join("out");
         fs::write(
             &helper,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}.args'\ncat > '{0}'\n",
-                out.display()
-            ),
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"${0%/*}/out.args\"\ncat > \"${0%/*}/out\"\n",
         )
         .unwrap();
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
