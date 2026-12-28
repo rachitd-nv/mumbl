@@ -512,6 +512,8 @@ impl eframe::App for MumblApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // The tray's Quit, unlike the one in Settings, closes without saving it.
+        self.flush_vocabulary();
         self.scratchpad_job = None;
         self.history_rewrite_job = None;
         self.shared.cancel();

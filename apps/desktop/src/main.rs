@@ -12,6 +12,7 @@ mod playback;
 mod session;
 mod settings;
 mod transforms;
+mod tray;
 
 use crate::control::start_control_server;
 use crate::input::{InputShape, start_push_to_talk};
@@ -36,6 +37,7 @@ fn main() -> Result<()> {
         }
     }
     start_control_server(shared.clone(), &socket)?;
+    tray::spawn(shared.clone());
     let monitor = mumbl_platform::active_monitor();
     // On Wayland the compositor decides where a top-level window goes and
     // ignores every dock/always-on-top/skip-taskbar hint, so the overlay ends

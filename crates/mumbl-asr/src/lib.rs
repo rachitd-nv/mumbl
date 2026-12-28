@@ -766,16 +766,20 @@ fn sibling_workers_for(model: &Path, device: ComputeDevice) -> Result<Vec<PathBu
         backend_name(env.as_deref(), device),
         directory.join(cpu),
         directory.join(gpu),
-        |gpu| {
-            gpu.is_file()
-                && Command::new("nvidia-smi")
-                    .arg("-L")
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .is_ok_and(|status| status.success())
-        },
+        |gpu| gpu.is_file() && nvidia_gpu_listed(Path::new("nvidia-smi"), NVIDIA_SMI_TIMEOUT),
     )
+}
+
+/// Long enough for a cold driver load; a wedged driver hangs `nvidia-smi` forever.
+// shortcut: each worker start probes again, so a driver that stays wedged
+// leaves one unkillable nvidia-smi per start; remember a timeout if that's seen.
+const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Whether `nvidia-smi -L` succeeds within `timeout`; a hung one is killed.
+fn nvidia_gpu_listed(program: &Path, timeout: Duration) -> bool {
+    let mut command = Command::new(program);
+    command.arg("-L");
+    mumbl_platform::bounded_status(command, timeout).unwrap_or(false)
 }
 
 /// Workers to try in order for a backend name (`MUMBL_ASR_BACKEND` or config).
@@ -801,6 +805,33 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_hung_nvidia_smi_is_killed_instead_of_blocking_worker_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let started = std::time::Instant::now();
+        let hung = fake("hung", "exec sleep 1000");
+        assert!(!nvidia_gpu_listed(&hung, Duration::from_millis(300)));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(nvidia_gpu_listed(
+            &fake("ok", "[ \"$1\" = -L ]"),
+            NVIDIA_SMI_TIMEOUT
+        ));
+        assert!(!nvidia_gpu_listed(
+            &fake("fails", "exit 9"),
+            NVIDIA_SMI_TIMEOUT
+        ));
+        assert!(!nvidia_gpu_listed(
+            &dir.path().join("absent"),
+            NVIDIA_SMI_TIMEOUT
+        ));
+    }
 
     #[test]
     fn the_compute_setting_picks_workers_unless_the_environment_overrides_it() {

@@ -19,20 +19,46 @@ pub(crate) struct Quieted {
     after: SinkState,
 }
 
+/// How the user asked for other sound to be quieted.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Quieting {
+    pub mode: RecordingPlayback,
+    /// Fraction of the volume Lower keeps.
+    pub duck: f32,
+    /// Checked by the caller before reading the volume, so a slow lookup
+    /// can't leave a stale volume to restore.
+    pub speakers_only: bool,
+}
+
+impl Quieting {
+    pub(crate) fn from_config(config: &mumbl_core::UserConfig) -> Self {
+        Self {
+            mode: config.recording_playback,
+            duck: config.recording_duck_volume,
+            speakers_only: config.speakers_only,
+        }
+    }
+}
+
 /// The state to set, or `None` when the output is already that quiet.
-fn quieter(before: &SinkState, mode: RecordingPlayback) -> Option<SinkState> {
+fn quieter(before: &SinkState, mode: RecordingPlayback, duck: f32) -> Option<SinkState> {
     let mut after = before.clone();
+    let duck = f64::from(duck.clamp(0., 1.));
     match mode {
         RecordingPlayback::Unchanged => return None,
         RecordingPlayback::Mute => after.muted = true,
-        RecordingPlayback::Lower => after.volumes.iter_mut().for_each(|v| *v /= 5),
+        RecordingPlayback::Lower => after
+            .volumes
+            .iter_mut()
+            .for_each(|v| *v = (f64::from(*v) * duck) as u32),
     }
     (after != *before).then_some(after)
 }
 
-pub(crate) fn quiet(mode: RecordingPlayback) -> Option<Quieted> {
-    let before = mumbl_platform::default_sink_state()?;
-    let planned = quieter(&before, mode)?;
+/// Quiets output `sink`, the default as the take started.
+pub(crate) fn quiet(how: Quieting, sink: String) -> Option<Quieted> {
+    let before = mumbl_platform::sink_state(sink)?;
+    let planned = quieter(&before, how.mode, how.duck)?;
     let applied = if planned.muted != before.muted {
         mumbl_platform::set_sink_mute(&before.name, true)
     } else {
@@ -142,19 +168,32 @@ mod tests {
     #[test]
     fn quiets_only_what_needs_it_and_restores_only_what_is_untouched() {
         let loud = sink(false, &[65536, 32768]);
-        assert_eq!(quieter(&loud, RecordingPlayback::Unchanged), None);
+        assert_eq!(quieter(&loud, RecordingPlayback::Unchanged, 0.2), None);
         assert_eq!(
-            quieter(&loud, RecordingPlayback::Mute),
+            quieter(&loud, RecordingPlayback::Mute, 0.2),
             Some(sink(true, &[65536, 32768]))
         );
         assert_eq!(
-            quieter(&loud, RecordingPlayback::Lower),
+            quieter(&loud, RecordingPlayback::Lower, 0.2),
             Some(sink(false, &[13107, 6553]))
         );
-        // Already muted or silent: nothing to change, so nothing to undo.
-        assert_eq!(quieter(&sink(true, &[100]), RecordingPlayback::Mute), None);
         assert_eq!(
-            quieter(&sink(false, &[0, 0]), RecordingPlayback::Lower),
+            quieter(&loud, RecordingPlayback::Lower, 0.5),
+            Some(sink(false, &[32768, 16384]))
+        );
+        // A hand-edited level out of range stays between silent and unchanged.
+        assert_eq!(
+            quieter(&loud, RecordingPlayback::Lower, -1.),
+            Some(sink(false, &[0, 0]))
+        );
+        assert_eq!(quieter(&loud, RecordingPlayback::Lower, 7.), None);
+        // Already muted or silent: nothing to change, so nothing to undo.
+        assert_eq!(
+            quieter(&sink(true, &[100]), RecordingPlayback::Mute, 0.2),
+            None
+        );
+        assert_eq!(
+            quieter(&sink(false, &[0, 0]), RecordingPlayback::Lower, 0.2),
             None
         );
 
@@ -214,7 +253,14 @@ mod tests {
     fn lowers_mutes_and_restores_the_real_default_output() {
         let start = mumbl_platform::default_sink_state().expect("pactl and a default output");
         for mode in [RecordingPlayback::Lower, RecordingPlayback::Mute] {
-            let quieted = quiet(mode);
+            let quieted = quiet(
+                Quieting {
+                    mode,
+                    duck: 0.2,
+                    speakers_only: false,
+                },
+                start.name.clone(),
+            );
             let during = mumbl_platform::sink_state(start.name.clone()).unwrap();
             if let Some(quieted) = quieted {
                 assert_ne!(during, start);
