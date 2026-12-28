@@ -245,19 +245,32 @@ pub fn set_sink_volumes(name: &str, volumes: &[u32]) -> bool {
     pactl_run(&args)
 }
 
-/// MPRIS media players (music apps, browsers playing video) that report
-/// `Playing`. Empty without `dbus-send` or a session bus.
-pub fn playing_media_players() -> Vec<String> {
-    let Some(names) = dbus_send(
-        "org.freedesktop.DBus",
-        &["/org/freedesktop/DBus", "org.freedesktop.DBus.ListNames"],
-    ) else {
+/// MPRIS media players (music apps, browsers playing video), by unique bus
+/// name, so a player that closes and is replaced under the same well-known
+/// name is never mistaken for it. Empty without `dbus-send` or a session bus.
+pub fn media_players() -> Vec<String> {
+    let bus = |args: &[&str]| {
+        let mut args_with_path = vec!["/org/freedesktop/DBus"];
+        args_with_path.extend_from_slice(args);
+        dbus_send("org.freedesktop.DBus", &args_with_path)
+    };
+    let Some(names) = bus(&["org.freedesktop.DBus.ListNames"]) else {
         return Vec::new();
     };
-    parse_media_players(&names)
-        .into_iter()
-        .filter(|name| media_player_status(name).as_deref() == Some("Playing"))
-        .collect()
+    let mut owners = Vec::new();
+    for name in parse_media_players(&names) {
+        let owner = bus(&[
+            "org.freedesktop.DBus.GetNameOwner",
+            &format!("string:{name}"),
+        ])
+        .as_deref()
+        .and_then(parse_dbus_string);
+        // One player can own several names.
+        if let Some(owner) = owner.filter(|o| !owners.contains(o)) {
+            owners.push(owner);
+        }
+    }
+    owners
 }
 
 /// `Playing`, `Paused` or `Stopped`; `None` once the player has gone.
