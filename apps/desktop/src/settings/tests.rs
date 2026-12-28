@@ -335,7 +335,8 @@ fn render_settings() {
             }
             if page == SettingsPage::Audio && size == DEFAULT {
                 lock(&app.shared.config).sound_effects = true;
-                capture(&mut app, "Sound cues", size, SessionPhase::Idle);
+                // Taller, so the Sound cues card is in view.
+                capture(&mut app, "Sound cues", [780, 900], SessionPhase::Idle);
                 lock(&app.shared.config).sound_effects = false;
                 lock(&app.shared.config).recording_playback = mumbl_core::RecordingPlayback::Lower;
                 capture(&mut app, "Lower playback", size, SessionPhase::Idle);

@@ -118,6 +118,38 @@ impl ChordLatch {
     }
 }
 
+/// The side-button shortcut held now. A press counts only on the grabbed
+/// button, and it lasts until that button's release, which the active grab
+/// still delivers after a change in Settings.
+#[derive(Default)]
+pub(crate) struct SideButton {
+    pressed: Option<u8>,
+}
+
+impl SideButton {
+    /// True when this press starts holding the shortcut.
+    pub(crate) fn press(&mut self, button: u8, grabbed: Option<u8>) -> bool {
+        let starts = self.pressed.is_none() && grabbed == Some(button);
+        if starts {
+            self.pressed = Some(button);
+        }
+        starts
+    }
+
+    /// True when this release ends holding the shortcut.
+    pub(crate) fn release(&mut self, button: u8) -> bool {
+        let ends = self.pressed == Some(button);
+        if ends {
+            self.pressed = None;
+        }
+        ends
+    }
+
+    pub(crate) fn held(&self) -> bool {
+        self.pressed.is_some()
+    }
+}
+
 /// Stops take `id` after [`DOUBLE_TAP`] unless the chord is pressed first.
 pub(crate) fn stop_unless_tapped_again(shared: &Arc<Shared>, id: u64, presses: &Presses) {
     let seen = *lock(presses);
@@ -337,13 +369,17 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
     shared.repaint();
 
     // A passive grab, so the side button that dictates doesn't also go Back
-    // in the browser. Only the chosen button is grabbed.
+    // in the browser. Only the chosen button is grabbed, and its presses come
+    // from the grab's core events: those use the logical (remapped) button
+    // and arrive only while Mumbl holds the grab.
     let mut grabbed: Option<u8> = None;
-    let grab_mouse_shortcut = |grabbed: &mut Option<u8>| -> Result<()> {
+    let mut chosen: Option<u8> = None;
+    let grab_mouse_shortcut = |grabbed: &mut Option<u8>, chosen: &mut Option<u8>| -> Result<()> {
         let wanted = lock(&shared.config).mouse_shortcut.x11_button();
-        if wanted == *grabbed {
+        if wanted == *chosen {
             return Ok(());
         }
+        *chosen = wanted;
         if let Some(old) = grabbed.take() {
             connection.ungrab_button(xproto::ButtonIndex::from(old), root, ModMask::ANY)?;
         }
@@ -361,18 +397,21 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
                     ModMask::ANY,
                 )?
                 .check();
-            if grab.is_err() {
-                shared.set_error(format!(
+            match grab {
+                Ok(()) => *grabbed = Some(button),
+                Err(_) => shared.set_error(format!(
                     "Another app already uses mouse button {button}, so it can't start dictation."
-                ));
+                )),
             }
         }
-        // Recorded even when the grab failed, so the error shows once per choice.
-        *grabbed = wanted;
         connection.flush()?;
         Ok(())
     };
-    grab_mouse_shortcut(&mut grabbed)?;
+    grab_mouse_shortcut(&mut grabbed, &mut chosen)?;
+    let fd = {
+        use std::os::fd::AsRawFd;
+        connection.stream().as_raw_fd()
+    };
 
     let keymap = || -> Result<[u8; 32]> { Ok(connection.query_keymap()?.reply()?.keys) };
     let any_down = |keys: &[u8], keycodes: &[u8]| {
@@ -396,33 +435,35 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
     };
 
     let mut held = false;
-    let mut button_down = false;
+    let mut side = SideButton::default();
     let mut latch = ChordLatch::default();
     let presses = Presses::default();
     let mut started = None;
     loop {
-        let event = connection
-            .wait_for_event()
-            .context("read X11 input events")?;
-        // shortcut: a new choice in Settings takes effect at the next key or
-        // click, so the very first side-button press after it may reach the
-        // focused app too; wake this thread on config changes if users notice.
-        let before = grabbed;
-        grab_mouse_shortcut(&mut grabbed)?;
-        // A button that is no longer the shortcut can't be held.
-        button_down &= grabbed == before;
+        grab_mouse_shortcut(&mut grabbed, &mut chosen)?;
+        let Some(event) = connection
+            .poll_for_event()
+            .context("read X11 input events")?
+        else {
+            // Wake at least every 250 ms, so a new mouse-button choice takes
+            // effect before the next click.
+            let mut poll = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd for the connection's open socket.
+            unsafe { libc::poll(&mut poll, 1, 250) };
+            continue;
+        };
         let trigger = match &event {
             Event::XinputRawKeyPress(key) | Event::XinputRawKeyRelease(key)
                 if is_chord_key(key.detail) =>
             {
-                Some(chord_down()? || button_down)
+                Some(chord_down()? || side.held())
             }
-            Event::XinputRawButtonPress(button) | Event::XinputRawButtonRelease(button)
-                if grabbed.is_some_and(|b| u32::from(b) == button.detail) =>
-            {
-                button_down = matches!(event, Event::XinputRawButtonPress(_));
-                Some(button_down || chord_down()?)
-            }
+            Event::ButtonPress(button) if side.press(button.detail, grabbed) => Some(true),
+            Event::ButtonRelease(button) if side.release(button.detail) => Some(chord_down()?),
             _ => None,
         };
         match event {
@@ -535,6 +576,21 @@ mod tests {
         }
         let old: UserConfig = serde_json::from_str(r#"{"model":"tiny.en"}"#).unwrap();
         assert!(!old.cancel_any_mode);
+    }
+
+    #[test]
+    fn side_button_counts_only_the_grabbed_button_through_its_release() {
+        let mut side = SideButton::default();
+        // Not grabbed (Off, or another app holds the grab): never a press.
+        assert!(!side.press(8, None));
+        assert!(!side.press(9, Some(8)));
+        assert!(side.press(8, Some(8)) && side.held());
+        // A second press while held is not a new press.
+        assert!(!side.press(8, Some(8)));
+        // Settings switched to Off mid-hold: the release still ends the hold.
+        assert!(!side.release(9));
+        assert!(side.release(8) && !side.held());
+        assert!(!side.release(8));
     }
 
     #[test]
