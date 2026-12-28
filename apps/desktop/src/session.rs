@@ -293,6 +293,12 @@ impl Shared {
         self.repaint();
     }
 
+    /// Holding the worker slot makes a start skip its background prewarm.
+    #[cfg(test)]
+    pub(crate) fn hold_worker(&self) -> MutexGuard<'_, Option<(PathBuf, WorkerClient)>> {
+        lock(&self.worker)
+    }
+
     pub(crate) fn set_error(&self, value: impl Into<String>) {
         *lock(&self.error) = Some(value.into());
         self.repaint();
@@ -328,7 +334,13 @@ impl Shared {
         let model = lock(&self.config).model.clone();
         if !mumbl_asr::model_path(&model).is_file() {
             self.cue(crate::cues::Cue::Error);
-            bail!("{model} is not installed. Download it in Settings → Model.")
+            *lock(&self.selection_note) = Some(SelectionNote {
+                text: "Download a speech model first".into(),
+                failed: true,
+                until: Instant::now() + Duration::from_secs(5),
+            });
+            self.repaint();
+            bail!("{model} is not installed. Download it in Settings → Dictation → Speech model.")
         }
         let focus = mumbl_platform::focused_window();
         // A rejected start must not change the target of an in-flight result.
@@ -1881,7 +1893,7 @@ mod tests {
             let parec = dir.path().join("parec");
             fs::write(
                 &parec,
-                "#!/bin/sh\ntouch \"${0%/*}/recorded\"\nexec sleep 5\n",
+                "#!/bin/sh\n: > \"${0%/*}/recorded\"\nexec /bin/sleep 5\n",
             )
             .unwrap();
             fs::set_permissions(&parec, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1908,7 +1920,12 @@ mod tests {
         let home = PathBuf::from(std::env::var(CHILD_HOME).unwrap());
         let shared = isolated_shared(home.join("history.jsonl"));
         let error = shared.start_take(false).unwrap_err();
-        assert!(error.to_string().contains("Settings → Model"), "{error}");
+        assert!(error.to_string().contains("Speech model"), "{error}");
+        assert!(
+            lock(&shared.selection_note)
+                .as_ref()
+                .is_some_and(|n| n.failed)
+        );
         assert_eq!(lock(&shared.machine).phase(), SessionPhase::Idle);
         assert!(lock(&shared.recorder).is_none());
     }

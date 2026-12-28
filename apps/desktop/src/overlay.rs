@@ -1239,21 +1239,20 @@ mod tests {
         assert!(!shared.mouse_release_pending.load(Ordering::SeqCst));
         assert!(lock(&shared.recorder).is_none());
 
+        // Hold the worker slot so starting skips the background prewarm,
+        // which cannot load the placeholder model.
+        let worker = shared.hold_worker();
         draw(&mut app, vec![button(true)]);
         assert!(app.mouse_recording);
         assert!(!shared.mouse_release_pending.load(Ordering::SeqCst));
         draw(&mut app, vec![]);
         assert_eq!(lock(&shared.machine).phase(), SessionPhase::Recording);
         assert!(lock(&shared.recorder).is_some());
-        // The placeholder model cannot load in the background; any other
-        // error means the held button started a second take.
-        let error = lock(&shared.error).clone();
         assert!(
-            error
-                .as_deref()
-                .is_none_or(|e| e.starts_with("Could not load")),
-            "held button retriggered recording: {error:?}"
+            lock(&shared.error).is_none(),
+            "held button retriggered recording"
         );
+        drop(worker);
         draw(&mut app, vec![button(false)]);
         assert!(!app.mouse_recording);
         assert!(lock(&shared.recorder).is_none());
