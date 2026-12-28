@@ -303,7 +303,9 @@ fn run(shared: Arc<Shared>) {
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
         let action = match event {
-            Some(true) if !super::press_counts(&shared, &mut latch) => ChordAction::Nothing,
+            Some(true) if !super::press_counts(&shared, &mut latch, started_session) => {
+                ChordAction::Nothing
+            }
             Some(true) => {
                 let mode = lock(&shared.config).shortcut_mode();
                 let mut count = lock(&presses);

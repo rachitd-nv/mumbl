@@ -119,10 +119,15 @@ impl ChordLatch {
 }
 
 /// Whether a shortcut press counts. While paused from the tray it counts only
-/// to finish a take already recording, and an idle press clears the latch so
-/// no tap from the pause carries over to after Resume.
-pub(crate) fn press_counts(shared: &Shared, latch: &mut ChordLatch) -> bool {
-    let ignored = shared.shortcuts_paused.load(Ordering::SeqCst) && !is_recording(shared);
+/// on the take the shortcut itself started (`started`) while that records;
+/// any other press clears the latch, so no tap from the pause carries over
+/// to after Resume.
+pub(crate) fn press_counts(shared: &Shared, latch: &mut ChordLatch, started: Option<u64>) -> bool {
+    let own_take = {
+        let machine = lock(&shared.machine);
+        machine.phase() == SessionPhase::Recording && Some(machine.id()) == started
+    };
+    let ignored = shared.shortcuts_paused.load(Ordering::SeqCst) && !own_take;
     if ignored {
         *latch = ChordLatch::default();
     }
@@ -388,7 +393,7 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
                 let down = chord_down()?;
                 let action = if down && !held {
                     held = true;
-                    if !press_counts(&shared, &mut latch) {
+                    if !press_counts(&shared, &mut latch, started) {
                         continue;
                     }
                     let mode = lock(&shared.config).shortcut_mode();
@@ -515,10 +520,18 @@ mod tests {
         let mode = ShortcutMode::DoubleTapOnly;
         assert_eq!(latch.press(ms(0), false, mode), ChordAction::Nothing);
         assert_eq!(latch.release(ms(50)), ChordAction::Nothing);
-        assert!(!press_counts(&shared, &mut latch));
+        assert!(!press_counts(&shared, &mut latch, None));
         shared.shortcuts_paused.store(false, Ordering::SeqCst);
-        assert!(press_counts(&shared, &mut latch));
+        assert!(press_counts(&shared, &mut latch, None));
         assert_eq!(latch.press(ms(150), false, mode), ChordAction::Nothing);
+
+        // While a take started elsewhere (dash, mumblctl) records, a paused
+        // press is ignored too; only the shortcut's own take counts.
+        let id = lock(&shared.machine).start().unwrap();
+        shared.shortcuts_paused.store(true, Ordering::SeqCst);
+        assert!(!press_counts(&shared, &mut latch, None));
+        assert!(!press_counts(&shared, &mut latch, Some(id + 1)));
+        assert!(press_counts(&shared, &mut latch, Some(id)));
     }
 
     #[test]
