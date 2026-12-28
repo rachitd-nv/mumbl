@@ -33,10 +33,15 @@ fn quieter(before: &SinkState, mode: RecordingPlayback) -> Option<SinkState> {
     (after != *before).then_some(after)
 }
 
-pub(crate) fn quiet(mode: RecordingPlayback) -> Option<Quieted> {
+/// Quiets the output or pauses players while `recording` holds.
+pub(crate) fn quiet(mode: RecordingPlayback, recording: impl Fn() -> bool) -> Option<Quieted> {
+    if !recording() {
+        return None;
+    }
     if mode == RecordingPlayback::Pause {
         let paused = pause_playing(
             mumbl_platform::mpris_players(),
+            recording,
             mumbl_platform::mpris_status,
             |player| mumbl_platform::mpris_call(player, "Pause"),
         );
@@ -60,18 +65,28 @@ pub(crate) fn quiet(mode: RecordingPlayback) -> Option<Quieted> {
     Some(Quieted::Output { before, after })
 }
 
-/// Pauses each player that is playing and returns those it paused. A pause
-/// that timed out still counts if the player now reads as paused.
+/// Pauses each player that is playing, until the take stops recording, and
+/// returns those it paused. A pause that timed out still counts if the player
+/// now reads as paused.
 fn pause_playing(
     players: Vec<String>,
+    recording: impl Fn() -> bool,
     status: impl Fn(&str) -> Option<String>,
     pause: impl Fn(&str) -> bool,
 ) -> Vec<String> {
-    players
-        .into_iter()
-        .filter(|player| status(player).as_deref() == Some("Playing"))
-        .filter(|player| pause(player) || status(player).as_deref() == Some("Paused"))
-        .collect()
+    let mut paused = Vec::new();
+    for player in players {
+        let playing = status(&player).as_deref() == Some("Playing");
+        // Checked after the status read, right before pausing: each D-Bus
+        // call can take up to a second, and the take may end meanwhile.
+        if !recording() {
+            break;
+        }
+        if playing && (pause(&player) || status(&player).as_deref() == Some("Paused")) {
+            paused.push(player);
+        }
+    }
+    paused
 }
 
 /// Plays each player Mumbl paused that is still paused, so one the user
@@ -203,13 +218,18 @@ mod tests {
         ]
         .map(String::from)
         .to_vec();
-        let paused = pause_playing(names, read, |p| {
-            // "slow" times out but pauses; "stuck" times out and keeps playing.
-            if p != "org.mpris.MediaPlayer2.stuck" {
-                status.borrow_mut().insert(p.to_owned(), "Paused");
-            }
-            !p.ends_with("slow") && !p.ends_with("stuck")
-        });
+        let paused = pause_playing(
+            names.clone(),
+            || true,
+            read,
+            |p| {
+                // "slow" times out but pauses; "stuck" times out and keeps playing.
+                if p != "org.mpris.MediaPlayer2.stuck" {
+                    status.borrow_mut().insert(p.to_owned(), "Paused");
+                }
+                !p.ends_with("slow") && !p.ends_with("stuck")
+            },
+        );
         assert_eq!(
             paused,
             [
@@ -227,6 +247,26 @@ mod tests {
         resume_paused(&paused, read, |p| played.push(p.to_owned()));
         // VLC was already paused, so Mumbl never touches it.
         assert_eq!(played, ["org.mpris.MediaPlayer2.spotify"]);
+
+        // All playing; the take ends during the third status read, so the
+        // third and later players are never paused.
+        let reads = std::cell::Cell::new(0);
+        let ended = pause_playing(
+            names,
+            || reads.get() < 3,
+            |_| {
+                reads.set(reads.get() + 1);
+                Some("Playing".into())
+            },
+            |_| true,
+        );
+        assert_eq!(
+            ended,
+            [
+                "org.mpris.MediaPlayer2.spotify",
+                "org.mpris.MediaPlayer2.vlc"
+            ]
+        );
     }
 
     fn sink(muted: bool, volumes: &[u32]) -> SinkState {
@@ -311,7 +351,7 @@ mod tests {
     fn lowers_mutes_and_restores_the_real_default_output() {
         let start = mumbl_platform::default_sink_state().expect("pactl and a default output");
         for mode in [RecordingPlayback::Lower, RecordingPlayback::Mute] {
-            let quieted = quiet(mode);
+            let quieted = quiet(mode, || true);
             let during = mumbl_platform::sink_state(start.name.clone()).unwrap();
             if let Some(quieted) = quieted {
                 assert_ne!(during, start);

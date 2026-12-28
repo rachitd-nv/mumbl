@@ -245,22 +245,34 @@ pub fn set_sink_volumes(name: &str, volumes: &[u32]) -> bool {
     pactl_run(&args)
 }
 
-/// Media players on the session bus, such as `org.mpris.MediaPlayer2.spotify`.
-/// Empty without `dbus-send`.
+/// Media players on the session bus, by unique bus name (`:1.107`), so a
+/// player that closes and is replaced under the same well-known name is never
+/// mistaken for it. Empty without `dbus-send`.
 pub fn mpris_players() -> Vec<String> {
-    dbus_send(&[
-        "--dest=org.freedesktop.DBus",
-        "/org/freedesktop/DBus",
-        "org.freedesktop.DBus.ListNames",
-    ])
-    .map(|out| parse_dbus_strings(&out))
-    .unwrap_or_default()
-    .into_iter()
-    // playerctld mirrors another player, so acting on it would act twice.
-    .filter(|name| {
-        name.starts_with("org.mpris.MediaPlayer2.") && name != "org.mpris.MediaPlayer2.playerctld"
-    })
-    .collect()
+    let bus = |args: &[&str]| {
+        let mut all = vec!["--dest=org.freedesktop.DBus", "/org/freedesktop/DBus"];
+        all.extend_from_slice(args);
+        dbus_send(&all).map(|out| parse_dbus_strings(&out))
+    };
+    let mut owners = Vec::new();
+    for name in bus(&["org.freedesktop.DBus.ListNames"]).unwrap_or_default() {
+        // playerctld mirrors another player, so acting on it would act twice.
+        if !name.starts_with("org.mpris.MediaPlayer2.")
+            || name == "org.mpris.MediaPlayer2.playerctld"
+        {
+            continue;
+        }
+        let owner = bus(&[
+            "org.freedesktop.DBus.GetNameOwner",
+            &format!("string:{name}"),
+        ])
+        .and_then(|out| out.into_iter().next());
+        // One player can own several names.
+        if let Some(owner) = owner.filter(|o| !owners.contains(o)) {
+            owners.push(owner);
+        }
+    }
+    owners
 }
 
 /// `Playing`, `Paused` or `Stopped`; `None` if the player is gone or slow.

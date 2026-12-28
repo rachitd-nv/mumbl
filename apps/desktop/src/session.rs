@@ -391,12 +391,13 @@ impl Shared {
                 // Held while changing the volume: a restore after the take
                 // ends waits for this, and then undoes it.
                 let mut slot = lock(&shared.playback);
-                let recording = {
+                // Re-checked during quieting: pausing players can take seconds.
+                let recording = || {
                     let machine = lock(&shared.machine);
                     machine.id() == id && machine.phase() == SessionPhase::Recording
                 };
-                if recording && slot.is_none() {
-                    *slot = crate::playback::quiet(mode).map(|q| (id, q));
+                if slot.is_none() {
+                    *slot = crate::playback::quiet(mode, recording).map(|q| (id, q));
                 }
             });
     }
