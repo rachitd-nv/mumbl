@@ -1,5 +1,5 @@
-//! X11 input: the hold-to-talk chord and dash button release via XInput2 raw
-//! events, and the overlay window's input shape.
+//! X11 input: the hold-to-talk chord, an optional mouse side button and dash
+//! button release via XInput2 raw events, and the overlay window's input shape.
 
 use crate::session::{Shared, lock};
 use anyhow::{Context, Result, bail};
@@ -248,7 +248,7 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
         protocol::{
             Event,
             xinput::{self, ConnectionExt as _, Device, EventMask, XIEventMask},
-            xproto::ConnectionExt as _,
+            xproto::{self, ConnectionExt as _, GrabMode, ModMask},
         },
     };
 
@@ -333,7 +333,46 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
         .check()
         .context("subscribe to XInput2 raw events")?;
     shared.push_to_talk_ready.store(true, Ordering::SeqCst);
+    shared.x11_input_ready.store(true, Ordering::SeqCst);
     shared.repaint();
+
+    // A passive grab, so the side button that dictates doesn't also go Back
+    // in the browser. Only the chosen button is grabbed.
+    let mut grabbed: Option<u8> = None;
+    let grab_mouse_shortcut = |grabbed: &mut Option<u8>| -> Result<()> {
+        let wanted = lock(&shared.config).mouse_shortcut.x11_button();
+        if wanted == *grabbed {
+            return Ok(());
+        }
+        if let Some(old) = grabbed.take() {
+            connection.ungrab_button(xproto::ButtonIndex::from(old), root, ModMask::ANY)?;
+        }
+        if let Some(button) = wanted {
+            let grab = connection
+                .grab_button(
+                    false,
+                    root,
+                    xproto::EventMask::BUTTON_PRESS | xproto::EventMask::BUTTON_RELEASE,
+                    GrabMode::ASYNC,
+                    GrabMode::ASYNC,
+                    x11rb::NONE,
+                    x11rb::NONE,
+                    xproto::ButtonIndex::from(button),
+                    ModMask::ANY,
+                )?
+                .check();
+            if grab.is_err() {
+                shared.set_error(format!(
+                    "Another app already uses mouse button {button}, so it can't start dictation."
+                ));
+            }
+        }
+        // Recorded even when the grab failed, so the error shows once per choice.
+        *grabbed = wanted;
+        connection.flush()?;
+        Ok(())
+    };
+    grab_mouse_shortcut(&mut grabbed)?;
 
     let keymap = || -> Result<[u8; 32]> { Ok(connection.query_keymap()?.reply()?.keys) };
     let any_down = |keys: &[u8], keycodes: &[u8]| {
@@ -357,6 +396,7 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
     };
 
     let mut held = false;
+    let mut button_down = false;
     let mut latch = ChordLatch::default();
     let presses = Presses::default();
     let mut started = None;
@@ -364,11 +404,29 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
         let event = connection
             .wait_for_event()
             .context("read X11 input events")?;
-        match event {
+        // shortcut: a new choice in Settings takes effect at the next key or
+        // click, so the very first side-button press after it may reach the
+        // focused app too; wake this thread on config changes if users notice.
+        let before = grabbed;
+        grab_mouse_shortcut(&mut grabbed)?;
+        // A button that is no longer the shortcut can't be held.
+        button_down &= grabbed == before;
+        let trigger = match &event {
             Event::XinputRawKeyPress(key) | Event::XinputRawKeyRelease(key)
                 if is_chord_key(key.detail) =>
             {
-                let down = chord_down()?;
+                Some(chord_down()? || button_down)
+            }
+            Event::XinputRawButtonPress(button) | Event::XinputRawButtonRelease(button)
+                if grabbed.is_some_and(|b| u32::from(b) == button.detail) =>
+            {
+                button_down = matches!(event, Event::XinputRawButtonPress(_));
+                Some(button_down || chord_down()?)
+            }
+            _ => None,
+        };
+        match event {
+            _ if let Some(down) = trigger => {
                 let action = if down && !held {
                     held = true;
                     let mode = lock(&shared.config).shortcut_mode();
@@ -447,6 +505,7 @@ pub(crate) fn start_push_to_talk(shared: Arc<Shared>) {
         .spawn(move || {
             if let Err(error) = run_x11_input_events(worker.clone()) {
                 worker.push_to_talk_ready.store(false, Ordering::SeqCst);
+                worker.x11_input_ready.store(false, Ordering::SeqCst);
                 worker.mouse_release_pending.store(false, Ordering::SeqCst);
                 worker.set_error(format!("push-to-talk unavailable: {error:#}"));
             }

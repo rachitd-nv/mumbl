@@ -20,6 +20,7 @@ fn fixture(page: SettingsPage, device: &str) -> MumblApp {
     shared.config_path = "/home/demo/.config/mumbl/config.json".into();
     let shared = Arc::new(shared);
     shared.push_to_talk_ready.store(true, Ordering::SeqCst);
+    shared.x11_input_ready.store(true, Ordering::SeqCst);
     let mut app = MumblApp::new(shared, None, None);
     app.settings_page = page;
     let sources = vec![mumbl_platform::AudioSource {

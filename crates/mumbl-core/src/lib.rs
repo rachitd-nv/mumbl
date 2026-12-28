@@ -66,6 +66,37 @@ impl IndicatorPosition {
     }
 }
 
+/// A mouse side button that works like the hold-to-talk chord (X11 only).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseShortcut {
+    #[default]
+    Off,
+    Back,
+    Forward,
+}
+
+impl MouseShortcut {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Back, Self::Forward];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Back => "Back side button",
+            Self::Forward => "Forward side button",
+        }
+    }
+
+    /// The X11 button number. 4–7 are the scroll wheel, so side buttons are 8 and 9.
+    pub fn x11_button(self) -> Option<u8> {
+        match self {
+            Self::Off => None,
+            Self::Back => Some(8),
+            Self::Forward => Some(9),
+        }
+    }
+}
+
 /// How the hold-to-talk chord starts and ends a recording.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -326,6 +357,9 @@ pub struct UserConfig {
     /// Escape also cancels in Hold mode, where it otherwise does nothing.
     #[serde(default)]
     pub cancel_any_mode: bool,
+    /// A mouse side button that also starts and stops dictation, on X11.
+    #[serde(default)]
+    pub mouse_shortcut: MouseShortcut,
     /// Optional short signature appended to dictated text (never in terminals).
     #[serde(default)]
     pub dictation_signature: String,
@@ -598,6 +632,7 @@ impl Default for UserConfig {
             tap_to_toggle: false,
             shortcut_mode: None,
             cancel_any_mode: false,
+            mouse_shortcut: MouseShortcut::Off,
             dictation_signature: String::new(),
             sound_effects: false,
             avoid_bluetooth_microphone: true,
@@ -1618,6 +1653,19 @@ mod tests {
         assert!(!config.remove_vocabulary("NeMo"));
         assert!(config.vocabulary_sounds_like.is_empty());
         assert_eq!(config.vocabulary, ["Vim"]);
+    }
+
+    #[test]
+    fn mouse_shortcut_defaults_off_and_round_trips() {
+        let old: UserConfig = serde_json::from_str(r#"{"model":"tiny.en"}"#).unwrap();
+        assert_eq!(old.mouse_shortcut, MouseShortcut::Off);
+        assert_eq!(MouseShortcut::Off.x11_button(), None);
+        let changed = old.with_setting("mouse_shortcut", "forward").unwrap();
+        assert_eq!(changed.mouse_shortcut.x11_button(), Some(9));
+        let saved = serde_json::to_string(&changed).unwrap();
+        let loaded: UserConfig = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.mouse_shortcut, MouseShortcut::Forward);
+        assert_eq!(MouseShortcut::Back.x11_button(), Some(8));
     }
 
     #[test]

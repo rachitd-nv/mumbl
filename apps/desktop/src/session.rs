@@ -133,6 +133,8 @@ pub(crate) struct Shared {
     last_take_available: AtomicBool,
     pub(crate) model_installing: AtomicBool,
     pub(crate) push_to_talk_ready: AtomicBool,
+    /// The X11 listener is running, so a mouse side button can be the shortcut.
+    pub(crate) x11_input_ready: AtomicBool,
     /// A recording was started by holding the dash; the X11 input thread stops
     /// it when the left button is released anywhere on screen.
     pub(crate) mouse_release_pending: AtomicBool,
@@ -264,6 +266,7 @@ impl Shared {
             last_take_available: AtomicBool::new(false),
             model_installing: AtomicBool::new(false),
             push_to_talk_ready: AtomicBool::new(false),
+            x11_input_ready: AtomicBool::new(false),
             mouse_release_pending: AtomicBool::new(false),
             escape_cancelled_at: Mutex::new(None),
             last_deselect_input: AtomicU32::new(0),

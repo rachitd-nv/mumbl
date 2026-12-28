@@ -37,6 +37,39 @@ impl MumblApp {
                 self.edit_config(|c| c.cancel_any_mode = cancel);
             }
             rule(ui);
+            let x11 = self.shared.x11_input_ready.load(Ordering::SeqCst);
+            let current = lock(&self.shared.config).mouse_shortcut;
+            let mut next = current;
+            control_row(
+                ui,
+                "Mouse button to dictate",
+                if x11 {
+                    "Works like Ctrl + Super, in the same shortcut mode."
+                } else {
+                    "Requires an X11 session."
+                },
+                170.,
+                |ui| {
+                    ui.add_enabled_ui(x11, |ui| {
+                        let response = value_button(
+                            ui,
+                            "Mouse button to dictate",
+                            current.label(),
+                            Icon::Down,
+                        );
+                        picker(
+                            &response,
+                            190.,
+                            &mut next,
+                            mumbl_core::MouseShortcut::ALL.map(|m| (m, m.label())),
+                        );
+                    });
+                },
+            );
+            if next != current {
+                self.edit_config(|c| c.mouse_shortcut = next);
+            }
+            rule(ui);
             let current = lock(&self.shared.config).recording_playback;
             let mut next = current;
             control_row(
