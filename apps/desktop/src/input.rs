@@ -382,6 +382,8 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
                     ChordAction::Nothing
                 };
                 match action {
+                    // Paused from the tray; stopping a take still works.
+                    ChordAction::Start if shared.shortcuts_paused.load(Ordering::SeqCst) => {}
                     ChordAction::Start => match shared.start_recording_with_id() {
                         Ok(id) => started = Some(id),
                         // Keep the last id: a late delayed stop's take still ends on release.

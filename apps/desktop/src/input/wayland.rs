@@ -313,6 +313,8 @@ fn run(shared: Arc<Shared>) {
             None => ChordAction::Nothing,
         };
         match action {
+            // Paused from the tray; stopping a take still works.
+            ChordAction::Start if shared.shortcuts_paused.load(Ordering::SeqCst) => {}
             ChordAction::Start => match shared.start_recording_with_id() {
                 Ok(id) => started_session = Some(id),
                 // Keep the last id: a late delayed stop's take still ends on release.
