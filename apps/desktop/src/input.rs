@@ -400,7 +400,7 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
             match grab {
                 Ok(()) => *grabbed = Some(button),
                 Err(_) => shared.set_error(format!(
-                    "Another app already uses mouse button {button}, so it can't start dictation."
+                    "Another app already uses mouse button {button}, so it can't start dictation. Close that app, then choose the button again."
                 )),
             }
         }
