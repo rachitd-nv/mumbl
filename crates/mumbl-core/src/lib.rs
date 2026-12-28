@@ -323,6 +323,9 @@ pub struct UserConfig {
     /// Always written, so a save replaces a value this build can't read.
     #[serde(default)]
     pub shortcut_mode: Option<ShortcutMode>,
+    /// Escape also cancels in Hold mode, where it otherwise does nothing.
+    #[serde(default)]
+    pub cancel_any_mode: bool,
     /// Optional short signature appended to dictated text (never in terminals).
     #[serde(default)]
     pub dictation_signature: String,
@@ -355,10 +358,21 @@ pub struct UserConfig {
     /// What happens to other sound (music, videos, calls) while recording.
     #[serde(default)]
     pub recording_playback: RecordingPlayback,
+    /// Lower sets the output to this fraction of its volume, 0.0 to 1.0.
+    #[serde(default = "default_duck_volume")]
+    pub recording_duck_volume: f32,
+    /// Leave the sound alone when it plays through headphones, which the
+    /// microphone can't hear.
+    #[serde(default)]
+    pub speakers_only: bool,
 }
 
 fn default_sound_volume() -> f32 {
     0.5
+}
+
+fn default_duck_volume() -> f32 {
+    0.2
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -385,6 +399,12 @@ impl SoundTheme {
     }
 }
 
+fn setting_pointer(key: &str) -> String {
+    key.split('.').fold(String::new(), |pointer, part| {
+        format!("{pointer}/{}", part.replace('~', "~0").replace('/', "~1"))
+    })
+}
+
 /// What Mumbl does to the speakers' volume while a take records.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -392,7 +412,7 @@ pub enum RecordingPlayback {
     #[default]
     Unchanged,
     Mute,
-    /// Lower to a fifth of the current volume.
+    /// Lower to [`UserConfig::recording_duck_volume`] of the current volume.
     Lower,
 }
 
@@ -413,6 +433,52 @@ fn default_true() -> bool {
 }
 
 impl UserConfig {
+    /// One setting as JSON, by its config key; `a.b` reaches a nested one.
+    /// Only groups are entered, never a list's items.
+    pub fn setting(&self, key: &str) -> Option<serde_json::Value> {
+        let all = serde_json::to_value(self).ok()?;
+        key.split('.')
+            .try_fold(&all, |node, part| node.as_object()?.get(part))
+            .cloned()
+    }
+
+    /// This configuration with one setting changed. `value` is JSON, or else
+    /// taken as a string. Lists and groups have their own commands, so only
+    /// single values change here.
+    pub fn with_setting(&self, key: &str, value: &str) -> Result<Self, String> {
+        let current = self
+            .setting(key)
+            .ok_or_else(|| format!("Unknown setting {key}. mumblctl settings list shows them."))?;
+        if current.is_array() || current.is_object() {
+            return Err(format!(
+                "{key} holds several values. Change it in Settings or with its own mumblctl command."
+            ));
+        }
+        let pointer = setting_pointer(key);
+        let with = |value: serde_json::Value| -> Result<Self, serde_json::Error> {
+            let given_null = value.is_null();
+            let mut all = serde_json::to_value(self)?;
+            if let Some(slot) = all.pointer_mut(&pointer) {
+                *slot = value;
+            }
+            let next: Self = serde_json::from_value(all)?;
+            // A number too large for its type would be saved as null and break loading.
+            match next.setting(key) {
+                Some(serde_json::Value::Null) if !given_null => {
+                    Err(serde::de::Error::custom("out of range"))
+                }
+                _ => Ok(next),
+            }
+        };
+        let text = serde_json::Value::String(value.to_owned());
+        serde_json::from_str(value)
+            .map_err(serde::de::Error::custom)
+            .and_then(&with)
+            // `123` or `true` for a text setting means that text.
+            .or_else(|error| with(text).map_err(|_| error))
+            .map_err(|e| format!("Invalid value for {key}: {e}"))
+    }
+
     /// The chosen shortcut mode, falling back to the older tap-to-toggle switch.
     pub fn shortcut_mode(&self) -> ShortcutMode {
         self.shortcut_mode.unwrap_or(if self.tap_to_toggle {
@@ -531,10 +597,13 @@ impl Default for UserConfig {
             setup_done: false,
             tap_to_toggle: false,
             shortcut_mode: None,
+            cancel_any_mode: false,
             dictation_signature: String::new(),
             sound_effects: false,
             avoid_bluetooth_microphone: true,
             recording_playback: RecordingPlayback::default(),
+            recording_duck_volume: default_duck_volume(),
+            speakers_only: false,
             sound_effect_volume: default_sound_volume(),
             sound_theme: SoundTheme::default(),
             indicator_position: IndicatorPosition::Bottom,
@@ -872,6 +941,20 @@ pub enum ControlCommand {
     ModelRemove {
         name: String,
     },
+    /// Every setting and its value.
+    SettingsList {
+        #[serde(default)]
+        json: bool,
+    },
+    /// One setting's value as JSON.
+    SettingsGet {
+        key: String,
+    },
+    /// Change one setting; `value` is JSON, or else a string.
+    SettingsSet {
+        key: String,
+        value: String,
+    },
 }
 
 /// An inline spoken voice prompt extracted from a dictation.
@@ -1163,6 +1246,8 @@ mod tests {
         let old: UserConfig = serde_json::from_str(r#"{"model":"tiny.en"}"#).unwrap();
         assert!(!old.sound_effects);
         assert_eq!(old.recording_playback, RecordingPlayback::Unchanged);
+        assert_eq!(old.recording_duck_volume, 0.2);
+        assert!(!old.speakers_only);
         assert_eq!(old.sound_effect_volume, 0.5);
         assert_eq!(old.sound_theme, SoundTheme::Classic);
         let new: UserConfig = serde_json::from_str(
@@ -1172,6 +1257,12 @@ mod tests {
         assert!(new.sound_effects);
         assert_eq!(new.sound_effect_volume, 0.2);
         assert_eq!(new.sound_theme, SoundTheme::Click);
+        let lowered: UserConfig = serde_json::from_str(
+            r#"{"model":"tiny.en","recording_duck_volume":0.4,"speakers_only":true}"#,
+        )
+        .unwrap();
+        assert_eq!(lowered.recording_duck_volume, 0.4);
+        assert!(lowered.speakers_only);
         let saved = serde_json::to_string(&new).unwrap();
         assert!(saved.contains(r#""sound_theme":"click""#));
     }
@@ -1330,6 +1421,64 @@ mod tests {
     }
 
     #[test]
+    fn settings_are_read_and_changed_by_key() {
+        let config = UserConfig::default();
+        assert_eq!(
+            config.setting("keep_history"),
+            Some(serde_json::Value::Bool(false))
+        );
+        assert_eq!(
+            config.setting("text_cleanup.english"),
+            Some(serde_json::Value::Bool(true))
+        );
+        assert_eq!(config.setting("nope"), None);
+        let changed = config.with_setting("keep_history", "true").unwrap();
+        assert!(changed.keep_history);
+        let changed = config.with_setting("indicator_position", "top").unwrap();
+        assert_eq!(changed.indicator_position, IndicatorPosition::Top);
+        let changed = config
+            .with_setting("dictation_signature", "— sent by voice")
+            .unwrap();
+        assert_eq!(changed.dictation_signature, "— sent by voice");
+        let changed = config.with_setting("dictation_signature", "42").unwrap();
+        assert_eq!(changed.dictation_signature, "42");
+        let changed = config.with_setting("unload_idle_minutes", "15").unwrap();
+        assert_eq!(changed.unload_idle_minutes, Some(15));
+        let changed = changed.with_setting("unload_idle_minutes", "null").unwrap();
+        assert_eq!(changed.unload_idle_minutes, None);
+        let changed = config
+            .with_setting("text_cleanup.english", "false")
+            .unwrap();
+        assert!(!changed.text_cleanup.english);
+        assert!(
+            config
+                .with_setting("nope", "1")
+                .unwrap_err()
+                .starts_with("Unknown")
+        );
+        assert!(config.with_setting("keep_history", "maybe").is_err());
+        assert!(
+            config
+                .with_setting("indicator_position", "sideways")
+                .is_err()
+        );
+        assert!(
+            config
+                .with_setting("vocabulary", "[]")
+                .unwrap_err()
+                .contains("several")
+        );
+        assert!(config.with_setting("text_cleanup", "{}").is_err());
+        // List items are out of reach, even by index.
+        let mut listed = config.clone();
+        listed.vocabulary.push("NeMo".into());
+        assert_eq!(listed.setting("vocabulary.0"), None);
+        assert!(listed.with_setting("vocabulary.0", "bad,term").is_err());
+        assert!(config.with_setting("sound_effect_volume", "1e100").is_err());
+        assert!(config.with_setting("sound_effect_volume", "0.25").is_ok());
+    }
+
+    #[test]
     fn older_configs_load_with_new_defaults() {
         let config: UserConfig = serde_json::from_str(
             r#"{"microphone":null,"model":"base.en","automatic_delivery":true,
@@ -1345,6 +1494,7 @@ mod tests {
         assert_eq!(config.unload_idle_minutes, None);
         assert!(config.avoid_bluetooth_microphone);
         assert!(!config.keep_on_clipboard);
+        assert!(!config.cancel_any_mode);
         let opted_in: UserConfig = serde_json::from_str(
             r#"{"microphone":null,"model":"base.en","automatic_delivery":true,"keep_history":true}"#,
         )

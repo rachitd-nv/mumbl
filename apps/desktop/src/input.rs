@@ -150,13 +150,17 @@ pub(crate) fn is_recording(shared: &Shared) -> bool {
     lock(&shared.machine).phase() == SessionPhase::Recording
 }
 
-/// Escape cancels a recording only in a hands-free shortcut mode, since that
-/// is when hands are off the chord.
+/// Escape cancels a recording in a hands-free shortcut mode, since that is
+/// when hands are off the chord, and in Hold mode when the user opted in.
 pub(crate) fn cancel_on_escape(shared: &Shared) {
-    if lock(&shared.config).shortcut_mode().hands_free() && is_recording(shared) {
+    if escape_cancels(&lock(&shared.config)) && is_recording(shared) {
         *lock(&shared.escape_cancelled_at) = Some(Instant::now());
         shared.cancel();
     }
+}
+
+pub(crate) fn escape_cancels(config: &mumbl_core::UserConfig) -> bool {
+    config.shortcut_mode().hands_free() || config.cancel_any_mode
 }
 
 /// Restricts the X11 *input* shape of the fixed-size overlay window to the
@@ -457,6 +461,22 @@ pub(crate) fn start_push_to_talk(shared: Arc<Shared>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escape_cancels_hands_free_modes_and_hold_only_when_opted_in() {
+        use mumbl_core::{ShortcutMode, UserConfig};
+        let mut config = UserConfig::default();
+        assert!(!escape_cancels(&config));
+        config.cancel_any_mode = true;
+        assert!(escape_cancels(&config));
+        config.cancel_any_mode = false;
+        for mode in ShortcutMode::ALL {
+            config.set_shortcut_mode(mode);
+            assert_eq!(escape_cancels(&config), mode != ShortcutMode::Hold);
+        }
+        let old: UserConfig = serde_json::from_str(r#"{"model":"tiny.en"}"#).unwrap();
+        assert!(!old.cancel_any_mode);
+    }
 
     #[test]
     fn chord_latch_holds_taps_and_toggles() {
