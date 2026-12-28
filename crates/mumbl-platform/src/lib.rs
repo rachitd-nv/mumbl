@@ -2054,9 +2054,8 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
-        // Without --type, wl-copy sniffs "From ..." as application/mbox and
-        // offers no plain text to editors.
         let text = "From here, café\n\n";
+        // Another test's fork can briefly hold the just-written script open (ETXTBSY).
         (0..50)
             .map(|_| copy_with_command(helper.to_str().unwrap(), text))
             .find(|result| !matches!(result, Err(e) if e.to_string().contains("Text file busy")))
