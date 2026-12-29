@@ -183,36 +183,11 @@ impl MumblApp {
                 );
             });
         });
+        self.hotkey_dialog(ui);
     }
 
-    /// A row whose button records a new shortcut from the global listener.
+    /// A shortcut as key caps, and a button that opens the recorder.
     fn hotkey_row(&mut self, ui: &mut Ui, slot: HotkeySlot, title: &str, hint: &str) {
-        let mut result = None;
-        let mut recording = false;
-        {
-            let mut capture = lock(&self.shared.hotkey_capture);
-            if let Some(current) = capture.as_mut().filter(|c| c.slot == slot) {
-                // Keys for another window must not become the shortcut. The
-                // desktop can take focus for a moment while Super is held, so
-                // a started recording only expires unless focus comes back.
-                let focused = ui.input(|i| i.focused);
-                current.away = !focused;
-                recording = current.live() && (focused || current.started());
-                if recording && focused {
-                    result = current.result.take();
-                    recording = result.is_none();
-                    current.seen = Instant::now();
-                }
-                if !recording {
-                    *capture = None;
-                }
-            }
-        }
-        match result {
-            Some(Ok(Some(hotkey))) => self.set_hotkey(slot, Some(hotkey)),
-            Some(Err(error)) => self.settings_cache.hotkey_error = Some((slot, error)),
-            Some(Ok(None)) | None => {}
-        }
         let (current, default) = {
             let config = lock(&self.shared.config);
             (slot.get(&config), slot.get(&UserConfig::default()))
@@ -224,70 +199,222 @@ impl MumblApp {
                 .report
                 .as_ref()
                 .is_some_and(|r| r.session_type != "x11");
-        let hint = match &self.settings_cache.hotkey_error {
-            _ if recording => "Escape keeps the current one.",
-            Some((failed, error)) if *failed == slot => error,
-            _ if dead_mouse => "Mouse buttons work as shortcuts only in an X11 session.",
-            _ => hint,
-        }
-        .to_owned();
-        let label = match current {
-            _ if recording => "Press keys…".into(),
-            Some(hotkey) => hotkey.label(),
-            None => "Not set".into(),
+        let (hint, look) = if dead_mouse {
+            let hint = "Mouse buttons work as shortcuts only in an X11 session.";
+            (hint, KeyLook::Problem)
+        } else {
+            (hint, KeyLook::Rest)
         };
-        let (mut record, mut reset) = (false, false);
-        let changed = !recording && current != default;
-        let width = if changed { 220. } else { 130. };
-        row(ui, Some(Icon::Keyboard), title, &hint, width, |ui| {
-            let name = format!("{title} shortcut");
-            let response = value_button(ui, &name, &label, Icon::Keyboard);
-            record = response.clicked();
-            if recording {
-                // Tab, arrows and Escape belong to the recorder too.
-                response.request_focus();
-                ui.memory_mut(|m| {
-                    m.set_focus_lock_filter(
-                        response.id,
-                        egui::EventFilter {
-                            tab: true,
-                            horizontal_arrows: true,
-                            vertical_arrows: true,
-                            escape: true,
-                        },
-                    );
-                });
-                ui.ctx().request_repaint_after(Duration::from_millis(250));
-            } else if changed {
+        let names: Vec<_> = current.iter().flat_map(|hotkey| hotkey.parts()).collect();
+        let caps = KeyCaps::new(ui, &names, 12.5);
+        let changed = current != default;
+        let width = 76. + if changed { 60. } else { 0. } + caps.width().max(44.);
+        let (mut change, mut reset) = (false, false);
+        row(ui, Some(Icon::Keyboard), title, hint, width, |ui| {
+            let text = if current.is_some() { "Change" } else { "Set" };
+            let button = quiet_button(ui, text);
+            button.widget_info(|| {
+                let name = format!("{text} the shortcut: {title}");
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name)
+            });
+            change = button.clicked();
+            if current.is_some() {
+                caps.show(ui, look);
+            } else {
+                ui.label(muted("Not set").size(13.));
+            }
+            if changed {
                 let text = if default.is_some() { "Reset" } else { "Clear" };
                 reset = subtle_button(ui, text).clicked();
             }
         });
-        if record {
-            self.settings_cache.hotkey_error = None;
-            *lock(&self.shared.hotkey_capture) = (!recording).then(|| HotkeyCapture::new(slot));
+        if change || (reset && !self.set_hotkey(slot, default)) {
+            let mut capture = HotkeyCapture::new(slot);
+            if let Some(default) = default.filter(|_| reset) {
+                // The default is taken now; the dialog says by what.
+                (capture.modifiers, capture.key) = (default.modifiers(), default.key());
+                capture.done = true;
+            }
+            *lock(&self.shared.hotkey_capture) = Some(capture);
             ui.ctx().request_repaint();
-        } else if reset {
-            self.set_hotkey(slot, None);
         }
     }
 
-    fn set_hotkey(&mut self, slot: HotkeySlot, hotkey: Option<mumbl_core::Hotkey>) {
-        let mut refused = None;
+    /// Shows the keys as they are pressed. Nothing changes until Save.
+    fn hotkey_dialog(&mut self, parent: &Ui) {
+        let (slot, modifiers, key, done, started, answer) = {
+            let mut capture = lock(&self.shared.hotkey_capture);
+            let Some(capture) = capture.as_mut() else {
+                return;
+            };
+            capture.shown(parent.input(|i| i.focused));
+            (
+                capture.slot,
+                capture.modifiers,
+                capture.key,
+                capture.done,
+                capture.started(),
+                capture.answer.take(),
+            )
+        };
+        let ctx = parent.ctx();
+        ctx.request_repaint_after(Duration::from_millis(250));
+        let (current, allowed) = {
+            let config = lock(&self.shared.config);
+            let allowed = mumbl_core::Hotkey::new(modifiers, key).and_then(|hotkey| {
+                let mut next = config.clone();
+                slot.set(&mut next, Some(hotkey));
+                crate::input::check_hotkeys(&next, &config)
+                    .map(|()| hotkey)
+                    .map_err(|clash| format!("{clash} Try other keys."))
+            });
+            (slot.get(&config), allowed)
+        };
+        let desktop = self.settings_cache.desktop();
+        let mouse = desktop
+            .report
+            .as_ref()
+            .is_some_and(|r| r.session_type == "x11");
+        // Two modifiers may be the start of a longer shortcut, so they are
+        // judged only once let go.
+        let judged = started && (done || key.is_some());
+        let problem = allowed.as_ref().err().filter(|_| judged);
+        let (mark, message) = match (&allowed, problem) {
+            _ if !parent.input(|i| i.focused) => (None, "Click this window to go on."),
+            (_, Some(problem)) => (Some(false), problem.as_str()),
+            _ if !started => (
+                None,
+                if mouse {
+                    "Hold two of Ctrl, Alt, Shift and Super, or press a key like F9 or a side mouse button."
+                } else {
+                    "Hold two of Ctrl, Alt, Shift and Super, or press a key like F9."
+                },
+            ),
+            (Err(_), _) => (None, "Add another key."),
+            (Ok(_), _) if !done => (None, "Let go to finish."),
+            (Ok(hotkey), _) if current == Some(*hotkey) => {
+                (Some(true), "This is the shortcut you have now.")
+            }
+            _ => (Some(true), "Ready to save. Press other keys to change it."),
+        };
+        let look = match (problem, done) {
+            (Some(_), _) => KeyLook::Problem,
+            (None, true) => KeyLook::Rest,
+            (None, false) => KeyLook::Pressed,
+        };
+        let ready = done && allowed.is_ok();
+        let (mut save, mut close) = (answer == Some(true) && ready, answer == Some(false));
+        let dialog = egui::Modal::new(egui::Id::new("shortcut-recorder"))
+            .backdrop_color(egui::Color32::from_black_alpha(155))
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::SIDEBAR)
+                    .stroke(egui::Stroke::new(1., theme::FIELD_HOVER))
+                    .corner_radius(12)
+                    .inner_margin(20),
+            )
+            .show(ctx, |ui| {
+                ui.set_style(parent.style().clone());
+                ui.set_width(400.);
+                let title = match slot {
+                    HotkeySlot::Dictation => "Dictation shortcut",
+                    HotkeySlot::Raw => "Raw dictation shortcut",
+                    HotkeySlot::Cancel => "Cancel shortcut",
+                };
+                ui.label(
+                    egui::RichText::new(title)
+                        .size(15.)
+                        .family(crate::fonts::semibold()),
+                );
+                ui.add_space(14.);
+                let size = egui::vec2(ui.available_width(), 88.);
+                let (tray, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                let edge = match problem {
+                    Some(_) => theme::WARN,
+                    None if done => theme::CARD_STROKE,
+                    None => theme::ACCENT_TEXT,
+                };
+                ui.painter().rect(
+                    tray,
+                    8.,
+                    theme::WINDOW,
+                    egui::Stroke::new(1., edge),
+                    egui::StrokeKind::Inside,
+                );
+                if started {
+                    let names: Vec<_> = mumbl_core::hotkey::names(modifiers, key).collect();
+                    let mut caps = KeyCaps::new(ui, &names, 17.);
+                    if caps.width() > tray.width() - 24. {
+                        caps = KeyCaps::new(ui, &names, 12.5);
+                    }
+                    let area =
+                        egui::Rect::from_center_size(tray.center(), egui::vec2(caps.width(), 34.));
+                    let mut inside = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(area)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    caps.show(&mut inside, look);
+                } else {
+                    let layout = egui::Layout::centered_and_justified(egui::Direction::LeftToRight);
+                    ui.new_child(egui::UiBuilder::new().max_rect(tray).layout(layout))
+                        .label(muted("Press the new shortcut").size(15.));
+                }
+                ui.add_space(12.);
+                // Room for two lines, so the buttons stay where they are.
+                let size = egui::vec2(ui.available_width(), 38.);
+                ui.allocate_ui_with_layout(
+                    size,
+                    egui::Layout::left_to_right(egui::Align::Min),
+                    |ui| {
+                        ui.set_min_size(size);
+                        if let Some(ok) = mark {
+                            status_mark(ui, ok);
+                        }
+                        let text = egui::RichText::new(message).size(13.);
+                        let color = if mark.is_some() {
+                            theme::TEXT
+                        } else {
+                            theme::MUTED
+                        };
+                        ui.add(egui::Label::new(text.color(color)).wrap());
+                    },
+                );
+                ui.add_space(12.);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 34.),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        ui.add_enabled_ui(ready, |ui| {
+                            save |= enter_button(ui, "Save").clicked();
+                        });
+                        close |= quiet_button(ui, "Cancel").clicked();
+                    },
+                );
+            });
+        close |= dialog.should_close();
+        // Saved before the recorder goes; the listener reads them in that order.
+        if (save && self.set_hotkey(slot, allowed.ok())) || close {
+            self.stop_recording_hotkey();
+        }
+    }
+
+    /// False when another shortcut is in the way.
+    fn set_hotkey(&mut self, slot: HotkeySlot, hotkey: Option<mumbl_core::Hotkey>) -> bool {
+        let mut free = true;
         self.edit_config(|c| {
             let mut next = c.clone();
             slot.set(&mut next, hotkey);
-            match crate::input::check_hotkeys(&next, c) {
-                Ok(()) => *c = next,
-                Err(error) => refused = Some((slot, error)),
+            free = crate::input::check_hotkeys(&next, c).is_ok();
+            if free {
+                *c = next;
             }
         });
-        self.settings_cache.hotkey_error = refused;
+        free
     }
 
     /// Leaving the page drops a recording, so its keys can't be saved later.
     pub(super) fn stop_recording_hotkey(&mut self) {
-        self.settings_cache.hotkey_error = None;
         *lock(&self.shared.hotkey_capture) = None;
     }
 

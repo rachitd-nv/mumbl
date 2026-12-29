@@ -105,6 +105,7 @@ All live in [`settings/widgets.rs`](../apps/desktop/src/settings/widgets.rs). Re
 | Text field | `text_field` | Single-line input with standard padding |
 | Chip | `chip` | A small tinted status label |
 | Key cap | `key_cap` | Showing a key or chord: `Ctrl` `+` `Super` |
+| Shortcut | `KeyCaps` | A chord whose keys light up while held, or turn `WARN` when it cannot be used |
 | Command | `command_cap` | A shell command the user can select and copy |
 | Status mark | `status_mark` | A painted check or warning, always beside text |
 | Focus ring | `focus_ring` | 1.5-pt `ACCENT_TEXT` outline on custom-drawn widgets |

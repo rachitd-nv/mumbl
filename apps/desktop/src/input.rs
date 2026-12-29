@@ -261,68 +261,96 @@ impl HotkeySlot {
     }
 }
 
-/// A shortcut being recorded in Settings. Shortcuts do nothing meanwhile.
+/// The dialog in Settings that records a shortcut. Shortcuts do nothing
+/// while it listens.
 pub(crate) struct HotkeyCapture {
     pub(crate) slot: HotkeySlot,
-    /// Settings renews this while it shows the recorder, so leaving the page
-    /// or closing the window ends the recording.
-    pub(crate) seen: Instant,
+    /// The keys of the last try, shown as they go down.
+    pub(crate) modifiers: u8,
+    pub(crate) key: Option<u16>,
+    /// They were let go, so they can be saved. Other keys try again.
+    pub(crate) done: bool,
+    /// Enter saves (`true`) and Escape closes, since the dialog gets no keys.
+    pub(crate) answer: Option<bool>,
     /// Another window has focus. Keys pressed there are not the shortcut.
-    pub(crate) away: bool,
-    modifiers: u8,
-    key: Option<u16>,
-    /// The recorded shortcut, `None` when Escape kept the old one, or why the
-    /// keys can't be a shortcut.
-    pub(crate) result: Option<Result<Option<Hotkey>, String>>,
+    away: bool,
+    /// Settings renews this while it shows the dialog, so a hidden window
+    /// can't keep the shortcuts from working.
+    seen: Instant,
 }
 
 impl HotkeyCapture {
     pub(crate) fn new(slot: HotkeySlot) -> Self {
         Self {
             slot,
-            seen: Instant::now(),
-            away: false,
             modifiers: 0,
             key: None,
-            result: None,
+            done: false,
+            answer: None,
+            away: false,
+            seen: Instant::now(),
         }
-    }
-
-    pub(crate) fn live(&self) -> bool {
-        self.seen.elapsed() < Duration::from_secs(2)
     }
 
     pub(crate) fn started(&self) -> bool {
         self.modifiers != 0 || self.key.is_some()
     }
 
-    /// Finishes once the keys are let go, so none of them reaches Settings or
-    /// starts a take with the new shortcut.
-    fn update(&mut self, before: &Down, down: &Down) {
-        if self.result.is_some() {
-            return;
-        }
-        let mut pressed = down.keys.difference(&before.keys).copied();
-        if self.away && pressed.clone().next().is_some() {
-            self.result = Some(Ok(None));
-            return;
-        }
-        if down.modifiers == 0 && pressed.clone().any(|key| Some(key) == Hotkey::ESCAPE.key()) {
-            // Also gives up on a key already held.
-            (self.modifiers, self.key) = (0, Hotkey::ESCAPE.key());
-        } else if self.key.is_none() {
-            self.key = pressed.next();
-            if self.key.is_some() {
-                self.modifiers = down.modifiers;
-            } else {
-                self.modifiers |= down.modifiers;
+    fn fresh(&self) -> bool {
+        self.seen.elapsed() < Duration::from_secs(2)
+    }
+
+    /// The desktop can take focus for a moment while Super is held, so keys
+    /// already down still count then.
+    fn live(&self) -> bool {
+        self.fresh() && (!self.away || (self.started() && !self.done))
+    }
+
+    /// Call on every frame that shows the dialog.
+    pub(crate) fn shown(&mut self, focused: bool) {
+        self.away = !focused;
+        if focused {
+            if !self.fresh() && !self.done {
+                self.restart();
             }
+            self.seen = Instant::now();
         }
-        let released = down.modifiers == 0 && self.key.is_none_or(|key| !down.keys.contains(&key));
-        if self.started() && released {
-            let hotkey = Hotkey::new(self.modifiers, self.key);
-            self.result = Some(hotkey.map(|h| (h != Hotkey::ESCAPE).then_some(h)));
+    }
+
+    fn restart(&mut self) {
+        (self.modifiers, self.key, self.done) = (0, None, false);
+    }
+
+    fn update(&mut self, before: &Down, down: &Down) {
+        const ENTER: u16 = 28;
+        let pressed = down.keys.difference(&before.keys).next().copied();
+        let more_modifiers = down.modifiers & !before.modifiers != 0;
+        if self.away && pressed.is_some() {
+            self.restart();
+            return;
         }
+        // Neither can be a shortcut alone.
+        if down.modifiers == 0 && pressed == Hotkey::ESCAPE.key() {
+            self.answer = Some(false);
+            return;
+        }
+        if self.done && down.modifiers == 0 && pressed == Some(ENTER) {
+            self.answer = Some(true);
+            return;
+        }
+        if self.done && (pressed.is_some() || more_modifiers) {
+            self.restart();
+        }
+        if self.done {
+            return;
+        }
+        let let_go = |key| !down.keys.contains(&key);
+        if pressed.is_some() && self.key.is_none_or(let_go) {
+            (self.modifiers, self.key) = (down.modifiers, pressed);
+        } else if more_modifiers && self.key.is_none() {
+            self.modifiers = down.modifiers;
+        }
+        self.done = self.started() && down.modifiers == 0 && self.key.is_none_or(let_go);
     }
 }
 
@@ -337,8 +365,6 @@ pub(crate) struct Shortcuts {
     latch: ChordLatch,
     presses: Presses,
     started: Option<u64>,
-    /// Just recorded for Settings, which may not have saved it yet.
-    captured: Option<Hotkey>,
 }
 
 impl Shortcuts {
@@ -351,14 +377,12 @@ impl Shortcuts {
             latch: ChordLatch::default(),
             presses: Presses::default(),
             started: None,
-            captured: None,
         }
     }
 
     /// Call on every change. True when it pressed a shortcut that dictates.
     pub(crate) fn update(&mut self, down: Down) -> bool {
         let before = std::mem::replace(&mut self.down, down);
-        self.captured = None;
         if self.held.is_none() && self.capture(&before) {
             return true;
         }
@@ -421,9 +445,6 @@ impl Shortcuts {
             return false;
         };
         capture.update(before, &self.down);
-        if let Some(Ok(hotkey)) = capture.result {
-            self.captured = hotkey;
-        }
         drop(slot);
         self.shared.repaint();
         true
@@ -538,7 +559,6 @@ fn grab_mouse_hotkeys(
     connection: &x11rb::rust_connection::RustConnection,
     root: u32,
     shared: &Shared,
-    captured: Option<Hotkey>,
     grabbed: &mut Vec<(Hotkey, bool)>,
 ) -> Result<()> {
     use x11rb::{
@@ -546,6 +566,12 @@ fn grab_mouse_hotkeys(
         protocol::xproto::{ButtonIndex, ConnectionExt as _, EventMask, GrabMode, ModMask},
     };
 
+    // Recorded in Settings, so its first press after saving is Mumbl's. Read
+    // before the config: saving comes first, then the dialog closes.
+    let recorded = lock(&shared.hotkey_capture)
+        .as_ref()
+        .filter(|capture| capture.done && capture.answer != Some(false))
+        .and_then(|capture| Hotkey::new(capture.modifiers, capture.key).ok());
     // Cancel ignores extra modifiers, so its grab does too.
     let mut wanted: Vec<_> = {
         let config = lock(&shared.config);
@@ -554,7 +580,7 @@ fn grab_mouse_hotkeys(
             config.raw_dictation_hotkey.map(|hotkey| (hotkey, false)),
             // One that does nothing in this mode stays with the app.
             cancel_allowed(&config).then_some((config.cancel_hotkey, true)),
-            captured.map(|hotkey| (hotkey, false)),
+            recorded.map(|hotkey| (hotkey, false)),
         ]
         .into_iter()
         .flatten()
@@ -763,8 +789,7 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
     let mut queued = None;
     let mut grabbed = Vec::new();
     loop {
-        let captured = shortcuts.captured;
-        grab_mouse_hotkeys(&connection, root, &shared, captured, &mut grabbed)?;
+        grab_mouse_hotkeys(&connection, root, &shared, &mut grabbed)?;
         let event = match queued.take() {
             Some(event) => event,
             None => connection
@@ -1100,9 +1125,16 @@ mod tests {
         assert!(escape.presses(&ctrl_super, Hotkey::ESCAPE, false));
     }
 
+    /// Default settings, whatever this computer's real ones are.
+    fn idle() -> Arc<Shared> {
+        let shared = Shared::new();
+        *lock(&shared.config) = UserConfig::default();
+        Arc::new(shared)
+    }
+
     #[test]
     fn a_paste_waits_until_the_shortcut_is_let_go() {
-        let shared = Arc::new(Shared::new());
+        let shared = idle();
         let mut shortcuts = Shortcuts::new(shared.clone());
         let chord = Hotkey::default().modifiers();
         // A press that opens no microphone, as the one that ends a take.
@@ -1122,7 +1154,7 @@ mod tests {
     /// A take is already recording, so a press that starts one reports an
     /// error instead of opening the microphone.
     fn busy() -> (Arc<Shared>, u64) {
-        let shared = Arc::new(Shared::new());
+        let shared = idle();
         *lock(&shared.config) = UserConfig {
             dictation_hotkey: "Mouse 4".parse().unwrap(),
             raw_dictation_hotkey: "Ctrl+Alt+D".parse().ok(),
@@ -1177,7 +1209,7 @@ mod tests {
 
     #[test]
     fn one_tap_of_each_shortcut_is_not_a_double_tap() {
-        let shared = Arc::new(Shared::new());
+        let shared = idle();
         *lock(&shared.config) = UserConfig {
             dictation_hotkey: "F9".parse().unwrap(),
             raw_dictation_hotkey: "F10".parse().ok(),
@@ -1276,27 +1308,77 @@ mod tests {
     }
 
     #[test]
-    fn a_recorder_gives_up_on_escape_and_on_keys_for_another_window() {
-        let run = |away_at: usize, steps: &[Down]| {
-            let mut capture = HotkeyCapture::new(HotkeySlot::Dictation);
+    fn a_recorder_shows_each_try_until_one_is_saved_or_dropped() {
+        const F9: u16 = 67;
+        const D: u16 = 32;
+        const ENTER: u16 = 28;
+        let ctrl = hotkey::CTRL;
+        let up = Down::default();
+        let record = |capture: &mut HotkeyCapture, steps: &[Down]| {
             let mut before = Down::default();
-            for (at, step) in steps.iter().enumerate() {
-                capture.away = at >= away_at;
+            for step in steps {
                 capture.update(&before, step);
                 before = step.clone();
             }
-            capture.result
+            (capture.modifiers, capture.key, capture.done)
         };
-        let ctrl = hotkey::CTRL;
-        let recorded = Some(Ok("Ctrl+F9".parse().ok()));
-        let (held, both, up) = (down(ctrl, &[]), down(ctrl, &[67]), Down::default());
-        let steps = [held, both, up.clone()];
-        assert_eq!(run(9, &steps), recorded);
-        // Focus lost after the key: letting go still counts.
-        assert_eq!(run(2, &steps), recorded);
-        assert_eq!(run(1, &steps), Some(Ok(None)));
-        // F9 held, then Escape.
-        let steps = [down(0, &[67]), down(0, &[1, 67]), down(0, &[67]), up];
-        assert_eq!(run(9, &steps), Some(Ok(None)));
+        let new = || HotkeyCapture::new(HotkeySlot::Dictation);
+
+        // Shown while held, finished once let go.
+        let mut capture = new();
+        let held = [down(ctrl, &[]), down(ctrl, &[D])];
+        assert_eq!(record(&mut capture, &held[..1]), (ctrl, None, false));
+        assert_eq!(record(&mut capture, &held), (ctrl, Some(D), false));
+        capture.update(&held[1], &down(ctrl, &[]));
+        assert!(!capture.done);
+        capture.update(&down(ctrl, &[]), &up);
+        assert!(capture.done);
+        // Other keys try again; Enter then saves and Escape closes.
+        assert_eq!(
+            record(&mut capture, &[down(0, &[F9])]),
+            (0, Some(F9), false)
+        );
+        capture.update(&down(0, &[F9]), &up);
+        assert_eq!(
+            record(&mut capture, &[down(0, &[ENTER])]),
+            (0, Some(F9), true)
+        );
+        assert_eq!(capture.answer.take(), Some(true));
+        capture.update(&up, &down(0, &[1]));
+        assert_eq!(capture.answer, Some(false));
+        // Escape closes even with a key held; Enter first is only a key.
+        let mut capture = new();
+        record(&mut capture, &[down(0, &[F9]), down(0, &[1, F9])]);
+        assert_eq!(capture.answer, Some(false));
+        let mut capture = new();
+        assert_eq!(
+            record(&mut capture, &[down(0, &[ENTER])]),
+            (0, Some(ENTER), false)
+        );
+        assert_eq!(capture.answer, None);
+        // With Ctrl still held, the last key counts.
+        let steps = [
+            down(ctrl, &[D]),
+            down(ctrl, &[]),
+            down(ctrl, &[F9]),
+            up.clone(),
+        ];
+        assert_eq!(record(&mut new(), &steps), (ctrl, Some(F9), true));
+
+        // Keys for another window never count, but letting go there does.
+        let mut capture = new();
+        record(&mut capture, &[down(ctrl, &[])]);
+        capture.shown(false);
+        assert!(capture.live());
+        capture.update(&down(ctrl, &[]), &down(ctrl, &[F9]));
+        assert!(!capture.started() && !capture.live());
+        let mut capture = new();
+        record(&mut capture, &held);
+        capture.shown(false);
+        capture.update(&held[1], &up);
+        // Finished, so the shortcuts work again while that window is used.
+        assert!(capture.done && !capture.live());
+        capture.shown(true);
+        assert!(capture.live());
     }
 }

@@ -86,9 +86,7 @@ impl MumblApp {
         // must never confirm its own Clear all action or toggle retention twice.
         // Text input and arrow-key navigation continue to receive their own events.
         // Keys pressed for a shortcut recorder must not work the page.
-        let recording_hotkey = lock(&self.shared.hotkey_capture)
-            .as_ref()
-            .is_some_and(crate::input::HotkeyCapture::live);
+        let recording_hotkey = lock(&self.shared.hotkey_capture).is_some();
         ui.input_mut(|input| {
             input.events.retain(|event| match event {
                 egui::Event::Key { .. } | egui::Event::Text(_) if recording_hotkey => false,

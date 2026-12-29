@@ -923,8 +923,8 @@ mod tests {
             ("indicator_position", "sideways", "Invalid value"),
             ("vocabulary", "[]", "several values"),
             ("dictation_hotkey", "d", "Add Ctrl, Alt or Super"),
-            ("dictation_hotkey", "Shift+F9", "overlaps"),
-            ("cancel_hotkey", "Shift+F9", "overlaps"),
+            ("dictation_hotkey", "Shift+F9", "used for"),
+            ("cancel_hotkey", "Shift+F9", "used for"),
         ] {
             let refused = set(key, value);
             assert!(

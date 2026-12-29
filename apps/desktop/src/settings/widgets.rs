@@ -252,6 +252,89 @@ pub(crate) fn key_cap(ui: &mut egui::Ui, text: &str) {
     ui.painter().galley(rect.min + padding, galley, theme::TEXT);
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum KeyLook {
+    Rest,
+    /// Held down right now.
+    Pressed,
+    /// Can't be used; a sentence nearby says why.
+    Problem,
+}
+
+/// A shortcut as key caps, `Ctrl` + `Super`. `size` is the text size.
+pub(super) struct KeyCaps {
+    caps: Vec<std::sync::Arc<egui::Galley>>,
+    plus: std::sync::Arc<egui::Galley>,
+    names: String,
+    size: f32,
+}
+
+impl KeyCaps {
+    pub(super) fn new(ui: &egui::Ui, names: &[&str], size: f32) -> Self {
+        let text = |text: &str| {
+            let font = egui::FontId::monospace(size);
+            ui.painter()
+                .layout_no_wrap(text.into(), font, egui::Color32::PLACEHOLDER)
+        };
+        Self {
+            caps: names.iter().map(|name| text(name)).collect(),
+            plus: text("+"),
+            names: names.join(" + "),
+            size,
+        }
+    }
+
+    fn padding(&self) -> egui::Vec2 {
+        self.size * egui::vec2(0.56, 0.24)
+    }
+
+    pub(super) fn width(&self) -> f32 {
+        let caps: f32 = self.caps.iter().map(|cap| cap.size().x).sum();
+        let gaps = self.caps.len().saturating_sub(1) as f32;
+        caps + self.caps.len() as f32 * 2. * self.padding().x
+            + gaps * (self.plus.size().x + self.size)
+    }
+
+    pub(super) fn show(self, ui: &mut egui::Ui, look: KeyLook) {
+        let padding = self.padding();
+        let height = self.plus.size().y + padding.y * 2.;
+        let size = egui::vec2(self.width(), height + 2.);
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let (fill, stroke, text) = match look {
+            KeyLook::Rest => (theme::FIELD, theme::CARD_STROKE, theme::TEXT),
+            KeyLook::Pressed => (theme::ACCENT, theme::ACCENT_TEXT, theme::ACCENT_INK),
+            KeyLook::Problem => (theme::FIELD, theme::WARN, theme::TEXT),
+        };
+        // A key goes down as far as its edge is high.
+        let sink = if look == KeyLook::Pressed { 2. } else { 0. };
+        let mut x = rect.left();
+        for (i, cap) in self.caps.into_iter().enumerate() {
+            if i > 0 {
+                let at = egui::pos2(x + self.size / 2., rect.top() + padding.y);
+                x += self.plus.size().x + self.size;
+                ui.painter().galley(at, self.plus.clone(), theme::MUTED);
+            }
+            let size = egui::vec2(cap.size().x + padding.x * 2., height);
+            let key = egui::Rect::from_min_size(egui::pos2(x, rect.top() + sink), size);
+            let edge = key.translate(egui::vec2(0., 2. - sink));
+            ui.painter().rect_filled(edge, 6., stroke);
+            ui.painter().rect(
+                key,
+                6.,
+                fill,
+                egui::Stroke::new(1., stroke),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().galley(key.min + padding, cap, text);
+            x += size.x;
+        }
+        let names = self.names;
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), &names)
+        });
+    }
+}
+
 /// A command badge whose text can be selected and copied.
 pub(crate) fn command_cap(ui: &mut egui::Ui, text: &str) {
     egui::Frame::new()
@@ -522,8 +605,8 @@ fn button(
         .fill(egui::Color32::TRANSPARENT)
         .stroke(egui::Stroke::new(width, egui::Color32::TRANSPARENT))
         .min_size(egui::vec2(0.0, height));
-    // `atom_ui` reports where the return key goes; enter buttons are never
-    // disabled, and `add_enabled` keeps `id` for enabled buttons.
+    // `atom_ui` reports where the return key goes; enter buttons are disabled
+    // only by their `ui`, and `add_enabled` keeps `id` for enabled buttons.
     let (response, cap) = if enter {
         let laid_out = button.atom_ui(ui);
         let cap = laid_out.rect(key);

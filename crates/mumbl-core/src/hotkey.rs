@@ -128,6 +128,19 @@ pub fn letter_code(letter: char) -> Option<u16> {
     Some(*code)
 }
 
+/// The names of keys held together, in the order people write them.
+pub fn names(modifiers: u8, key: Option<u16>) -> impl Iterator<Item = &'static str> {
+    let key = key.map(|key| {
+        let known = KEYS.iter().find(|(code, ..)| *code == key);
+        known.map_or("Unknown key", |(_, name, _)| *name)
+    });
+    MODIFIERS
+        .into_iter()
+        .filter(move |(bit, _)| modifiers & bit != 0)
+        .map(|(_, name)| name)
+        .chain(key)
+}
+
 /// Two or more modifiers, or one key or mouse button with any modifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -157,13 +170,13 @@ impl Hotkey {
         let hotkey = Self { modifiers, key };
         match key {
             None if modifiers.count_ones() < 2 => {
-                Err("Add another key: one modifier alone is part of other shortcuts.".into())
+                Err("Add another key. One modifier alone is part of other shortcuts.".into())
             }
             None => Ok(hotkey),
             Some(code) => match KEYS.iter().find(|(known, ..)| *known == code) {
                 None => Err("Mumbl can't use that key in a shortcut.".into()),
                 Some((_, name, false)) if modifiers & !SHIFT == 0 => Err(format!(
-                    "Add Ctrl, Alt or Super: {name} is used for typing."
+                    "Add Ctrl, Alt or Super. {name} alone is used for typing."
                 )),
                 Some(_) => Ok(hotkey),
             },
@@ -184,12 +197,7 @@ impl Hotkey {
 
     /// The names of its keys, in the order people write them.
     pub fn parts(self) -> impl Iterator<Item = &'static str> {
-        let key = KEYS.iter().find(move |(code, ..)| Some(*code) == self.key);
-        MODIFIERS
-            .into_iter()
-            .filter(move |(bit, _)| self.modifiers & bit != 0)
-            .map(|(_, name)| name)
-            .chain(key.map(|(_, name, _)| *name))
+        names(self.modifiers, self.key)
     }
 
     /// For display, such as `Ctrl + Super`.
@@ -262,18 +270,18 @@ impl From<Hotkey> for String {
 /// Keys Mumbl presses itself to paste, and to copy a field it transforms. The
 /// listeners see those too, so a take would start on its own.
 const PRESSED_BY_MUMBL: [(&str, u8, u16); 4] = [
-    ("Mumbl's paste", CTRL, 47),
-    ("Mumbl's terminal paste", CTRL | SHIFT, 47),
-    ("Mumbl's copy", CTRL, 46),
-    ("Mumbl's select all", CTRL, 30),
+    ("pasting", CTRL, 47),
+    ("pasting in terminals", CTRL | SHIFT, 47),
+    ("copying", CTRL, 46),
+    ("selecting text", CTRL, 30),
 ];
 
 /// The keys `mumblctl bind-gnome` gives Mumbl's other commands.
 const GNOME: [(&str, u8, u16); 4] = [
-    ("start or stop dictation in GNOME", SUPER, 20),
-    ("transform selection", SUPER, 19),
-    ("transform field", SHIFT | SUPER, 19),
-    ("paste last dictation", CTRL | ALT, 47),
+    ("starting and stopping in GNOME", SUPER, 20),
+    ("transforming a selection", SUPER, 19),
+    ("transforming a field", SHIFT | SUPER, 19),
+    ("pasting the last dictation", CTRL | ALT, 47),
 ];
 
 impl crate::UserConfig {
@@ -282,7 +290,7 @@ impl crate::UserConfig {
     /// one at a time. `gnome` also checks those `mumblctl bind-gnome` adds.
     pub fn check_hotkeys(&self, previous: &Self, gnome: bool) -> Result<(), String> {
         let raw = self.raw_dictation_hotkey;
-        // Name, shortcut, whether extra modifiers stop it, whether it is new.
+        // What it is for, shortcut, whether extra modifiers stop it, whether it is new.
         // Cancel works with the dictation keys still held, so not exactly.
         let mut all = vec![
             (
@@ -292,7 +300,7 @@ impl crate::UserConfig {
                 self.dictation_hotkey != previous.dictation_hotkey,
             ),
             (
-                "cancel",
+                "cancelling",
                 self.cancel_hotkey,
                 false,
                 self.cancel_hotkey != previous.cancel_hotkey,
@@ -325,11 +333,19 @@ impl crate::UserConfig {
         for (i, &(name, a, a_exact, a_new)) in all.iter().enumerate().take(ours) {
             for &(other, b, b_exact, b_new) in &all[i + 1..] {
                 if (a_new || b_new) && (a.fires_within(a_exact, b) || b.fires_within(b_exact, a)) {
-                    return Err(format!(
-                        "{} ({name}) overlaps {} ({other}).",
-                        a.label(),
-                        b.label()
-                    ));
+                    let (new, exact, old, used) = if a_new {
+                        (a, a_exact, b, other)
+                    } else {
+                        (b, b_exact, a, name)
+                    };
+                    let (label, old_label) = (new.label(), old.label());
+                    return Err(if new == old {
+                        format!("{label} is already used for {used}.")
+                    } else if new.fires_within(exact, old) {
+                        format!("{label} is part of {old_label}, used for {used}.")
+                    } else {
+                        format!("{label} includes {old_label}, used for {used}.")
+                    });
                 }
             }
         }

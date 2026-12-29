@@ -236,7 +236,7 @@ are copied for you to paste.
 
 ## Change the shortcuts
 
-Open **Settings → Dictation**, click the shortcut on the right of a row, press the new keys and let go. Escape keeps the current shortcut, and **Reset** or **Clear** goes back to the default.
+Open **Settings → Dictation** and choose **Change** beside a shortcut. Press the new keys: each one lights up as it goes down, and a line below says whether they can be used. Let go, then choose **Save** or press Enter. Pressing other keys tries again, and Escape keeps the current shortcut. **Reset** or **Clear** goes back to the default.
 
 - **Hold to dictate** (`dictation_hotkey`): Ctrl + Super by default. Every **Shortcut mode** works with it.
 - **Raw dictation** (`raw_dictation_hotkey`): not set by default. It works like the dictation shortcut, but that take skips cleanup, replacements and Transforms, as `mumblctl start --raw` does. History marks it **Raw**.
