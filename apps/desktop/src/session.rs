@@ -447,6 +447,9 @@ impl Shared {
                     .take_chunks()
                     .context("recorder did not provide a chunk stream")?;
                 let buffer = recorder.buffer().context("recording buffer is missing")?;
+                if !self.onboarding_active.load(Ordering::SeqCst) {
+                    crate::transforms::preload(&config.transforms);
+                }
                 let shared = self.clone();
                 let pump = thread::Builder::new()
                     .name("mumbl-chunk-pump".into())
