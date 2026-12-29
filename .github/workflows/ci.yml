@@ -14,6 +14,7 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: sudo apt-get update && sudo apt-get install -y fontconfig fonts-noto-cjk # for the fonts.rs test
       - run: cargo test --workspace
       - run: for script in scripts/*.sh; do bash -n "$script"; done
       - run: python3 -B scripts/test_release.py

@@ -48,7 +48,7 @@ Rules:
 
 ## Type
 
-Inter Regular and Inter SemiBold are bundled in `apps/desktop/assets/fonts` and installed by [`fonts.rs`](../apps/desktop/src/fonts.rs). There is no other weight; use `fonts::semibold()` for emphasis, never faux bold.
+Inter Regular and Inter SemiBold are bundled in `apps/desktop/assets/fonts` and installed by [`fonts.rs`](../apps/desktop/src/fonts.rs). There is no other weight; use `fonts::semibold()` for emphasis, never faux bold. Chinese, Japanese and Korean text falls back to a system font that `fc-match` finds at startup, in regular weight only.
 
 | Size (pt) | Weight | Use |
 | --- | --- | --- |
