@@ -1,3 +1,4 @@
+mod portal;
 mod runtime;
 
 use anyhow::{Context, Result, bail};
@@ -94,26 +95,52 @@ pub fn doctor() -> CapabilityReport {
         })
         .collect();
     let session_type = env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".into());
-    let automatic_delivery = match session_type.as_str() {
-        "x11" if command_exists("xclip") && command_exists("xdotool") => {
-            Some("x11-clipboard-paste".into())
-        }
-        "wayland" if command_exists("wl-copy") && command_exists("wtype") => {
-            Some("wayland-clipboard-paste".into())
-        }
-        _ => None,
-    };
+    let desktop = env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "unknown".into());
+    let automatic_delivery = automatic_delivery(
+        &session_type,
+        &desktop,
+        command_exists,
+        portal::keyboard_available,
+    );
     CapabilityReport {
         os: env::consts::OS.into(),
         architecture: env::consts::ARCH.into(),
         session_type,
-        desktop: env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "unknown".into()),
+        desktop,
         display: env::var("DISPLAY").ok(),
         wayland_display: env::var("WAYLAND_DISPLAY").ok(),
         commands,
         audio_sources: list_audio_sources(),
         automatic_delivery,
         runtime_dir: runtime_dir(),
+    }
+}
+
+/// How a transcript reaches the focused app. GNOME and KDE lack the virtual
+/// keyboard `wtype` needs, so the RemoteDesktop portal pastes there.
+fn automatic_delivery(
+    session: &str,
+    desktop: &str,
+    has: impl Fn(&str) -> bool,
+    portal_keyboard: impl FnOnce() -> bool,
+) -> Option<String> {
+    match session {
+        "x11" if has("xclip") && has("xdotool") => Some("x11-clipboard-paste".into()),
+        "wayland" if has("wl-copy") => {
+            let no_virtual_keyboard = desktop
+                .split(':')
+                .any(|d| d.eq_ignore_ascii_case("GNOME") || d.eq_ignore_ascii_case("KDE"));
+            if has("wtype") && !no_virtual_keyboard {
+                Some("wayland-clipboard-paste".into())
+            } else if portal_keyboard() {
+                Some("wayland-portal-paste".into())
+            } else if has("wtype") {
+                Some("wayland-clipboard-paste".into())
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
@@ -1174,7 +1201,8 @@ fn deliver(
     let x11 = session == "x11"
         && (target.is_some() || matches!(destination, PasteTarget::CurrentFocus))
         && command_exists("xdotool");
-    let wayland = session == "wayland" && command_exists("wtype");
+    // wtype, else the RemoteDesktop portal (which may first ask for consent).
+    let wayland = session == "wayland";
     let terminal = is_terminal(target);
     // A trailing line break would press Enter in a shell and run the line.
     let text = if terminal {
@@ -1239,10 +1267,13 @@ fn deliver(
                     .status()?
                     .success())
             } else if wayland {
-                Ok(Command::new("wtype")
-                    .args(["-M", "ctrl", "v", "-m", "ctrl"])
-                    .status()?
-                    .success())
+                // wtype exits non-zero at once where the compositor lacks a virtual keyboard.
+                let typed = command_exists("wtype")
+                    && Command::new("wtype")
+                        .args(["-M", "ctrl", "v", "-m", "ctrl"])
+                        .status()?
+                        .success();
+                Ok(typed || portal::paste())
             } else {
                 Ok(false)
             }
@@ -1927,6 +1958,46 @@ pub fn notify(summary: &str, body: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wayland_paste_uses_the_portal_where_wtype_cannot_work() {
+        let all = |_: &str| true;
+        let no_wtype = |name: &str| name != "wtype";
+        let pick = |session, desktop, has: &dyn Fn(&str) -> bool, portal| {
+            automatic_delivery(session, desktop, has, || portal)
+        };
+        assert_eq!(
+            pick("x11", "GNOME", &all, true).as_deref(),
+            Some("x11-clipboard-paste")
+        );
+        // Sway and other wlroots compositors keep wtype even with a portal.
+        assert_eq!(
+            pick("wayland", "sway", &all, true).as_deref(),
+            Some("wayland-clipboard-paste")
+        );
+        assert_eq!(
+            pick("wayland", "ubuntu:GNOME", &all, true).as_deref(),
+            Some("wayland-portal-paste")
+        );
+        assert_eq!(
+            pick("wayland", "KDE", &all, true).as_deref(),
+            Some("wayland-portal-paste")
+        );
+        assert_eq!(
+            pick("wayland", "sway", &no_wtype, true).as_deref(),
+            Some("wayland-portal-paste")
+        );
+        // Without a portal keyboard, wtype is still reported as before (#82).
+        assert_eq!(
+            pick("wayland", "GNOME", &all, false).as_deref(),
+            Some("wayland-clipboard-paste")
+        );
+        assert_eq!(pick("wayland", "GNOME", &no_wtype, false), None);
+        assert_eq!(
+            pick("wayland", "GNOME", &|n: &str| n != "wl-copy", true),
+            None
+        );
+    }
     use std::{
         cell::{Cell, RefCell},
         fs,

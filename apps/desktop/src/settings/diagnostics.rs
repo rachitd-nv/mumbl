@@ -48,7 +48,7 @@ impl MumblApp {
                     .clone()
                     .unwrap_or_else(|| "Manual copy only".into()),
                 hint: if wayland {
-                    "Install wl-copy and wtype, or copy from History."
+                    "Install wl-copy and wtype (wl-copy alone on GNOME and KDE), or copy from History."
                 } else {
                     "Install xclip and xdotool, or copy from History."
                 },
@@ -210,7 +210,7 @@ impl MumblApp {
                     );
                 }
             });
-            ui.label(muted("Highlighted commands are available. Paste uses xclip and xdotool on X11, or wl-copy and wtype on Wayland.").size(12.));
+            ui.label(muted("Highlighted commands are available. Paste uses xclip and xdotool on X11, or wl-copy with wtype or the Remote Desktop portal on Wayland.").size(12.));
         });
         if copy {
             let mut text = format!(

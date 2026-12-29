@@ -1531,7 +1531,10 @@ fn a_keyboard_unavailable_wayland_session_keeps_manual_recovery_visible() {
     app.navigate(SettingsPage::Diagnostics);
     let (_, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
     label(&out, "Manual copy only");
-    label(&out, "Install wl-copy and wtype, or copy from History.");
+    label(
+        &out,
+        "Install wl-copy and wtype (wl-copy alone on GNOME and KDE), or copy from History.",
+    );
     label(&out, "Open History");
     label(&out, "Keyboard unavailable");
 }

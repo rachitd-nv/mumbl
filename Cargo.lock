@@ -1729,6 +1729,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "x11rb",
+ "zbus",
 ]
 
 [[package]]
