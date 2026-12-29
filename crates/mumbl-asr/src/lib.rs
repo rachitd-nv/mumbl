@@ -609,7 +609,7 @@ impl WorkerClient {
     fn spawn_from_candidates(model: &Path, mut workers: Vec<PathBuf>, retry: bool) -> Result<Self> {
         // The GPU can pass a short warm-up but fail a longer request. Only
         // auto mode offers both workers. Honour an explicit backend choice.
-        if retry && is_parakeet_file(model) {
+        if retry {
             workers.reverse();
         }
         let mut failures = Vec::new();
@@ -898,12 +898,28 @@ mod tests {
         (url, handle)
     }
 
+    /// Answers one request with `response`, or just exits when it is empty.
     fn fake_worker(path: &Path, response: &str) {
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' '{{\"id\":0,\"ok\":true,\"text\":\"ready:test\",\"error\":null}}'\nIFS= read -r request\nprintf '%s\\n' '{response}'\n"
+            "#!/bin/sh\nprintf '%s\\n' '{{\"id\":0,\"ok\":true,\"text\":\"ready:test\",\"error\":null}}'\nIFS= read -r request\n[ -z '{response}' ] || printf '%s\\n' '{response}'\n"
         );
         fs::write(path, script).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        // A test forking in parallel can briefly hold the new script open
+        // (ETXTBSY, see #28). Once it runs, no later start can hit that.
+        for _ in 0..50 {
+            let mut probe = Command::new(path);
+            match probe.stdin(Stdio::null()).stdout(Stdio::null()).status() {
+                Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                result => {
+                    result.unwrap();
+                    return;
+                }
+            }
+        }
+        panic!("{} stayed busy", path.display());
     }
 
     #[test]
@@ -1133,29 +1149,40 @@ mod tests {
     }
 
     #[test]
-    fn parakeet_retries_with_cpu_when_an_accelerator_failed_after_startup() {
-        let dir = tempfile::tempdir().unwrap();
-        let gpu = dir.path().join("mumbl-parakeet-worker-gpu");
-        let cpu = dir.path().join("mumbl-parakeet-worker");
-        fake_worker(
-            &gpu,
-            r#"{"id":1,"ok":false,"text":"","error":"kernel failed"}"#,
-        );
-        fake_worker(
-            &cpu,
-            r#"{"id":1,"ok":true,"text":"recovered","error":null}"#,
-        );
-        let model = dir.path().join("parakeet-unified-en-0.6b-Q8_0.gguf");
-        let request = WorkerRequest::whole_file(1, dir.path().join("audio.raw"), None);
-        let candidates = vec![gpu.clone(), cpu];
-        let run = |workers, retry| {
-            WorkerClient::spawn_from_candidates(&model, workers, retry)
-                .unwrap()
-                .transcribe(&request)
-        };
-        assert!(run(candidates.clone(), false).is_err());
-        assert_eq!(run(candidates, true).unwrap(), "recovered");
-        assert!(run(vec![gpu], true).is_err());
+    fn auto_retries_on_cpu_when_the_gpu_worker_fails_after_startup() {
+        for (model, reply) in [
+            // An error reply, then a worker that dies reading its first request.
+            (
+                PARAKEET_MODEL,
+                r#"{"id":1,"chunk":2,"ok":false,"text":"","error":"kernel failed"}"#,
+            ),
+            (PARAKEET_MODEL, ""),
+            (WHISPER_TURBO_Q5, ""),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let model = dir.path().join(model_path(model).file_name().unwrap());
+            let (cpu, gpu) = worker_names(&model);
+            let (cpu, gpu) = (dir.path().join(cpu), dir.path().join(gpu));
+            fake_worker(&gpu, reply);
+            // Answers only for the same session and chunk.
+            fake_worker(
+                &cpu,
+                r#"{"id":1,"chunk":2,"ok":true,"text":"recovered","error":null}"#,
+            );
+            let mut request = WorkerRequest::whole_file(1, dir.path().join("audio.raw"), None);
+            request.chunk = Some(2);
+            let run = |backend, retry| {
+                let workers =
+                    workers_for_backend(backend, cpu.clone(), gpu.clone(), |_| true).unwrap();
+                WorkerClient::spawn_from_candidates(&model, workers, retry)
+                    .unwrap()
+                    .transcribe(&request)
+            };
+            assert!(run("auto", false).is_err());
+            assert_eq!(run("auto", true).unwrap(), "recovered");
+            // A forced GPU never moves to the CPU.
+            assert!(run("gpu", true).is_err());
+        }
     }
 
     #[test]

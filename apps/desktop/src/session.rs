@@ -1593,6 +1593,47 @@ mod tests {
     }
 
     #[test]
+    fn a_cancelled_request_is_not_retried_on_another_worker() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let shared = isolated_shared(dir.path().join("history.jsonl"));
+        let worker = dir.path().join("fake-worker");
+        let received = dir.path().join("received");
+        fs::write(
+            &worker,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' '{{\"id\":0,\"ok\":true,\"text\":\"ready:test\",\"error\":null}}'\nIFS= read -r request\n: >'{}'\ncat >/dev/null\n",
+                received.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+        let model = dir.path().join("model.bin");
+        // ETXTBSY, as in an_idle_worker_unloads_only_after_the_chosen_minutes.
+        let client = (0..50)
+            .find_map(|_| {
+                WorkerClient::spawn(&worker, &model)
+                    .inspect_err(|_| thread::sleep(Duration::from_millis(20)))
+                    .ok()
+            })
+            .expect("fake worker starts");
+        *lock(&shared.worker) = Some((model.clone(), client));
+        let id = lock(&shared.machine).start().unwrap();
+        let request = WorkerRequest::whole_file(id, dir.path().join("audio.raw"), None);
+        let error = thread::scope(|scope| {
+            let result = scope.spawn(|| shared.transcribe_with_worker(&model, &request));
+            while !received.exists() && !result.is_finished() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            lock(&shared.machine).cancel();
+            result.join().unwrap().unwrap_err()
+        });
+        // A retry would fail on the missing model file instead.
+        assert_eq!(error.to_string(), "inference request was cancelled");
+        assert!(lock(&shared.worker).is_none());
+    }
+
+    #[test]
     fn a_pinned_microphone_or_the_setting_decides_the_bluetooth_fallback() {
         let shared = isolated_shared(tempfile::tempdir().unwrap().path().join("h.jsonl"));
         let mut config = UserConfig::default();
