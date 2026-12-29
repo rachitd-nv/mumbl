@@ -177,7 +177,9 @@ text now, open Scratchpad, enter your text, and click **Prompt Engineer**. To
 transform each new dictation, enable **Auto-apply to dictation** in the menu.
 
 Auto-apply is off by default. When enabled, the selected transform runs after
-recognition and cleanup, before delivery. Cancellation prevents late output from
+recognition and cleanup, before delivery. Mumbl loads the Ollama model when you
+start recording, because Ollama unloads it after 5 idle minutes by default; no
+text is sent until you finish. Cancellation prevents late output from
 being pasted. If Ollama is unavailable or a transform fails, the original text
 remains in history and no automatic paste occurs. Original recognition text is
 retained separately from successful transformed output.
