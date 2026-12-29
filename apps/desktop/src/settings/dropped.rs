@@ -140,6 +140,15 @@ mod tests {
         let path = dir.join("mumblctl");
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Another test's fork can briefly hold the just-written script open (ETXTBSY).
+        for _ in 0..50 {
+            match Command::new(&path).output() {
+                Err(e) if e.kind() == ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                _ => break,
+            }
+        }
         path
     }
 
