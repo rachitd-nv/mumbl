@@ -294,7 +294,7 @@ impl MumblApp {
             .err()
             .filter(|_| focused && started && (done || key.is_some()));
         let detail = match problem {
-            Some(problem) => (problem.as_str(), theme::TEXT),
+            Some(problem) => (problem.as_str(), theme::DANGER),
             None if !focused => ("Click here to go on.", theme::MUTED),
             None if !started => ("Escape cancels.", theme::MUTED),
             None if allowed.is_err() => ("Add another key.", theme::MUTED),
@@ -310,21 +310,24 @@ impl MumblApp {
         let color = if !started || !focused {
             theme::MUTED
         } else if problem.is_some() {
-            theme::TEXT
+            theme::DANGER
         } else {
             theme::ACCENT_TEXT
         };
+        let outline = if problem.is_some() {
+            theme::DANGER
+        } else {
+            theme::ACCENT_TEXT
+        };
+        let live = focused.then_some(outline);
         let mut close = cancelled;
         let top = ui.cursor().min;
         let icon = Some(Icon::Keyboard);
         row_with(ui, icon, title, detail, width, |ui| {
             let name = format!("{title} shortcut");
-            close |= live_value_button(ui, &name, (&value, color), Icon::Close, focused)
+            close |= live_value_button(ui, &name, (&value, color), Icon::Close, live)
                 .on_hover_text("Keep the current shortcut")
                 .clicked();
-            if problem.is_some() {
-                status_mark(ui, false);
-            }
         });
         // Like leaving a text field: a click anywhere else ends it.
         let row =

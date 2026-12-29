@@ -339,15 +339,15 @@ pub(crate) fn segmented<T: PartialEq + Copy, const N: usize>(
 /// egui's own focus styling.
 pub(crate) fn focus_ring(ui: &egui::Ui, response: &egui::Response, radius: u8) {
     if response.has_focus() {
-        ring(ui, response.rect, radius);
+        ring(ui, response.rect, radius, theme::ACCENT_TEXT);
     }
 }
 
-fn ring(ui: &egui::Ui, rect: egui::Rect, radius: u8) {
+fn ring(ui: &egui::Ui, rect: egui::Rect, radius: u8, color: egui::Color32) {
     ui.painter().rect_stroke(
         rect,
         egui::CornerRadius::same(radius),
-        egui::Stroke::new(1.5, theme::ACCENT_TEXT),
+        egui::Stroke::new(1.5, color),
         egui::StrokeKind::Inside,
     );
 }
@@ -431,17 +431,17 @@ pub(crate) fn value_button(
     text: &str,
     icon: Icon,
 ) -> egui::Response {
-    live_value_button(ui, label, (text, theme::TEXT), icon, false)
+    live_value_button(ui, label, (text, theme::TEXT), icon, None)
 }
 
-/// A [`value_button`] whose value can be changing: `live` gives it the focus
-/// ring, and the text its own colour.
+/// A [`value_button`] whose value can be changing: `live` is the colour of the
+/// ring around it, with a tint inside when that is `DANGER`.
 pub(super) fn live_value_button(
     ui: &mut egui::Ui,
     label: &str,
     (text, color): (&str, egui::Color32),
     icon: Icon,
-    live: bool,
+    live: Option<egui::Color32>,
 ) -> egui::Response {
     // The keyboard is wider than the arrows.
     let wide = if matches!(icon, Icon::Keyboard) {
@@ -466,9 +466,13 @@ pub(super) fn live_value_button(
         ui.make_persistent_id(("value", label)),
         egui::Sense::click(),
     );
-    let frame = rect.expand2(egui::vec2(if live { 5. } else { 0. }, 0.));
+    let frame = rect.expand2(egui::vec2(if live.is_some() { 5. } else { 0. }, 0.));
     if response.hovered() {
         ui.painter().rect_filled(frame, 5., theme::FIELD_HOVER);
+    }
+    if live == Some(theme::DANGER) {
+        let tint = theme::DANGER.gamma_multiply(0.10);
+        ui.painter().rect_filled(frame, 5., tint);
     }
     ui.painter().galley(
         rect.left_center() + egui::vec2(4., -galley.size().y * 0.5),
@@ -488,8 +492,8 @@ pub(super) fn live_value_button(
             format!("{label}, {text}"),
         )
     });
-    if live {
-        ring(ui, frame, 5);
+    if let Some(color) = live {
+        ring(ui, frame, 5, color);
     } else {
         focus_ring(ui, &response, 5);
     }
