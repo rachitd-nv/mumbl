@@ -54,7 +54,7 @@ mumblctl settings set text_cleanup.remove_fillers false
 mumblctl settings set language null          # back to detecting the language
 ```
 
-`set` takes a JSON value, or plain text for text settings. Each change is saved right away and acts like its control in Settings: `compute_device` reloads the model, `shortcut_mode` takes `hold`, `tap`, `hold_or_double_tap` or `double_tap_only`, and `language` takes a code Settings offers or `null`. Settings that hold lists are changed elsewhere: phrase replacements and app styles in Settings, and the vocabulary in Settings or with `mumblctl vocabulary`. Switch models with `mumblctl model use`, and pick the microphone in Settings. Turn **Keep transcripts after quitting** on or off in Settings, since turning it off clears History.
+`set` takes a JSON value, or plain text for text settings. Each change is saved right away and acts like its control in Settings: `compute_device` reloads the model, `shortcut_mode` takes `hold`, `tap`, `hold_or_double_tap` or `double_tap_only`, and `language` takes a code Settings offers or `null`. Settings that hold lists are changed elsewhere: phrase replacements and app styles in Settings, and the vocabulary in Settings or with `mumblctl vocabulary`. Switch models with `mumblctl model use`, and pick the microphone in Settings. Change **Keep transcripts after quitting** and **Keep for** in Settings, since both can delete saved transcripts.
 
 ### Parakeet Unified English
 
@@ -119,6 +119,8 @@ The installed app starts automatically when you sign in. Select **Quit Mumbl** i
 ### Transcript history
 
 History starts in **Session only** mode. **Keep transcripts after quitting** saves up to 500 recent transcripts locally. Mumbl checks this preference at both the start and end of a recording. Enabling it leaves earlier session-only entries in memory until you quit or clear them.
+
+With it on, **Keep for** sets how long saved transcripts last: **1 day**, **1 week**, **30 days** or **Forever** (the default). Mumbl deletes older ones from memory and disk at startup and then every 30 seconds, and right away when you pick a shorter time. Session-only transcripts stay until you quit.
 
 To remove a single transcript, click **⋯** beside it and choose **Delete transcript**. It is removed from History and from the saved file right away. Its audio snippet, if you save them, stays in the snippets folder. If it was the latest transcript, `mumblctl copy-last` and `paste-last` have nothing to paste until your next dictation, rather than falling back to an older one.
 

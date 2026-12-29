@@ -366,8 +366,8 @@ fn set_setting(shared: &Arc<Shared>, key: &str, value: &str) -> Result<String> {
         "model" => bail!("Switch models with mumblctl model use NAME."),
         // Settings lists only real, non-monitor sources; a free-form name could record speaker output.
         "microphone" => bail!("Pick the microphone in Settings → Dictation."),
-        // Opting out clears History, so it stays a deliberate choice in Settings.
-        "keep_history" => bail!("Change keep_history in Settings → History."),
+        // Both can delete saved transcripts, so they stay a deliberate choice in Settings.
+        "keep_history" | "history_keep_for" => bail!("Change {key} in Settings → History."),
         "tap_to_toggle" => {
             bail!("Set shortcut_mode instead: hold, tap, hold_or_double_tap or double_tap_only.")
         }
@@ -903,6 +903,7 @@ mod tests {
             ("model", "tiny.en", "mumblctl model use"),
             ("microphone", "alsa_output.monitor", "Settings"),
             ("keep_history", "false", "Settings"),
+            ("history_keep_for", "day", "Settings"),
             ("language", "xx", "Unknown language"),
             ("sound_effect_volume", "2", "from 0 to 1"),
             ("vocabulary.0", "bad,term", "Unknown setting"),
