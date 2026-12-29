@@ -128,7 +128,8 @@ pub(crate) struct Shared {
     /// Incremented whenever History is cleared so queued async History copies
     /// cannot publish cleared entries to the clipboard.
     pub(crate) history_clear_epoch: AtomicU64,
-    /// The history file may hold transcripts that were hidden as expired at startup.
+    /// The history file may hold transcripts that memory dropped (expired or past the
+    /// cap), so retention must check it even when nothing in memory expires.
     expired_on_disk: AtomicBool,
     /// The latest entry is a take from this process that was not deleted.
     /// Restored entries never count, so a fresh process has no copy-last.
@@ -220,6 +221,7 @@ impl Shared {
             );
             let excess = saved.len().saturating_sub(crate::history::MAX_ENTRIES);
             saved.drain(..excess);
+            expired_on_disk |= excess > 0;
             saved
         } else {
             Vec::new()
@@ -955,6 +957,8 @@ impl Shared {
         if trimmed {
             let excess = history.len() - crate::history::MAX_ENTRIES;
             history.drain(..excess);
+            // The file still holds them until the rewrite below succeeds.
+            self.expired_on_disk.store(true, Ordering::SeqCst);
         }
         if keep_on_disk {
             let saved = if trimmed {
@@ -964,6 +968,8 @@ impl Shared {
             };
             if let Err(error) = saved {
                 self.set_error(format!("save transcripts: {error:#}"));
+            } else if trimmed {
+                self.expired_on_disk.store(false, Ordering::SeqCst);
             }
         }
     }
@@ -1018,7 +1024,7 @@ impl Shared {
         Ok(())
     }
 
-    /// Expired transcripts still wait to be deleted from disk.
+    /// Transcripts missing from memory may still be on disk.
     pub(crate) fn expired_on_disk(&self) -> bool {
         self.expired_on_disk.load(Ordering::SeqCst)
     }
@@ -1064,6 +1070,8 @@ impl Shared {
         }
         // Forget the in-memory copy even if deletion fails; Settings offers a retry.
         let deleted = crate::history::delete_at(&self.history_path);
+        self.expired_on_disk
+            .store(deleted.is_err(), Ordering::SeqCst);
         history.clear();
         *lock(&self.last_delivery) = None;
         self.history_clear_epoch.fetch_add(1, Ordering::SeqCst);
@@ -1607,6 +1615,35 @@ mod tests {
         let on_disk = crate::history::read_all(path).unwrap();
         assert_eq!(on_disk.len(), crate::history::MAX_ENTRIES);
         assert!(on_disk.iter().all(|e| e.text == "recent"));
+        // So is one the cap hid before it expired: at startup, or when a session-only
+        // take trims memory without rewriting the file.
+        for trimmed_at_startup in [true, false] {
+            let set_keep_for = |shared: &Shared, keep_for| {
+                shared
+                    .update_config(|c| c.history_keep_for = keep_for)
+                    .unwrap();
+            };
+            set_keep_for(&capped, mumbl_core::HistoryKeepFor::Forever);
+            crate::history::delete_at(path).unwrap();
+            append_to(path, &old(now_ms() - 2 * day, "stale")).unwrap();
+            let recent = crate::history::MAX_ENTRIES - usize::from(!trimmed_at_startup);
+            for i in 0..recent {
+                append_to(path, &old(now_ms() - 1000 + i as i64, "recent")).unwrap();
+            }
+            let hidden = Shared::from_files(shared.config_path.clone(), path.clone(), None);
+            if !trimmed_at_startup {
+                assert!(!hidden.expired_on_disk());
+                hidden.remember(&transcript(1), None, None, false);
+            }
+            hidden.prune_history().unwrap();
+            assert_eq!(crate::history::read_all(path).unwrap()[0].text, "stale");
+            set_keep_for(&hidden, mumbl_core::HistoryKeepFor::Day);
+            hidden.prune_history().unwrap();
+            assert!(!hidden.expired_on_disk());
+            let on_disk = crate::history::read_all(path).unwrap();
+            assert_eq!(on_disk.len(), recent);
+            assert!(on_disk.iter().all(|e| e.text == "recent"));
+        }
         // Once the newest transcript expires, copy-last has nothing to copy.
         let mut history = lock(&restarted.history);
         restarted
