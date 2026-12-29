@@ -72,6 +72,9 @@ impl MumblApp {
         self.settings_cache.focus = None;
         self.settings_cache.onboarding = None;
         self.shared.onboarding_active.store(false, Ordering::SeqCst);
+        if !lock(&self.settings_cache.dropped).busy {
+            lock(&self.settings_cache.dropped).message.clear();
+        }
         self.settings_cache.refresh();
         self.settings_open = false;
     }
@@ -121,6 +124,8 @@ impl MumblApp {
         let comparing = page == SettingsPage::AllModels;
         if comparing {
             ui.disable();
+        } else {
+            self.accept_dropped_files(ui);
         }
         let rect = ui.max_rect();
         let mut nav = rect;
@@ -191,6 +196,15 @@ impl MumblApp {
                             return;
                         }
                         self.alert_ui(ui, reveal_error);
+                        if let Some(message) = dropped::status(&self.settings_cache.dropped) {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(message).size(13.).color(theme::ACCENT_TEXT),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(12.);
+                        }
                         if !phase_busy(phase)
                             && let Some((message, at)) = *lock(&self.shared.notice)
                             && let Some(remaining) =
@@ -240,6 +254,17 @@ impl MumblApp {
             });
         if comparing {
             self.settings_model(ui, phase);
+        }
+        if !comparing && ui.input(|i| !i.raw.hovered_files.is_empty()) {
+            ui.painter()
+                .rect_filled(rect, 0., theme::WINDOW.gamma_multiply(0.9));
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Drop a recording to write its transcript beside it",
+                FontId::proportional(16.),
+                theme::TEXT,
+            );
         }
         if self.settings_page != page {
             ctx.request_repaint();

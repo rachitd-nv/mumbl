@@ -54,7 +54,7 @@ mumblctl settings set text_cleanup.remove_fillers false
 mumblctl settings set language null          # back to detecting the language
 ```
 
-`set` takes a JSON value, or plain text for text settings. Each change is saved right away and acts like its control in Settings: `compute_device` reloads the model, `shortcut_mode` takes `hold`, `tap`, `hold_or_double_tap` or `double_tap_only`, and `language` takes a code Settings offers or `null`. Settings that hold lists are changed elsewhere: phrase replacements and app styles in Settings, and the vocabulary in Settings or with `mumblctl vocabulary`. Switch models with `mumblctl model use`, and pick the microphone in Settings. Turn **Keep transcripts after quitting** on or off in Settings, since turning it off clears History.
+`set` takes a JSON value, or plain text for text settings. Each change is saved right away and acts like its control in Settings: `compute_device` reloads the model, `shortcut_mode` takes `hold`, `tap`, `hold_or_double_tap` or `double_tap_only`, and `language` takes a code Settings offers or `null`. Settings that hold lists are changed elsewhere: phrase replacements and app styles in Settings, and the vocabulary in Settings or with `mumblctl vocabulary`. Switch models with `mumblctl model use`, and pick the microphone in Settings. Change **Keep transcripts after quitting** and **Keep for** in Settings, since both can delete saved transcripts.
 
 ### Parakeet Unified English
 
@@ -97,6 +97,8 @@ The Settings sidebar and **Diagnostics → Copy diagnostics** show the build. `v
 5. The dash expands into a live volume waveform while recording and a small pulsing indicator while transcribing. Mumbl then copies the cleaned text and attempts automatic paste when the current desktop supports it. A recording stops by itself after 30 minutes, and what you said is still transcribed. Automatic transforms and voice prompts skip takes longer than about 1,000 words (or 1,000 characters in Chinese or Japanese) and insert them as dictated, because a local model could cut them short.
 
    To move the dash, choose **Dictation → Recording → Indicator**: **Bottom** (the default) or **Top**. Top needs an X display, which GNOME and KDE Wayland sessions provide through XWayland.
+
+   To see your words as you speak, set **Dictation → Recognition → Transcribe while recording** to **On, show words**. It is off by default. As Mumbl finishes recognising each phrase, usually after you pause, its last few words appear above the waveform. They are the raw recognition, before cleanup and phrase replacements, and they disappear when you stop. The text you get is still delivered when you stop.
 6. If insertion is unavailable, open **Settings → History** and click the copy icon beside the latest transcript. A checkmark confirms the copy.
 
 Mumbl never presses Enter. To stop a recording or cancel processing, use **Cancel** at the top of any Settings page. Changes to recording preferences apply to your next recording.
@@ -117,6 +119,8 @@ The installed app starts automatically when you sign in. Select **Quit Mumbl** i
 ### Transcript history
 
 History starts in **Session only** mode. **Keep transcripts after quitting** saves up to 500 recent transcripts locally. Mumbl checks this preference at both the start and end of a recording. Enabling it leaves earlier session-only entries in memory until you quit or clear them.
+
+With it on, **Keep for** sets how long saved transcripts last: **1 day**, **1 week**, **30 days** or **Forever** (the default). Mumbl deletes older ones from memory and disk at startup and then every 30 seconds, and right away when you pick a shorter time. Session-only transcripts stay until you quit.
 
 To remove a single transcript, click **⋯** beside it and choose **Delete transcript**. It is removed from History and from the saved file right away. Its audio snippet, if you save them, stays in the snippets folder. If it was the latest transcript, `mumblctl copy-last` and `paste-last` have nothing to paste until your next dictation, rather than falling back to an older one.
 
@@ -300,7 +304,7 @@ Turn on **Settings → Audio → Play sound cues** to hear a short tone when rec
 
 ## Quiet other sound while recording
 
-**Settings → Audio → Other sound while recording** can **Mute** your speakers or headphones, or **Lower** them while you dictate (**Lower to** sets how far, 20% of the volume by default). That stops music, videos and calls from playing over your voice. It starts once a take has recorded for 0.3 s, so a quick tap never touches the volume. When the recording stops, is cancelled or Mumbl quits, Mumbl puts back only what it changed: if you change the volume or unmute during the take, your change stays. It applies to the default output as it is 0.3 s into the take, using `pactl`; without `pactl` nothing changes. If that output is unplugged during the take, Mumbl can't put it back, and it may return muted or lowered. Turn on **Only on speakers** to leave the sound alone when it plays through headphones or a headset, which the microphone can't hear; Mumbl tells them apart from the output's port or device type in `pactl`, and quiets the sound when it can't tell. Playback keeps running while muted or lowered; pausing players is not available yet. If Mumbl crashes mid-take, set the volume back yourself. The default is **Leave as is**.
+**Settings → Audio → Other sound while recording** can **Mute** your speakers or headphones, **Lower** them (**Lower to** sets how far, 20% of the volume by default), or **Pause media**, while you dictate. That stops music, videos and calls from playing over your voice. It starts once a take has recorded for 0.3 s, so a quick tap never touches the volume. When the recording stops, is cancelled or Mumbl quits, Mumbl puts back only what it changed: if you change the volume or unmute during the take, your change stays. Mute and Lower apply to the default output as it is 0.3 s into the take, using `pactl`; without `pactl` they change nothing. If that output is unplugged during the take, Mumbl can't put it back, and it may return muted or lowered. Turn on **Only on speakers** to leave the sound alone when it plays through headphones or a headset, which the microphone can't hear; Mumbl tells them apart from the output's port or device type in `pactl`, and quiets the sound or pauses media when it can't tell. Playback keeps running while muted or lowered. **Pause media** instead pauses players that are playing, such as Spotify, VLC or a browser tab, through their media controls (MPRIS, using `dbus-send`), and when the take ends resumes only the ones Mumbl paused that are still paused: a player you resumed, stopped or closed during the take is left alone. Players without media controls keep playing, and without `dbus-send` nothing is paused. A player that takes more than a second to answer may stay paused after the take. If Mumbl crashes mid-take, set the volume back or resume your player yourself. The default is **Leave as is**.
 
 ## Save an audio snippet
 
@@ -370,6 +374,8 @@ mumblctl transcribe interview.mp3 --model large-v3-turbo-q5_0 --language de --js
 ```
 
 Mumbl reads WAV, MP3, M4A, MP4 and MOV (AAC audio), FLAC, Ogg Vorbis, MKV and WebM (Vorbis audio, not Opus), AIFF and CAF files, and uses the audio track of a video. It transcribes with your current speech model, language and vocabulary unless you pass `--model` or `--language`, and prints the recognised text without cleanup. `--json` prints `{"text": …, "model": …, "language": …}` instead. The model must be installed; Mumbl itself doesn't need to be running. Nothing is pasted, copied or saved to History, and the converted audio has no file name on disk, so nothing is left behind even if you press Ctrl+C. Long recordings are sent to the model 30 seconds at a time, so a word spoken exactly at a 30-second mark can be split. If the recording contains no speech, the command prints a message and exits with status 4.
+
+You can also drag recordings from your file manager onto any Mumbl Settings page except first-run setup and the model comparison. Mumbl transcribes each one in the background the same way and writes the text to a new file beside it, `meeting.txt` for `meeting.m4a`. It never overwrites a file: if `meeting.txt` exists it writes `meeting (2).txt`. A line at the top of the page says when the file is written, or why it failed. While one drop is transcribing, Mumbl ignores further drops until it finishes. Dropping needs an X11 session or XWayland, which GNOME and KDE Wayland sessions provide. The file is transcribed by a second copy of the speech model, so it briefly uses extra memory if your model is already loaded.
 
 ## Diagnostics and recovery
 
