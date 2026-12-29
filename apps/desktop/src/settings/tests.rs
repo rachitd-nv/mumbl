@@ -352,6 +352,10 @@ fn render_settings() {
                 };
                 app.settings_cache.last_copy = Some((target, Instant::now()));
                 capture(&mut app, "Copied", size, SessionPhase::Idle);
+                lock(&app.settings_cache.dropped).message =
+                    "Wrote /home/user/Recordings/standup.txt".into();
+                capture(&mut app, "Dropped file", size, SessionPhase::Idle);
+                lock(&app.settings_cache.dropped).message.clear();
                 app.history_query.clear();
                 {
                     let mut config = lock(&app.shared.config);
@@ -375,11 +379,6 @@ fn render_settings() {
                 lock(&app.shared.config).recording_playback = mumbl_core::RecordingPlayback::Lower;
                 capture(&mut app, "Lower playback", size, SessionPhase::Idle);
                 lock(&app.shared.config).recording_playback = Default::default();
-            }
-            if page == SettingsPage::History && size == DEFAULT {
-                lock(&app.settings_cache.dropped).message =
-                    "Wrote /home/user/Recordings/standup.txt".into();
-                capture(&mut app, "Dropped file", size, SessionPhase::Idle);
             }
             // Below the fold at the minimum size since the Sound cues card.
             if page == SettingsPage::Audio && size == DEFAULT {
