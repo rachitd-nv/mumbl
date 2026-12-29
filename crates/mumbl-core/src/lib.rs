@@ -405,7 +405,7 @@ fn setting_pointer(key: &str) -> String {
     })
 }
 
-/// What Mumbl does to the speakers' volume while a take records.
+/// What Mumbl does to other sound while a take records.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RecordingPlayback {
@@ -414,16 +414,19 @@ pub enum RecordingPlayback {
     Mute,
     /// Lower to [`UserConfig::recording_duck_volume`] of the current volume.
     Lower,
+    /// Pause playing media players (MPRIS) and resume the ones Mumbl paused.
+    Pause,
 }
 
 impl RecordingPlayback {
-    pub const ALL: [Self; 3] = [Self::Unchanged, Self::Mute, Self::Lower];
+    pub const ALL: [Self; 4] = [Self::Unchanged, Self::Mute, Self::Lower, Self::Pause];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Unchanged => "Leave as is",
             Self::Mute => "Mute",
             Self::Lower => "Lower",
+            Self::Pause => "Pause media",
         }
     }
 }
@@ -1246,6 +1249,10 @@ mod tests {
         let old: UserConfig = serde_json::from_str(r#"{"model":"tiny.en"}"#).unwrap();
         assert!(!old.sound_effects);
         assert_eq!(old.recording_playback, RecordingPlayback::Unchanged);
+        assert_eq!(
+            serde_json::from_str::<RecordingPlayback>(r#""pause""#).unwrap(),
+            RecordingPlayback::Pause
+        );
         assert_eq!(old.recording_duck_volume, 0.2);
         assert!(!old.speakers_only);
         assert_eq!(old.sound_effect_volume, 0.5);

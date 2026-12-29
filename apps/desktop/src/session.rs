@@ -389,21 +389,24 @@ impl Shared {
             .spawn(move || {
                 thread::sleep(crate::playback::QUIET_AFTER);
                 // Check and quiet the same output, even if the default changes meanwhile.
-                let Some(sink) = mumbl_platform::default_sink_name() else {
-                    return;
-                };
-                if how.speakers_only && mumbl_platform::sink_uses_headphones(&sink) {
+                let sink = mumbl_platform::default_sink_name();
+                if how.speakers_only
+                    && sink
+                        .as_deref()
+                        .is_some_and(mumbl_platform::sink_uses_headphones)
+                {
                     return;
                 }
                 // Held while changing the volume: a restore after the take
                 // ends waits for this, and then undoes it.
                 let mut slot = lock(&shared.playback);
-                let recording = {
+                // Re-checked during quieting: pausing players can take seconds.
+                let recording = || {
                     let machine = lock(&shared.machine);
                     machine.id() == id && machine.phase() == SessionPhase::Recording
                 };
-                if recording && slot.is_none() {
-                    *slot = crate::playback::quiet(how, sink).map(|q| (id, q));
+                if slot.is_none() {
+                    *slot = crate::playback::quiet(how, sink, recording).map(|q| (id, q));
                 }
             });
     }
