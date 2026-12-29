@@ -242,9 +242,9 @@ Open **Settings → Dictation**, click the shortcut on the right of a row, press
 - **Raw dictation** (`raw_dictation_hotkey`): not set by default. It works like the dictation shortcut, but that take skips cleanup, replacements and Transforms, as `mumblctl start --raw` does. History marks it **Raw**.
 - **Cancel recording** (`cancel_hotkey`): Escape by default.
 
-A shortcut is two or more of Ctrl, Alt, Shift and Super, or one key with or without them. A key that types or moves the cursor needs Ctrl, Alt or Super with it; F1 to F24, Insert, Pause, Print Screen, Scroll Lock and Menu work alone. Mumbl refuses a shortcut that overlaps another of its own, including, on GNOME, the four that [`mumblctl bind-gnome`](#add-the-gnome-shortcut) adds. It can't see shortcuts that belong to your desktop or other apps.
+A shortcut is two or more of Ctrl, Alt, Shift and Super, or one key with or without them. A key that types or moves the cursor needs Ctrl, Alt or Super with it; F1 to F24, Insert, Pause, Print Screen, Scroll Lock and Menu work alone. Mumbl refuses a shortcut that overlaps another of its own, the Ctrl + `V`, Ctrl + Shift + `V`, Ctrl + `C` and Ctrl + `A` it presses for you, or, on GNOME, the four that [`mumblctl bind-gnome`](#add-the-gnome-shortcut) adds. It can't see shortcuts that belong to your desktop or other apps.
 
-On X11 the two thumb buttons of a mouse work too, as **Mouse 4** and **Mouse 5** (X11 itself calls them 8 and 9). While one is a Mumbl shortcut, other apps no longer get it, so a browser doesn't go Back when you dictate. Keyboard shortcuts still reach the app you are typing in, so pick one it doesn't use. Letters are named by their place on a US keyboard.
+On X11 the two thumb buttons of a mouse work too, as **Mouse 4** and **Mouse 5** (X11 itself calls them 8 and 9). While one is a Mumbl shortcut, other apps no longer get it, so a browser doesn't go Back when you dictate. X11 also holds back other clicks and scrolling while you keep the button down, so click the text field first, or use a hands-free **Shortcut mode**. Keyboard shortcuts still reach the app you are typing in, so pick one it doesn't use. Letters are named by their place on a US keyboard. On Wayland use the left Alt key, since the right one is AltGr on many keyboards.
 
 From a terminal:
 

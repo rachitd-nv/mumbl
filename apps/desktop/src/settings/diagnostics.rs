@@ -39,6 +39,7 @@ impl MumblApp {
         } else {
             microphones > 0
         };
+        let hotkey = lock(&self.shared.config).dictation_hotkey;
         let checks = [
             Check {
                 label: "Automatic paste",
@@ -55,19 +56,15 @@ impl MumblApp {
             },
             Check {
                 label: "Hold to dictate",
-                ok: hold,
-                value: if hold {
-                    format!(
-                        "{} via {}",
-                        lock(&self.shared.config).dictation_hotkey.label(),
-                        if wayland {
-                            "keyboard device"
-                        } else {
-                            "XInput2"
-                        }
-                    )
-                } else {
+                ok: hold && !(wayland && hotkey.is_mouse()),
+                value: if !hold {
                     "Keyboard unavailable".into()
+                } else if wayland && hotkey.is_mouse() {
+                    format!("{} needs an X11 session", hotkey.label())
+                } else if wayland {
+                    format!("{} via keyboard device", hotkey.label())
+                } else {
+                    format!("{} via XInput2", hotkey.label())
                 },
                 hint: if wayland {
                     "Enable keyboard access as described in the user guide, or hold the dash."

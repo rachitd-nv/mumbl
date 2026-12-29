@@ -21,14 +21,14 @@ const KEY_LEFTCTRL: usize = 29;
 const KEY_RIGHTCTRL: usize = 97;
 const KEY_LEFTMETA: usize = 125;
 const KEY_RIGHTMETA: usize = 126;
-/// Which modifier each key is, left and right.
-const MODIFIERS: [(u16, u8); 8] = [
+/// Which modifier each key is, left and right. Not right Alt: it is AltGr on
+/// many layouts, which this can't see, and typing € must not start a take.
+const MODIFIERS: [(u16, u8); 7] = [
     (KEY_LEFTCTRL as u16, hotkey::CTRL),
     (KEY_RIGHTCTRL as u16, hotkey::CTRL),
     (KEY_LEFTMETA as u16, hotkey::SUPER),
     (KEY_RIGHTMETA as u16, hotkey::SUPER),
     (56, hotkey::ALT),
-    (100, hotkey::ALT),
     (42, hotkey::SHIFT),
     (54, hotkey::SHIFT),
 ];
@@ -294,7 +294,7 @@ mod tests {
         assert_eq!(left, Keys::from([29, 32]));
         let mut devices = HashMap::from([
             (PathBuf::from("left"), left),
-            (PathBuf::from("right"), Keys::from([126, 100])),
+            (PathBuf::from("right"), Keys::from([126, 56])),
         ]);
         assert_eq!(
             together(&devices),

@@ -249,6 +249,15 @@ impl From<Hotkey> for String {
     }
 }
 
+/// Keys Mumbl presses itself to paste, and to copy a field it transforms. The
+/// listeners see those too, so a take would start on its own.
+const PRESSED_BY_MUMBL: [(&str, u8, u16); 4] = [
+    ("Mumbl's paste", CTRL, 47),
+    ("Mumbl's terminal paste", CTRL | SHIFT, 47),
+    ("Mumbl's copy", CTRL, 46),
+    ("Mumbl's select all", CTRL, 30),
+];
+
 /// The keys `mumblctl bind-gnome` gives Mumbl's other commands.
 const GNOME: [(&str, u8, u16); 4] = [
     ("start or stop dictation in GNOME", SUPER, 20),
@@ -258,34 +267,54 @@ const GNOME: [(&str, u8, u16); 4] = [
 ];
 
 impl crate::UserConfig {
-    /// Refuses shortcuts that would set each other off. `gnome` also checks
-    /// the ones `mumblctl bind-gnome` adds.
-    pub fn check_hotkeys(&self, gnome: bool) -> Result<(), String> {
+    /// Refuses a shortcut that differs from `previous` and would set off
+    /// another, or be set off by it. Older clashes stay, so they can be fixed
+    /// one at a time. `gnome` also checks those `mumblctl bind-gnome` adds.
+    pub fn check_hotkeys(&self, previous: &Self, gnome: bool) -> Result<(), String> {
+        let raw = self.raw_dictation_hotkey;
+        // Name, shortcut, whether extra modifiers stop it, whether it is new.
         // Cancel works with the dictation keys still held, so not exactly.
         let mut all = vec![
-            ("dictation", self.dictation_hotkey, true),
-            ("cancel", self.cancel_hotkey, false),
+            (
+                "dictation",
+                self.dictation_hotkey,
+                true,
+                self.dictation_hotkey != previous.dictation_hotkey,
+            ),
+            (
+                "cancel",
+                self.cancel_hotkey,
+                false,
+                self.cancel_hotkey != previous.cancel_hotkey,
+            ),
         ];
-        all.extend(
-            self.raw_dictation_hotkey
-                .map(|h| ("raw dictation", h, true)),
-        );
-        if let Some((name, ..)) = all
-            .iter()
-            .find(|(_, hotkey, exact)| *exact && *hotkey == Hotkey::ESCAPE)
-        {
-            return Err(format!("Escape alone can't be the {name} shortcut."));
+        all.extend(raw.map(|h| {
+            (
+                "raw dictation",
+                h,
+                true,
+                raw != previous.raw_dictation_hotkey,
+            )
+        }));
+        for &(name, hotkey, exact, new) in &all {
+            if new && exact && hotkey == Hotkey::ESCAPE {
+                return Err(format!("Escape alone can't be the {name} shortcut."));
+            }
         }
         let ours = all.len();
-        if gnome {
-            all.extend(GNOME.map(|(name, modifiers, key)| {
-                let key = Some(key);
-                (name, Hotkey { modifiers, key }, true)
-            }));
-        }
-        for (i, &(name, a, a_exact)) in all.iter().enumerate().take(ours) {
-            for &(other, b, b_exact) in &all[i + 1..] {
-                if a.fires_within(a_exact, b) || b.fires_within(b_exact, a) {
+        let gnome = GNOME.iter().filter(|_| gnome);
+        all.extend(
+            PRESSED_BY_MUMBL
+                .iter()
+                .chain(gnome)
+                .map(|&(name, modifiers, key)| {
+                    let key = Some(key);
+                    (name, Hotkey { modifiers, key }, true, false)
+                }),
+        );
+        for (i, &(name, a, a_exact, a_new)) in all.iter().enumerate().take(ours) {
+            for &(other, b, b_exact, b_new) in &all[i + 1..] {
+                if (a_new || b_new) && (a.fires_within(a_exact, b) || b.fires_within(b_exact, a)) {
                     return Err(format!(
                         "{} ({name}) overlaps {} ({other}).",
                         a.label(),
@@ -382,7 +411,7 @@ mod tests {
                 cancel_hotkey: hotkey(cancel),
                 ..Default::default()
             }
-            .check_hotkeys(gnome)
+            .check_hotkeys(&UserConfig::default(), gnome)
         };
         for (dictation, raw, cancel) in [
             ("Ctrl+Super", "", "Escape"),
@@ -409,9 +438,29 @@ mod tests {
                 "{dictation} {raw} {cancel}"
             );
         }
+        // Mumbl presses these itself, on every desktop.
+        for dictation in ["Ctrl+V", "Ctrl+Shift+V", "Ctrl+Shift", "Ctrl+C", "Ctrl+A"] {
+            let checked = check(dictation, "", "Escape", false);
+            assert!(checked.is_err(), "{dictation}");
+        }
         for dictation in ["Super+T", "Shift+Super", "Ctrl+Alt"] {
             assert_eq!(check(dictation, "", "Escape", false), Ok(()));
             assert!(check(dictation, "", "Escape", true).is_err());
         }
+    }
+
+    #[test]
+    fn clashes_from_another_desktop_can_be_fixed_one_at_a_time() {
+        // Chosen on KDE, now on GNOME.
+        let old = UserConfig {
+            dictation_hotkey: hotkey("Super+T"),
+            raw_dictation_hotkey: Some(hotkey("Super+R")),
+            ..Default::default()
+        };
+        let mut next = old.clone();
+        next.dictation_hotkey = hotkey("F9");
+        assert_eq!(next.check_hotkeys(&old, true), Ok(()));
+        next.dictation_hotkey = hotkey("Super+R");
+        assert!(next.check_hotkeys(&old, true).is_err());
     }
 }

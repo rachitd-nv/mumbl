@@ -192,13 +192,17 @@ impl MumblApp {
         {
             let mut capture = lock(&self.shared.hotkey_capture);
             if let Some(current) = capture.as_mut().filter(|c| c.slot == slot) {
-                result = current.result.take();
-                // Typing in another window must not become the shortcut.
-                let left = !current.started() && !ui.input(|i| i.focused);
-                recording = result.is_none() && current.live() && !left;
-                if recording {
+                // Keys for another window must not become the shortcut. The
+                // desktop can take focus for a moment while Super is held, so
+                // a started recording only expires unless focus comes back.
+                let focused = ui.input(|i| i.focused);
+                recording = current.live() && (focused || current.started());
+                if recording && focused {
+                    result = current.result.take();
+                    recording = result.is_none();
                     current.seen = Instant::now();
-                } else {
+                }
+                if !recording {
                     *capture = None;
                 }
             }
@@ -268,14 +272,22 @@ impl MumblApp {
     }
 
     fn set_hotkey(&mut self, slot: HotkeySlot, hotkey: Option<mumbl_core::Hotkey>) {
-        let mut next = lock(&self.shared.config).clone();
-        slot.set(&mut next, hotkey);
-        self.settings_cache.hotkey_error = crate::input::check_hotkeys(&next)
-            .err()
-            .map(|error| (slot, error));
-        if self.settings_cache.hotkey_error.is_none() {
-            self.edit_config(|c| slot.set(c, hotkey));
-        }
+        let mut refused = None;
+        self.edit_config(|c| {
+            let mut next = c.clone();
+            slot.set(&mut next, hotkey);
+            match crate::input::check_hotkeys(&next, c) {
+                Ok(()) => *c = next,
+                Err(error) => refused = Some((slot, error)),
+            }
+        });
+        self.settings_cache.hotkey_error = refused;
+    }
+
+    /// Leaving the page drops a recording, so its keys can't be saved later.
+    pub(super) fn stop_recording_hotkey(&mut self) {
+        self.settings_cache.hotkey_error = None;
+        *lock(&self.shared.hotkey_capture) = None;
     }
 
     pub(super) fn focus_destination(&mut self, destination: Destination, response: &Response) {

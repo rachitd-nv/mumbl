@@ -2064,3 +2064,39 @@ fn a_recorded_shortcut_replaces_the_old_one_and_escape_or_a_clash_keeps_it() {
     assert_eq!(lock(&app.shared.machine).phase(), SessionPhase::Idle);
     assert!(lock(&app.shared.error).is_none());
 }
+
+#[test]
+fn keys_pressed_after_leaving_the_recorder_are_never_saved() {
+    use crate::input::{Down, HotkeyCapture, HotkeySlot, Shortcuts};
+    let mut app = fixture(SettingsPage::Dictation, "Studio");
+    let mut shortcuts = Shortcuts::new(app.shared.clone());
+    let alt_f4 = Down {
+        modifiers: mumbl_core::hotkey::ALT,
+        keys: [62].into(),
+    };
+    let start = |app: &MumblApp| {
+        *lock(&app.shared.hotkey_capture) = Some(HotkeyCapture::new(HotkeySlot::Dictation));
+    };
+    // Closed with Alt+F4: the window goes before the keys are let go.
+    start(&app);
+    shortcuts.update(alt_f4.clone());
+    app.close_settings();
+    shortcuts.update(Down::default());
+    assert!(lock(&app.shared.hotkey_capture).is_none());
+    start(&app);
+    app.navigate(SettingsPage::Audio);
+    assert!(lock(&app.shared.hotkey_capture).is_none());
+    app.navigate(SettingsPage::Dictation);
+    // Finished while another window had focus, then expired.
+    start(&app);
+    shortcuts.update(alt_f4);
+    shortcuts.update(Down::default());
+    if let Some(capture) = lock(&app.shared.hotkey_capture).as_mut() {
+        assert!(capture.result.is_some());
+        capture.seen = Instant::now() - Duration::from_secs(3);
+    }
+    frame(&mut app, DEFAULT, SessionPhase::Idle);
+    assert!(lock(&app.shared.hotkey_capture).is_none());
+    let config = lock(&app.shared.config);
+    assert_eq!(config.dictation_hotkey, mumbl_core::Hotkey::default());
+}

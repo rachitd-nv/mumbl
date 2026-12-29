@@ -190,21 +190,20 @@ pub(crate) fn is_x11() -> bool {
     std::env::var("XDG_SESSION_TYPE").is_ok_and(|session| session == "x11")
 }
 
-fn hotkeys(config: &UserConfig) -> Vec<Hotkey> {
-    [config.dictation_hotkey, config.cancel_hotkey]
-        .into_iter()
-        .chain(config.raw_dictation_hotkey)
-        .collect()
-}
-
-/// Refuses shortcuts that overlap or that this session can't deliver.
-pub(crate) fn check_hotkeys(config: &UserConfig) -> Result<(), String> {
-    if hotkeys(config).into_iter().any(Hotkey::is_mouse) && !is_x11() {
+/// Refuses new shortcuts that overlap or that this session can't deliver.
+/// Ones already in `previous` stay, so one can be changed at a time.
+pub(crate) fn check_hotkeys(config: &UserConfig, previous: &UserConfig) -> Result<(), String> {
+    let slots = [HotkeySlot::Dictation, HotkeySlot::Raw, HotkeySlot::Cancel];
+    let new_mouse = slots.iter().any(|slot| {
+        let hotkey = slot.get(config);
+        hotkey != slot.get(previous) && hotkey.is_some_and(Hotkey::is_mouse)
+    });
+    if new_mouse && !is_x11() {
         return Err("Mouse buttons work as shortcuts only in an X11 session.".into());
     }
     let gnome = std::env::var("XDG_CURRENT_DESKTOP")
         .is_ok_and(|desktop| desktop.to_lowercase().contains("gnome"));
-    config.check_hotkeys(gnome)
+    config.check_hotkeys(previous, gnome)
 }
 
 /// Everything held down right now, in evdev codes on both X11 and Wayland.
@@ -327,6 +326,8 @@ pub(crate) struct Shortcuts {
     latch: ChordLatch,
     presses: Presses,
     started: Option<u64>,
+    /// Just recorded for Settings, which may not have saved it yet.
+    captured: Option<Hotkey>,
 }
 
 impl Shortcuts {
@@ -339,12 +340,14 @@ impl Shortcuts {
             latch: ChordLatch::default(),
             presses: Presses::default(),
             started: None,
+            captured: None,
         }
     }
 
     /// Call on every change. True when it pressed a shortcut that dictates.
     pub(crate) fn update(&mut self, down: Down) -> bool {
         let before = std::mem::replace(&mut self.down, down);
+        self.captured = None;
         if self.held.is_none() && self.capture(&before) {
             return true;
         }
@@ -381,12 +384,17 @@ impl Shortcuts {
         }
         let action = {
             let mut count = lock(&self.presses);
-            *count += 1;
             let recording = is_recording(&self.shared);
-            // One tap of each shortcut is not a double-tap of either.
-            if std::mem::replace(&mut self.raw, raw) != raw && !recording {
+            // One tap of each shortcut is not a double-tap of either. A tapped
+            // take still waiting for its second tap ends as it would anyway.
+            if raw != self.raw && self.latch.tapped_at.is_some() {
+                if recording {
+                    return true;
+                }
                 self.latch.tapped_at = None;
             }
+            *count += 1;
+            self.raw = raw;
             self.latch.press(Instant::now(), recording, mode)
         };
         self.act(action);
@@ -394,12 +402,15 @@ impl Shortcuts {
     }
 
     /// Hands the change to a recorder open in Settings, if there is one.
-    fn capture(&self, before: &Down) -> bool {
+    fn capture(&mut self, before: &Down) -> bool {
         let mut slot = lock(&self.shared.hotkey_capture);
         let Some(capture) = slot.as_mut().filter(|capture| capture.live()) else {
             return false;
         };
         capture.update(before, &self.down);
+        if let Some(Ok(hotkey)) = capture.result {
+            self.captured = hotkey;
+        }
         drop(slot);
         self.shared.repaint();
         true
@@ -514,20 +525,33 @@ fn grab_mouse_hotkeys(
     connection: &x11rb::rust_connection::RustConnection,
     root: u32,
     shared: &Shared,
-    grabbed: &mut Vec<Hotkey>,
+    captured: Option<Hotkey>,
+    grabbed: &mut Vec<(Hotkey, bool)>,
 ) -> Result<()> {
     use x11rb::{
         connection::Connection as _,
         protocol::xproto::{ButtonIndex, ConnectionExt as _, EventMask, GrabMode, ModMask},
     };
 
-    let mut wanted = hotkeys(&lock(&shared.config));
-    wanted.retain(|hotkey| hotkey.is_mouse());
+    // Cancel ignores extra modifiers, so its grab does too.
+    let mut wanted: Vec<_> = {
+        let config = lock(&shared.config);
+        [
+            Some((config.dictation_hotkey, false)),
+            config.raw_dictation_hotkey.map(|hotkey| (hotkey, false)),
+            Some((config.cancel_hotkey, true)),
+            captured.map(|hotkey| (hotkey, false)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    };
+    wanted.retain(|(hotkey, _)| hotkey.is_mouse());
     if wanted == *grabbed {
         return Ok(());
     }
     connection.ungrab_button(ButtonIndex::ANY, root, ModMask::ANY)?;
-    for hotkey in &wanted {
+    for (hotkey, any) in &wanted {
         let modifiers = [
             (hotkey::CTRL, ModMask::CONTROL),
             (hotkey::ALT, ModMask::M1),
@@ -538,12 +562,14 @@ fn grab_mouse_hotkeys(
         .filter(|(bit, _)| hotkey.modifiers() & bit != 0)
         .fold(ModMask::default(), |mask, (_, bit)| mask | bit);
         // With Caps Lock and Num Lock on or off.
-        for locks in [
-            ModMask::default(),
-            ModMask::LOCK,
-            ModMask::M2,
-            ModMask::LOCK | ModMask::M2,
-        ] {
+        let locks = [
+            modifiers,
+            modifiers | ModMask::LOCK,
+            modifiers | ModMask::M2,
+            modifiers | ModMask::LOCK | ModMask::M2,
+        ];
+        let masks = if *any { &[ModMask::ANY][..] } else { &locks };
+        for &mask in masks {
             connection.grab_button(
                 false,
                 root,
@@ -557,7 +583,7 @@ fn grab_mouse_hotkeys(
                 } else {
                     9
                 }),
-                modifiers | locks,
+                mask,
             )?;
         }
     }
@@ -623,6 +649,8 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
     {
         bail!("the X11 keyboard map has no Ctrl or Windows-logo (Super) key")
     }
+    // Also by keysym: many people use Caps Lock as Escape.
+    let escape_keycodes = keycodes_for(&[0xff1b]);
     // Neither types nor moves a highlight on its own.
     let lock_keycodes = keycodes_for(&[
         0xffe5, 0xffe6, // Caps and Shift Lock
@@ -660,32 +688,25 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
     shared.push_to_talk_ready.store(true, Ordering::SeqCst);
     shared.repaint();
 
-    // `changed` applies the event itself, since the server may already be past it.
-    let down = |buttons: &BTreeSet<u16>, changed: Option<(u8, bool)>| -> Result<Down> {
-        let keys = connection.query_keymap()?.reply()?.keys;
+    let down = |held: &BTreeSet<u8>, buttons: &BTreeSet<u16>| {
         let mut down = Down {
             modifiers: 0,
             keys: buttons.clone(),
         };
-        for keycode in EVDEV_OFFSET..=u8::MAX {
-            let held = match changed {
-                Some((code, pressed)) if code == keycode => pressed,
-                _ => keys[usize::from(keycode / 8)] & (1 << (keycode % 8)) != 0,
-            };
-            if !held {
-                continue;
-            }
+        for keycode in held {
             let modifier = modifiers
                 .iter()
-                .find(|(_, keycodes)| keycodes.contains(&keycode));
-            match modifier {
-                Some((bit, _)) => down.modifiers |= bit,
-                None => {
-                    down.keys.insert(u16::from(keycode - EVDEV_OFFSET));
-                }
+                .find(|(_, keycodes)| keycodes.contains(keycode));
+            let code = u16::from(keycode.saturating_sub(EVDEV_OFFSET));
+            if let Some((bit, _)) = modifier {
+                down.modifiers |= bit;
+            } else if escape_keycodes.contains(keycode) {
+                down.keys.extend(Hotkey::ESCAPE.key());
+            } else if Some(code) != Hotkey::ESCAPE.key() {
+                down.keys.insert(code);
             }
         }
-        Ok(down)
+        down
     };
     let deselected_at = |time: u32| shared.last_deselect_input.store(time, Ordering::SeqCst);
     let stop_if_recording = |what: &str| {
@@ -697,13 +718,19 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
     };
 
     let mut shortcuts = Shortcuts::new(shared.clone());
+    let mut held = BTreeSet::new();
     let mut buttons = BTreeSet::new();
+    let mut queued = None;
     let mut grabbed = Vec::new();
     loop {
-        grab_mouse_hotkeys(&connection, root, &shared, &mut grabbed)?;
-        let event = connection
-            .wait_for_event()
-            .context("read X11 input events")?;
+        let captured = shortcuts.captured;
+        grab_mouse_hotkeys(&connection, root, &shared, captured, &mut grabbed)?;
+        let event = match queued.take() {
+            Some(event) => event,
+            None => connection
+                .wait_for_event()
+                .context("read X11 input events")?,
+        };
         let pressed = matches!(
             event,
             Event::XinputRawKeyPress(_) | Event::XinputRawButtonPress(_) | Event::ButtonPress(_)
@@ -728,7 +755,7 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
             } else {
                 buttons.remove(&code);
             }
-            shortcuts.update(down(&buttons, None)?);
+            shortcuts.update(down(&held, &buttons));
             continue;
         }
         match event {
@@ -736,12 +763,27 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
                 let Ok(keycode) = u8::try_from(key.detail) else {
                     continue;
                 };
-                let now = down(&buttons, Some((keycode, pressed)))?;
-                let held = now.modifiers;
+                if pressed {
+                    held.insert(keycode);
+                } else {
+                    held.remove(&keycode);
+                }
+                // The keymap also drops keys whose release was lost to a lock
+                // screen. With more events waiting it is ahead of this one and
+                // could show keys together that never were.
+                let keymap = connection.query_keymap()?.reply()?.keys;
+                queued = connection.poll_for_event()?;
+                if queued.is_none() {
+                    held = (0..=u8::MAX)
+                        .filter(|code| keymap[usize::from(code / 8)] & (1 << (code % 8)) != 0)
+                        .collect();
+                }
+                let now = down(&held, &buttons);
+                let with = now.modifiers;
                 let modifier = lock_keycodes.contains(&keycode)
                     || modifiers.iter().any(|(_, codes)| codes.contains(&keycode));
                 // Typing replaces a highlight; a shortcut or modifier keeps it.
-                if !shortcuts.update(now) && pressed && !modifier && held & SHORTCUT_MODIFIERS == 0
+                if !shortcuts.update(now) && pressed && !modifier && with & SHORTCUT_MODIFIERS == 0
                 {
                     deselected_at(key.time);
                 }
@@ -1100,5 +1142,40 @@ mod tests {
         *lock(&shared.hotkey_capture) = Some(capture);
         shortcuts.update(down(0, &[hotkey::MOUSE_4]));
         assert!(lock(&shared.error).is_some());
+    }
+
+    #[test]
+    fn tapping_the_other_shortcut_does_not_lock_a_tapped_take() {
+        let (shared, id) = busy();
+        lock(&shared.config).set_shortcut_mode(ShortcutMode::HoldOrDoubleTap);
+        let mut shortcuts = Shortcuts::new(shared.clone());
+        shortcuts.update(down(0, &[hotkey::MOUSE_4]));
+        shortcuts.started = Some(id);
+        shortcuts.update(Down::default());
+        lock(&shared.error).take();
+        shortcuts.update(down(hotkey::CTRL | hotkey::ALT, &[32]));
+        shortcuts.update(Down::default());
+        thread::sleep(DOUBLE_TAP + Duration::from_millis(200));
+        // The delayed stop still ran; without a recorder it reports an error.
+        assert!(lock(&shared.error).is_some());
+        assert!(!shortcuts.latch.latched);
+    }
+
+    #[test]
+    fn mouse_shortcuts_can_be_removed_one_at_a_time_outside_x11() {
+        let old = UserConfig {
+            dictation_hotkey: "Mouse 4".parse().unwrap(),
+            raw_dictation_hotkey: "Mouse 5".parse().ok(),
+            ..Default::default()
+        };
+        for slot in [HotkeySlot::Dictation, HotkeySlot::Raw] {
+            let mut next = old.clone();
+            slot.set(&mut next, None);
+            assert_eq!(check_hotkeys(&next, &old), Ok(()));
+        }
+        assert_eq!(
+            check_hotkeys(&old, &UserConfig::default()).is_ok(),
+            is_x11()
+        );
     }
 }

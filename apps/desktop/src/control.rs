@@ -380,12 +380,6 @@ fn set_setting(shared: &Arc<Shared>, key: &str, value: &str) -> Result<String> {
         key != "sound_effect_volume" || (0.0..=1.0).contains(&next.sound_effect_volume),
         "sound_effect_volume goes from 0 to 1."
     );
-    if matches!(
-        key,
-        "dictation_hotkey" | "raw_dictation_hotkey" | "cancel_hotkey"
-    ) {
-        crate::input::check_hotkeys(&next).map_err(anyhow::Error::msg)?;
-    }
     if key == "language"
         && let Some(code) = &next.language
     {
@@ -413,9 +407,15 @@ fn set_setting(shared: &Arc<Shared>, key: &str, value: &str) -> Result<String> {
         "shortcut_mode" => shared.update_config(|c| c.set_shortcut_mode(next.shortcut_mode()))?,
         _ => {
             let mut failed = None;
-            shared.update_config(|c| match c.with_setting(key, value) {
-                Ok(changed) => *c = changed,
-                Err(error) => failed = Some(error),
+            shared.update_config(|c| {
+                let checked = c.with_setting(key, value).and_then(|next| {
+                    crate::input::check_hotkeys(&next, c)?;
+                    Ok(next)
+                });
+                match checked {
+                    Ok(changed) => *c = changed,
+                    Err(error) => failed = Some(error),
+                }
             })?;
             if let Some(error) = failed {
                 bail!(error)

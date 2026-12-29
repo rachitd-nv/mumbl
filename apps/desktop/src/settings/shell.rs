@@ -46,7 +46,7 @@ impl MumblApp {
         }
         self.settings_cache.focus = None;
         self.settings_cache.more_models = false;
-        self.settings_cache.hotkey_error = None;
+        self.stop_recording_hotkey();
         // Leaving the onboarding closes its microphone.
         self.settings_cache.onboarding = None;
         self.shared.onboarding_active.store(false, Ordering::SeqCst);
@@ -67,7 +67,7 @@ impl MumblApp {
         self.settings_cache.pending_copy = None;
         self.settings_cache.last_copy = None;
         self.settings_cache.vocabulary_file_done = None;
-        self.settings_cache.hotkey_error = None;
+        self.stop_recording_hotkey();
         self.history_query.clear();
         self.history_limit = crate::overlay::HISTORY_PAGE;
         self.settings_cache.history_epoch += 1;
