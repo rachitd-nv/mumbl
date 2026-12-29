@@ -434,7 +434,7 @@ impl MumblApp {
                             egui::Label::new(RichText::new(&message).color(theme::TEXT).size(13.))
                                 .wrap(),
                         );
-                        if ui.small_button("Dismiss").clicked() {
+                        if quiet_button(ui, "Dismiss").clicked() {
                             let mut current = lock(&self.shared.error);
                             if current.as_deref() == Some(&message) {
                                 *current = None;

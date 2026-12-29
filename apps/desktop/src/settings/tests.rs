@@ -1230,6 +1230,22 @@ fn history_search_keeps_focus_when_notices_change() {
 }
 
 #[test]
+fn dismiss_behaves_like_every_settings_button() {
+    let mut app = fixture(SettingsPage::Dictation, "Studio");
+    app.shared.set_error("Check microphone access.");
+    let (ctx, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
+    let dismiss = label(&out, "Dismiss").center();
+    input(&mut app, &ctx, vec![egui::Event::PointerMoved(dismiss)]);
+    let out = input(&mut app, &ctx, vec![]);
+    assert_eq!(
+        out.platform_output.cursor_icon,
+        egui::CursorIcon::PointingHand
+    );
+    click(&mut app, &ctx, dismiss);
+    assert!(lock(&app.shared.error).is_none());
+}
+
+#[test]
 fn viewing_output_preserves_literal_commas_and_does_not_save() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = fixture(SettingsPage::Output, "Studio");
