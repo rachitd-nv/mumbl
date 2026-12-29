@@ -358,7 +358,7 @@ impl MumblApp {
         }
     }
 
-    fn open_audio_path(&self, path: &std::path::Path) {
+    pub(super) fn open_audio_path(&self, path: &std::path::Path) {
         match std::process::Command::new("xdg-open")
             .arg(path)
             .stdin(std::process::Stdio::null())

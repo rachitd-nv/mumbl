@@ -7,7 +7,7 @@ use std::{
     fs,
     io::Write,
     os::unix::fs::OpenOptionsExt,
-    path::Path,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -27,6 +27,9 @@ pub(crate) struct HistoryEntry {
     /// Speech model that recognised it, when known.
     #[serde(default)]
     pub(crate) model: Option<String>,
+    /// The take's saved recording, when Save audio snippets was on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) audio: Option<PathBuf>,
     /// True when Keep transcripts was off at start or completion. Saved entries default to false.
     #[serde(skip)]
     pub(crate) memory_only: bool,
@@ -99,8 +102,31 @@ pub(crate) fn drop_expired(
         return false;
     };
     let before = entries.len();
-    entries.retain(|entry| entry.memory_only || now.saturating_sub(entry.at) <= max_age);
+    entries.retain(|entry| {
+        let keep = entry.memory_only || now.saturating_sub(entry.at) <= max_age;
+        if !keep {
+            delete_audio([entry]);
+        }
+        keep
+    });
     entries.len() != before
+}
+
+/// Remove the recordings linked to entries that are going away. Only files
+/// Mumbl named are touched, whatever the history file says.
+pub(crate) fn delete_audio<'a>(entries: impl IntoIterator<Item = &'a HistoryEntry>) {
+    for path in entries
+        .into_iter()
+        .filter_map(|entry| entry.audio.as_deref())
+    {
+        let ours = path.extension().is_some_and(|ext| ext == "wav")
+            && path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("snippet-"));
+        if ours {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 fn open(append: bool, path: &Path) -> Result<fs::File> {
@@ -237,10 +263,10 @@ mod tests {
     fn entries_round_trip_and_tolerate_old_fields() {
         let entry: HistoryEntry = serde_json::from_str(r#"{"at":1,"text":"hi"}"#).unwrap();
         assert_eq!(entry.raw, "");
-        assert!(entry.app.is_none() && entry.model.is_none());
+        assert!(entry.app.is_none() && entry.model.is_none() && entry.audio.is_none());
         assert!(!entry.memory_only);
         let encoded = serde_json::to_string(&entry).unwrap();
-        assert!(!encoded.contains("memory_only"));
+        assert!(!encoded.contains("memory_only") && !encoded.contains("audio"));
         assert_eq!(
             serde_json::from_str::<HistoryEntry>(&encoded).unwrap(),
             entry
@@ -260,6 +286,7 @@ mod tests {
             raw: String::new(),
             app: None,
             model: None,
+            audio: None,
             memory_only: false,
         };
         append_to(&path, &entry(1)).unwrap();
@@ -312,6 +339,7 @@ mod tests {
             raw: String::new(),
             app: None,
             model: None,
+            audio: None,
             memory_only: false,
         };
         let day = HistoryKeepFor::Day.max_age_ms().unwrap();
@@ -341,6 +369,7 @@ mod tests {
             raw: "ship it friday period".into(),
             app: Some("Slack".into()),
             model: Some("parakeet-unified-en".into()),
+            audio: None,
             memory_only: false,
         };
         for query in ["friday.", "period", "slack", "parakeet"] {
@@ -348,5 +377,40 @@ mod tests {
         }
         assert!(entry.matches_model("parakeet") && !entry.matches_model("slack"));
         assert!(!entry.matches("monday") && !entry.matches("unified"));
+    }
+
+    #[test]
+    fn expiring_an_entry_deletes_only_its_own_recording() {
+        use mumbl_core::HistoryKeepFor;
+        let dir = tempfile::tempdir().unwrap();
+        let wav = |name: &str| {
+            let path = dir.path().join(name);
+            fs::write(&path, b"RIFF").unwrap();
+            path
+        };
+        let entry = |at, audio| HistoryEntry {
+            at,
+            text: String::new(),
+            raw: String::new(),
+            app: None,
+            model: None,
+            audio: Some(audio),
+            memory_only: false,
+        };
+        let day = HistoryKeepFor::Day.max_age_ms().unwrap();
+        let (old, kept, foreign) = (wav("snippet-1.wav"), wav("snippet-2.wav"), wav("notes.wav"));
+        let mut entries = vec![
+            entry(0, old.clone()),
+            entry(0, foreign.clone()),
+            entry(2 * day, kept.clone()),
+        ];
+        assert!(drop_expired(&mut entries, HistoryKeepFor::Day, 2 * day));
+        assert_eq!(entries.len(), 1);
+        assert!(!old.exists() && kept.exists() && foreign.exists());
+        let line = serde_json::to_string(&entries[0]).unwrap();
+        assert_eq!(
+            serde_json::from_str::<HistoryEntry>(&line).unwrap(),
+            entries[0]
+        );
     }
 }

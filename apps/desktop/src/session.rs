@@ -690,6 +690,7 @@ impl Shared {
         // Export outside the session lock so cancellation can advance
         // the ID promptly. A cancelled export is removed before it is
         // exposed as the latest snippet.
+        let mut audio = None;
         if config.save_audio_snippets {
             match save_snippet(&recording, id) {
                 Ok(path) => {
@@ -699,7 +700,8 @@ impl Shared {
                         let _ = fs::remove_file(&path);
                         bail!("session was cancelled")
                     }
-                    *lock(&self.last_snippet) = Some((id, path));
+                    *lock(&self.last_snippet) = Some((id, path.clone()));
+                    audio = Some(path);
                 }
                 Err(error) => self.set_error(format!(
                     "Could not save audio snippet: {error:#}. Transcription will continue."
@@ -800,6 +802,7 @@ impl Shared {
                             &transcript,
                             app,
                             Some(config.model.clone()),
+                            audio.clone(),
                             config.keep_history,
                         );
                     }
@@ -831,6 +834,7 @@ impl Shared {
                             &transcript,
                             app,
                             Some(config.model.clone()),
+                            audio.clone(),
                             config.keep_history,
                         );
                     }
@@ -847,6 +851,7 @@ impl Shared {
             &transcript,
             app,
             Some(config.model.clone()),
+            audio,
             config.keep_history,
         );
         self.set_status("Transcript ready");
@@ -992,6 +997,7 @@ impl Shared {
         transcript: &mumbl_core::Transcript,
         app: Option<String>,
         model: Option<String>,
+        audio: Option<PathBuf>,
         keep_at_start: bool,
     ) {
         let mut history = lock(&self.history);
@@ -1008,6 +1014,7 @@ impl Shared {
             raw: transcript.raw.trim().to_owned(),
             app,
             model,
+            audio,
             memory_only: !keep_on_disk,
         };
         history.push(entry.clone());
@@ -1105,7 +1112,7 @@ impl Shared {
                 crate::history::rewrite_to(&self.history_path, &saved)?;
             }
         }
-        history.remove(index);
+        crate::history::delete_audio([&history.remove(index)]);
         if index == history.len() {
             // copy-last and paste-last must not fall back to an older entry.
             self.last_take_available.store(false, Ordering::SeqCst);
@@ -1601,7 +1608,7 @@ mod tests {
         for cleaned in ["\n", " next sentence.", "\n- second item", "Heading\n\n"] {
             let mut result = transcript(1);
             result.cleaned = cleaned.into();
-            shared.remember(&result, None, None, true);
+            shared.remember(&result, None, None, None, true);
             assert_eq!(shared.last_text().unwrap(), cleaned);
         }
         let restarted = Shared::from_files(
@@ -1631,6 +1638,7 @@ mod tests {
             raw: String::new(),
             app: None,
             model: None,
+            audio: None,
             memory_only: false,
         };
         append_to(&shared.history_path, &old(now_ms() - 8 * day, "stale")).unwrap();
@@ -1648,7 +1656,7 @@ mod tests {
         assert_eq!(load_from(&shared.history_path).len(), 2);
         restarted.prune_history().unwrap();
         assert_eq!(texts(&load_from(&shared.history_path)), ["recent"]);
-        restarted.remember(&transcript(1), None, None, true);
+        restarted.remember(&transcript(1), None, None, None, true);
         assert_eq!(
             texts(&load_from(&shared.history_path)),
             ["recent", "clean 1"]
@@ -1693,7 +1701,7 @@ mod tests {
             let hidden = Shared::from_files(shared.config_path.clone(), path.clone(), None);
             if !trimmed_at_startup {
                 assert!(!hidden.expired_on_disk());
-                hidden.remember(&transcript(1), None, None, false);
+                hidden.remember(&transcript(1), None, None, None, false);
             }
             hidden.prune_history().unwrap();
             assert_eq!(crate::history::read_all(path).unwrap()[0].text, "stale");
@@ -1727,7 +1735,7 @@ mod tests {
             .finish(id, "test phrase".into(), &[], &Default::default())
             .unwrap();
         drop(machine);
-        shared.remember(&result, None, None, false);
+        shared.remember(&result, None, None, None, false);
         assert_eq!(shared.last_text().unwrap(), "Test phrase.");
         shared.clear_history(None).unwrap();
         assert!(
@@ -1743,7 +1751,7 @@ mod tests {
     fn transform_finishing_after_clear_becomes_the_new_copy_last_source() {
         let dir = tempfile::tempdir().unwrap();
         let shared = isolated_shared(dir.path().join("history.jsonl"));
-        shared.remember(&transcript(0), None, None, false);
+        shared.remember(&transcript(0), None, None, None, false);
         let mut machine = lock(&shared.machine);
         let id = machine.start().unwrap();
         machine.transition(id, SessionPhase::Finalizing).unwrap();
@@ -1757,7 +1765,7 @@ mod tests {
         assert!(shared.last_text().is_err());
         result.cleaned = "Transformed.".to_owned();
         lock(&shared.machine).finish_transform(id).unwrap();
-        shared.remember(&result, None, None, false);
+        shared.remember(&result, None, None, None, false);
         assert_eq!(shared.last_text().unwrap(), result.cleaned);
     }
 
@@ -1977,10 +1985,10 @@ mod tests {
         let shared = isolated_shared(path.clone());
         lock(&shared.config).keep_history = true;
         for id in 1..=3 {
-            shared.remember(&transcript(id), None, Some("tiny.en".into()), true);
+            shared.remember(&transcript(id), None, Some("tiny.en".into()), None, true);
         }
         // A session-only take sharing the newest entry's millisecond.
-        shared.remember(&transcript(4), None, None, false);
+        shared.remember(&transcript(4), None, None, None, false);
         let history = || lock(&shared.history).clone();
         let texts = |entries: &[crate::history::HistoryEntry]| {
             entries.iter().map(|e| e.text.clone()).collect::<Vec<_>>()
@@ -2006,7 +2014,7 @@ mod tests {
             assert_eq!(crate::history::load_from(&path), history());
             shared.delete_history_entry(&middle).unwrap();
         }
-        shared.remember(&transcript(5), None, None, true);
+        shared.remember(&transcript(5), None, None, None, true);
         assert_eq!(texts(&history()), ["clean 1", "clean 3", "clean 5"]);
         assert_eq!(crate::history::load_from(&path), history());
         assert_eq!(history()[1].model.as_deref(), Some("tiny.en"));
@@ -2032,17 +2040,17 @@ mod tests {
         let path = dir.path().join("history.jsonl");
         let shared = isolated_shared(path.clone());
 
-        shared.remember(&transcript(1), None, None, false);
+        shared.remember(&transcript(1), None, None, None, false);
         assert!(!path.exists());
         lock(&shared.config).keep_history = true;
-        shared.remember(&transcript(2), None, None, false);
+        shared.remember(&transcript(2), None, None, None, false);
         assert!(!path.exists());
-        shared.remember(&transcript(3), None, None, true);
+        shared.remember(&transcript(3), None, None, None, true);
         assert_eq!(crate::history::load_from(&path).len(), 1);
 
         lock(&shared.config).keep_history = false;
         shared.clear_history(None).unwrap();
-        shared.remember(&transcript(4), None, None, true);
+        shared.remember(&transcript(4), None, None, None, true);
         assert!(!path.exists());
         assert_eq!(lock(&shared.history).len(), 1);
     }
@@ -2056,12 +2064,12 @@ mod tests {
             let path = dir.path().join("history.jsonl");
             let shared = isolated_shared(path.clone());
             lock(&shared.config).keep_history = keep_at_completion;
-            shared.remember(&transcript(1), None, None, keep_at_start);
-            shared.remember(&transcript(2), None, None, keep_at_start);
+            shared.remember(&transcript(1), None, None, None, keep_at_start);
+            shared.remember(&transcript(2), None, None, None, keep_at_start);
 
             lock(&shared.config).keep_history = true;
             for id in 3..=MAX_ENTRIES as u64 + 1 {
-                shared.remember(&transcript(id), None, None, true);
+                shared.remember(&transcript(id), None, None, None, true);
             }
 
             let history = lock(&shared.history);
@@ -2092,7 +2100,7 @@ mod tests {
                 let barrier = barrier.clone();
                 thread::spawn(move || {
                     barrier.wait();
-                    shared.remember(&transcript(id), None, None, true);
+                    shared.remember(&transcript(id), None, None, None, true);
                 })
             };
             let clearer = {
@@ -2299,8 +2307,13 @@ mod tests {
         assert_eq!(lock(&shared.history)[0].text, "Hello world.");
         assert_eq!(lock(&shared.machine).phase(), SessionPhase::Idle);
         let (_, snippet) = lock(&shared.last_snippet).clone().unwrap();
+        assert_eq!(lock(&shared.history)[0].audio.as_ref(), Some(&snippet));
         shared.cancel(); // The desktop calls cancel on exit.
         assert!(snippet.is_file());
+        // Deleting the take deletes its recording.
+        let entry = lock(&shared.history)[0].clone();
+        shared.delete_history_entry(&entry).unwrap();
+        assert!(!snippet.exists());
     }
 
     #[test]

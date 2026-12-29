@@ -316,6 +316,32 @@ impl MumblApp {
                 let more = icon_button(ui, Icon::More, "More actions");
                 entry_menu(ui, &more).show(|ui| {
                     ui.set_width(160.);
+                    if let Some(audio) = entry.audio.as_ref().filter(|path| path.is_file()) {
+                        for (label, play) in
+                            [("Play recording", true), ("Copy recording path", false)]
+                        {
+                            let item = ui.add(
+                                egui::Button::selectable(
+                                    false,
+                                    egui::RichText::new(label).size(13.),
+                                )
+                                .corner_radius(5)
+                                .min_size(egui::vec2(ui.available_width(), 28.)),
+                            );
+                            focus_ring(ui, &item, 5);
+                            if item.clicked() {
+                                if play {
+                                    self.open_audio_path(audio);
+                                } else {
+                                    self.copy_in_settings(
+                                        audio.display().to_string(),
+                                        feedback::Copied::Path,
+                                    );
+                                }
+                                ui.close();
+                            }
+                        }
+                    }
                     let delete = ui.add(
                         egui::Button::selectable(
                             false,

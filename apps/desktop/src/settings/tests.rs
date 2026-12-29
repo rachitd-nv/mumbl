@@ -123,6 +123,7 @@ fn populate(app: &MumblApp, count: usize) {
             at: 1_735_732_800_000 - i as i64 * 2_700_000,
             app: Some(name.into()),
             model: None,
+            audio: None,
             memory_only: true,
         });
     }
@@ -874,7 +875,7 @@ fn failed_opt_out_still_clears_history_and_stops_saving() {
         cleaned: "private".into(),
         raw: "private".into(),
     };
-    app.shared.remember(&transcript, None, None, true);
+    app.shared.remember(&transcript, None, None, None, true);
     assert!(std::fs::read_to_string(&path).unwrap().contains("private"));
     std::fs::write(path.with_extension("jsonl.tmp"), "private").unwrap();
     app.set_retention(false);
@@ -889,7 +890,7 @@ fn failed_opt_out_still_clears_history_and_stops_saving() {
             .to_string()
             .contains("no transcript")
     );
-    app.shared.remember(&transcript, None, None, true);
+    app.shared.remember(&transcript, None, None, None, true);
     assert!(lock(&app.shared.history)[0].memory_only);
     assert!(!path.exists() && !path.with_extension("jsonl.tmp").exists());
     assert!(
@@ -919,7 +920,7 @@ fn history_confirmation_cannot_clear_a_new_arrival() {
         cleaned: "new arrival".into(),
         raw: "new arrival".into(),
     };
-    app.shared.remember(&transcript, None, None, false);
+    app.shared.remember(&transcript, None, None, None, false);
     assert!(app.shared.clear_history(Some(rev)).is_err());
     assert_eq!(lock(&app.shared.history).len(), 1);
     assert!(path.is_file());
@@ -1554,6 +1555,7 @@ fn take(app: &MumblApp, text: &str) {
         raw: String::new(),
         app: None,
         model: None,
+        audio: None,
         memory_only: true,
     });
     app.shared.history_revision.fetch_add(1, Ordering::SeqCst);
