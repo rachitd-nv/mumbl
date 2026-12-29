@@ -1462,7 +1462,7 @@ impl MumblApp {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 ui.label(muted("or press").size(12.5));
-                                key_cap(ui, "Win");
+                                key_cap(ui, "Super");
                                 ui.label(muted("+").size(12.5));
                                 key_cap(ui, "R");
                             });
@@ -1481,7 +1481,7 @@ impl MumblApp {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             ui.label(muted("or press").size(12.5));
-                            key_cap(ui, "Win");
+                            key_cap(ui, "Super");
                             ui.label(muted("+").size(12.5));
                             key_cap(ui, "Shift");
                             ui.label(muted("+").size(12.5));

@@ -16,6 +16,14 @@ fn child(ui: &mut Ui, rect: Rect) -> Ui {
     )
 }
 
+/// The centred column that page content and messages share.
+fn column(ui: &Ui) -> Rect {
+    let area = ui.available_rect_before_wrap();
+    let width = (area.width() - 30.).min(MAX_CONTENT_WIDTH);
+    let left = area.left() + (area.width() - width) / 2.;
+    Rect::from_x_y_ranges(left..=left + width, area.y_range())
+}
+
 // Reading the focused widget's response on a pointer click can cancel focus
 // handed off by a different control (for instance, clearing a search).
 pub(super) fn follow_keyboard_focus(ui: &Ui) {
@@ -177,66 +185,35 @@ impl MumblApp {
         }
         let mut body = pane.shrink(1.);
         body.min.y = y + 1.;
+        // Messages dock under the page and shorten its scroll area, so they never
+        // move its controls. Drawn even when empty to keep the page's IDs stable.
+        let height_id = egui::Id::new("settings-messages-height");
+        let height = ctx.data(|d| d.get_temp(height_id)).unwrap_or(0f32);
+        let limit = body.height() / 2.;
+        let top = body.left_bottom() - vec2(0., height);
+        let area = Rect::from_min_size(top, vec2(body.width(), limit));
+        let mut messages = child(ui, area);
+        let message_focused =
+            !comparing && self.messages_ui(&mut messages, phase, page, limit, reveal_error);
+        let measured = messages.min_rect().height();
+        body.max.y -= measured;
+        if measured != height {
+            ctx.data_mut(|d| d.insert_temp(height_id, measured));
+            ctx.request_discard("Measure the Settings messages before painting");
+        }
         let mut body_ui = child(ui, body);
         body_ui.set_clip_rect(body);
         egui::ScrollArea::vertical()
             .id_salt(("settings-body", page))
             .auto_shrink([false, false])
-            .show(&mut body_ui, |ui| {
-                let width = (ui.available_width() - 30.).min(MAX_CONTENT_WIDTH);
-                let offset = (ui.available_width() - width) / 2.;
-                let mut area = ui.available_rect_before_wrap();
-                area.min.x += offset;
-                area.max.x = area.left() + width;
+            .show_viewport(&mut body_ui, |ui, viewport| {
+                let area = column(ui);
+                let width = area.width();
                 let mut content = child(ui, area);
                 let navigating = self.settings_cache.focus.is_some();
                 content.push_id(page, |ui| {
                     ui.set_width(width);
                     ui.add_space(16.);
-                    // Transient notices must not change the IDs of page controls.
-                    ui.scope(|ui| {
-                        if comparing {
-                            return;
-                        }
-                        self.alert_ui(ui, reveal_error);
-                        if let Some(message) = dropped::status(&self.settings_cache.dropped) {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(message).size(13.).color(theme::ACCENT_TEXT),
-                                )
-                                .wrap(),
-                            );
-                            ui.add_space(12.);
-                        }
-                        if !phase_busy(phase)
-                            && let Some((message, at)) = *lock(&self.shared.notice)
-                            && let Some(remaining) =
-                                Duration::from_secs(6).checked_sub(at.elapsed())
-                        {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(message)
-                                        .size(13.)
-                                        .color(theme::ACCENT_TEXT),
-                                )
-                                .wrap(),
-                            );
-                            ui.add_space(12.);
-                            ctx.request_repaint_after(remaining);
-                        }
-                        if phase_busy(phase)
-                            && matches!(
-                                page,
-                                SettingsPage::Dictation
-                                    | SettingsPage::Audio
-                                    | SettingsPage::Output
-                                    | SettingsPage::Transforms
-                            )
-                        {
-                            ui.label(muted("Changes apply to your next recording.").size(12.));
-                            ui.add_space(12.);
-                        }
-                    });
                     match page {
                         SettingsPage::Dictation | SettingsPage::AllModels => {
                             self.settings_dictation(ui)
@@ -251,7 +228,23 @@ impl MumblApp {
                     ui.add_space(20.);
                 });
                 ui.advance_cursor_after_rect(content.min_rect());
-                if !navigating {
+                // When a message goes from a page scrolled to its end, blank space
+                // stands in for the strip until scrolled past, so nothing moves down.
+                // A page that itself got shorter moves anyway, so it lets go.
+                let hold_id = egui::Id::new(("settings-messages-hold", page));
+                let used = content.min_rect().height();
+                let (hold, last) = ctx.data(|d| d.get_temp(hold_id)).unwrap_or((0f32, used));
+                let hold = if used < last {
+                    0.
+                } else {
+                    (hold + (height - measured).max(0.))
+                        .min(viewport.max.y - used)
+                        .max(0.)
+                };
+                ctx.data_mut(|d| d.insert_temp(hold_id, (hold, used)));
+                ui.add_space(hold);
+                // A focused Dismiss sits over the page's hidden rows; don't scroll to it.
+                if !navigating && !message_focused {
                     follow_keyboard_focus(&content);
                 }
             });
@@ -419,7 +412,81 @@ impl MumblApp {
         });
     }
 
-    pub(super) fn alert_ui(&self, ui: &mut Ui, reveal: bool) {
+    /// Errors, notices and busy hints; takes no space when there are none.
+    /// True while Dismiss has keyboard focus.
+    fn messages_ui(
+        &self,
+        ui: &mut Ui,
+        phase: SessionPhase,
+        page: SettingsPage,
+        limit: f32,
+        reveal_error: bool,
+    ) -> bool {
+        let busy = phase_busy(phase);
+        let dropped = dropped::status(&self.settings_cache.dropped);
+        let notice = (*lock(&self.shared.notice))
+            .filter(|_| !busy)
+            .and_then(|(text, at)| Some((text, Duration::from_secs(6).checked_sub(at.elapsed())?)));
+        let next_recording = busy
+            && matches!(
+                page,
+                SettingsPage::Dictation
+                    | SettingsPage::Audio
+                    | SettingsPage::Output
+                    | SettingsPage::Transforms
+            );
+        let error = lock(&self.shared.error).is_some();
+        if !error && dropped.is_none() && notice.is_none() && !next_recording {
+            return false;
+        }
+        let top = ui.max_rect();
+        ui.painter().hline(
+            top.x_range(),
+            top.top(),
+            Stroke::new(1., theme::CARD_STROKE),
+        );
+        egui::ScrollArea::vertical()
+            .id_salt("settings-messages")
+            .max_height(limit)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                let area = column(ui);
+                let content = &mut child(ui, area);
+                content.set_width(area.width());
+                // Nothing else in Settings uses these keys; they do nothing if it all fits.
+                let pages = content.input(|i| {
+                    i.num_presses(Key::PageUp) as f32 - i.num_presses(Key::PageDown) as f32
+                });
+                content.scroll_with_delta(vec2(0., pages * limit * 0.8));
+                content.add_space(12.);
+                let focused = self.alert_ui(content, reveal_error);
+                let accent = |text: &str| RichText::new(text).size(13.).color(theme::ACCENT_TEXT);
+                if let Some(message) = &dropped {
+                    content.add(egui::Label::new(accent(message)).wrap());
+                    content.add_space(12.);
+                }
+                if let Some((message, remaining)) = notice {
+                    content.add(egui::Label::new(accent(message)).wrap());
+                    content.add_space(12.);
+                    content.ctx().request_repaint_after(remaining);
+                }
+                if next_recording {
+                    content.label(muted("Changes apply to your next recording.").size(12.));
+                    content.add_space(12.);
+                }
+                if focused {
+                    follow_keyboard_focus(content);
+                }
+                let used = content.min_rect();
+                ui.advance_cursor_after_rect(used);
+                focused
+            })
+            .inner
+    }
+
+    /// True while its Dismiss button has keyboard focus.
+    pub(super) fn alert_ui(&self, ui: &mut Ui, reveal: bool) -> bool {
+        let mut focused = false;
         let error = lock(&self.shared.error).clone();
         if let Some(message) = error {
             let alert = egui::Frame::new()
@@ -428,13 +495,15 @@ impl MumblApp {
                 .corner_radius(8)
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
+                    ui.horizontal_top(|ui| {
                         ui.add_sized(
                             [(ui.available_width() - 86.).max(100.), 0.],
                             egui::Label::new(RichText::new(&message).color(theme::TEXT).size(13.))
                                 .wrap(),
                         );
-                        if ui.small_button("Dismiss").clicked() {
+                        let dismiss = quiet_button(ui, "Dismiss");
+                        focused = dismiss.has_focus();
+                        if dismiss.clicked() {
                             let mut current = lock(&self.shared.error);
                             if current.as_deref() == Some(&message) {
                                 *current = None;
@@ -447,6 +516,7 @@ impl MumblApp {
             }
             ui.add_space(12.);
         }
+        focused
     }
 
     pub(super) fn status_ui(&self, ui: &mut Ui, phase: SessionPhase) -> bool {
