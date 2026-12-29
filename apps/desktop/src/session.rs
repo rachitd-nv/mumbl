@@ -136,6 +136,9 @@ pub(crate) struct Shared {
     last_take_available: AtomicBool,
     pub(crate) model_installing: AtomicBool,
     pub(crate) push_to_talk_ready: AtomicBool,
+    /// Paused from the tray: the shortcut doesn't start a take until resumed.
+    /// Not saved, so a restart always listens.
+    pub(crate) shortcuts_paused: AtomicBool,
     /// A recording was started by holding the dash; the X11 input thread stops
     /// it when the left button is released anywhere on screen.
     pub(crate) mouse_release_pending: AtomicBool,
@@ -304,6 +307,7 @@ impl Shared {
             last_take_available: AtomicBool::new(false),
             model_installing: AtomicBool::new(false),
             push_to_talk_ready: AtomicBool::new(false),
+            shortcuts_paused: AtomicBool::new(false),
             mouse_release_pending: AtomicBool::new(false),
             escape_cancelled_at: Mutex::new(None),
             last_deselect_input: AtomicU32::new(0),
