@@ -190,6 +190,11 @@ pub(crate) fn is_x11() -> bool {
     std::env::var("XDG_SESSION_TYPE").is_ok_and(|session| session == "x11")
 }
 
+fn is_gnome() -> bool {
+    std::env::var("XDG_CURRENT_DESKTOP")
+        .is_ok_and(|desktop| desktop.to_lowercase().contains("gnome"))
+}
+
 /// Refuses new shortcuts that overlap or that this session can't deliver.
 /// Ones already in `previous` stay, so one can be changed at a time.
 pub(crate) fn check_hotkeys(config: &UserConfig, previous: &UserConfig) -> Result<(), String> {
@@ -201,9 +206,15 @@ pub(crate) fn check_hotkeys(config: &UserConfig, previous: &UserConfig) -> Resul
     if new_mouse && !is_x11() {
         return Err("Mouse buttons work as shortcuts only in an X11 session.".into());
     }
-    let gnome = std::env::var("XDG_CURRENT_DESKTOP")
-        .is_ok_and(|desktop| desktop.to_lowercase().contains("gnome"));
-    config.check_hotkeys(previous, gnome)
+    config.check_hotkeys(previous, is_gnome())
+}
+
+/// Why `hotkey` can't work well here, for one that is already saved.
+pub(crate) fn check_saved(hotkey: Hotkey, x11: bool) -> Result<(), String> {
+    if hotkey.is_mouse() && !x11 {
+        return Err("Mouse buttons work only in an X11 session.".into());
+    }
+    hotkey.check_desktop(is_gnome())
 }
 
 /// Everything held down right now, in evdev codes on both X11 and Wayland.
@@ -1152,7 +1163,7 @@ mod tests {
         let shared = idle();
         *lock(&shared.config) = UserConfig {
             dictation_hotkey: "Mouse 4".parse().unwrap(),
-            raw_dictation_hotkey: "Ctrl+Alt+D".parse().ok(),
+            raw_dictation_hotkey: "Ctrl+Alt+J".parse().ok(),
             cancel_hotkey: "F8".parse().unwrap(),
             cancel_any_mode: true,
             ..Default::default()
@@ -1174,11 +1185,11 @@ mod tests {
         };
         assert_eq!(pressed(&mut shortcuts, 0, &[hotkey::MOUSE_4]), Some(false));
         let ctrl_alt = hotkey::CTRL | hotkey::ALT;
-        assert_eq!(pressed(&mut shortcuts, ctrl_alt, &[32]), Some(true));
+        assert_eq!(pressed(&mut shortcuts, ctrl_alt, &[36]), Some(true));
         // The old chord, the bare key and the other thumb button do nothing.
         let old = hotkey::CTRL | hotkey::SUPER;
         assert_eq!(pressed(&mut shortcuts, old, &[]), None);
-        assert_eq!(pressed(&mut shortcuts, 0, &[32]), None);
+        assert_eq!(pressed(&mut shortcuts, 0, &[36]), None);
         assert_eq!(pressed(&mut shortcuts, 0, &[hotkey::MOUSE_5]), None);
         // Escape no longer cancels; the configured key does.
         assert_eq!(pressed(&mut shortcuts, 0, &[1]), None);
@@ -1240,7 +1251,7 @@ mod tests {
         shortcuts.started = Some(id);
         shortcuts.update(Down::default());
         lock(&shared.error).take();
-        shortcuts.update(down(hotkey::CTRL | hotkey::ALT, &[32]));
+        shortcuts.update(down(hotkey::CTRL | hotkey::ALT, &[36]));
         shortcuts.update(Down::default());
         thread::sleep(DOUBLE_TAP + Duration::from_millis(200));
         // The delayed stop still ran; without a recorder it reports an error.

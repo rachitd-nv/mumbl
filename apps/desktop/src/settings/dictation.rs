@@ -214,21 +214,13 @@ impl MumblApp {
         if let Some(left) = saved {
             ui.ctx().request_repaint_after(left);
         }
-        let dead_mouse = current.is_some_and(mumbl_core::Hotkey::is_mouse)
-            && self
-                .settings_cache
-                .desktop()
-                .report
-                .as_ref()
-                .is_some_and(|r| r.session_type != "x11");
-        // What the mark beside the value says, in words.
-        let (mark, detail) = if dead_mouse {
-            let hint = "Mouse buttons work only in an X11 session.";
-            (Some(false), (hint, theme::TEXT))
-        } else if saved.is_some() {
-            (Some(true), ("Saved.", theme::MUTED))
-        } else {
-            (None, (hint, theme::MUTED))
+        let desktop = self.settings_cache.desktop();
+        let x11 = (desktop.report.as_ref()).is_none_or(|report| report.session_type == "x11");
+        let checked = current.map_or(Ok(()), |hotkey| crate::input::check_saved(hotkey, x11));
+        let detail = match &checked {
+            Err(problem) => (problem.as_str(), theme::DANGER),
+            Ok(()) if saved.is_some() => ("Saved.", theme::MUTED),
+            Ok(()) => (hint, theme::MUTED),
         };
         let label = current.map_or_else(|| "Not set".into(), |hotkey| hotkey.label());
         let changed = current != default;
@@ -238,8 +230,8 @@ impl MumblApp {
         row_with(ui, Some(Icon::Keyboard), title, detail, width, |ui| {
             let name = format!("{title} shortcut");
             record = value_button(ui, &name, &label, Icon::Keyboard).clicked();
-            if let Some(ok) = mark {
-                status_mark(ui, ok);
+            if saved.is_some() {
+                status_mark(ui, true);
             }
             if resets {
                 let text = if default.is_some() { "Reset" } else { "Clear" };
@@ -281,9 +273,13 @@ impl MumblApp {
             let config = lock(&self.shared.config);
             let changed = slot.get(&config) != slot.get(&UserConfig::default());
             let allowed = mumbl_core::Hotkey::new(modifiers, key).and_then(|hotkey| {
-                let mut next = config.clone();
+                let (mut next, mut previous) = (config.clone(), config.clone());
                 slot.set(&mut next, Some(hotkey));
-                crate::input::check_hotkeys(&next, &config).map(|()| hotkey)
+                if slot.get(&config) == Some(hotkey) {
+                    // Pressed again, so it is judged like any other.
+                    slot.set(&mut previous, None);
+                }
+                crate::input::check_hotkeys(&next, &previous).map(|()| hotkey)
             });
             (hotkey_width(changed), allowed)
         };
@@ -292,7 +288,7 @@ impl MumblApp {
         let problem = allowed
             .as_ref()
             .err()
-            .filter(|_| focused && started && (done || key.is_some()));
+            .filter(|_| started && (done || key.is_some()));
         let detail = match problem {
             Some(problem) => (problem.as_str(), theme::DANGER),
             None if !focused => ("Click here to go on.", theme::MUTED),
@@ -307,10 +303,10 @@ impl MumblApp {
         } else if !done && names.len() == 1 && key.is_none() {
             value += " + …";
         }
-        let color = if !started || !focused {
-            theme::MUTED
-        } else if problem.is_some() {
+        let color = if problem.is_some() {
             theme::DANGER
+        } else if !started || !focused {
+            theme::MUTED
         } else {
             theme::ACCENT_TEXT
         };
@@ -319,7 +315,8 @@ impl MumblApp {
         } else {
             theme::ACCENT_TEXT
         };
-        let live = focused.then_some(outline);
+        // Alt+Tab goes to another window, and the reason still shows.
+        let live = (focused || problem.is_some()).then_some(outline);
         let mut close = cancelled;
         let top = ui.cursor().min;
         let icon = Some(Icon::Keyboard);

@@ -241,7 +241,7 @@ impl FromStr for Hotkey {
                 .iter()
                 .find(|(_, name, _)| plain(name) == part)
                 .ok_or_else(|| {
-                    format!("Unknown key in {text:?}. Write it like Ctrl+Super, Ctrl+Alt+D, F9 or Mouse 4.")
+                    format!("Unknown key in {text:?}. Write it like Ctrl+Super, Ctrl+Alt+J, F9 or Mouse 4.")
                 })?;
             if key.replace(*code).is_some() {
                 return Err(format!("{text} has two keys. Use modifiers and one key."));
@@ -282,10 +282,152 @@ const GNOME: [(&str, u8, u16); 4] = [
     ("pasting again", CTRL | ALT, 47),
 ];
 
+/// Shortcuts most Linux desktops use themselves, and what for. Taking one would
+/// start a take on every use, or never reach Mumbl.
+/// shortcut: the defaults only; read the desktop's own settings if people
+/// report clashes with shortcuts they changed there.
+const DESKTOP: &[(&str, &[&str])] = &[
+    (
+        "switching windows",
+        &[
+            "Alt+Tab",
+            "Alt+Shift+Tab",
+            "Super+Tab",
+            "Shift+Super+Tab",
+            "Ctrl+Alt+Tab",
+            "Alt+`",
+            "Alt+Shift+`",
+            "Super+`",
+            "Shift+Super+`",
+            "Alt+Escape",
+            "Alt+Shift+Escape",
+        ],
+    ),
+    ("closing windows", &["Alt+F4"]),
+    (
+        "moving windows",
+        &[
+            "Alt+F7",
+            "Super+Up",
+            "Super+Down",
+            "Super+Left",
+            "Super+Right",
+        ],
+    ),
+    ("resizing windows", &["Alt+F5", "Alt+F8", "Alt+F10"]),
+    ("showing the desktop", &["Super+D"]),
+    ("opening a menu", &["Alt+Space", "Alt+F1"]),
+    ("running a command", &["Alt+F2"]),
+    ("opening a terminal", &["Ctrl+Alt+T"]),
+    ("locking the screen", &["Super+L"]),
+    ("logging out", &["Ctrl+Alt+Delete"]),
+    ("switching displays", &["Super+P"]),
+    (
+        "screenshots",
+        &[
+            "Print Screen",
+            "Ctrl+Print Screen",
+            "Alt+Print Screen",
+            "Shift+Print Screen",
+        ],
+    ),
+    (
+        "switching workspaces",
+        &[
+            "Ctrl+Alt+Up",
+            "Ctrl+Alt+Down",
+            "Ctrl+Alt+Left",
+            "Ctrl+Alt+Right",
+            "Super+Page Up",
+            "Super+Page Down",
+        ],
+    ),
+    (
+        "switching consoles",
+        &[
+            "Ctrl+Alt+F1",
+            "Ctrl+Alt+F2",
+            "Ctrl+Alt+F3",
+            "Ctrl+Alt+F4",
+            "Ctrl+Alt+F5",
+            "Ctrl+Alt+F6",
+            "Ctrl+Alt+F7",
+            "Ctrl+Alt+F8",
+            "Ctrl+Alt+F9",
+            "Ctrl+Alt+F10",
+            "Ctrl+Alt+F11",
+            "Ctrl+Alt+F12",
+        ],
+    ),
+];
+
+/// The same for those only GNOME has.
+const GNOME_DESKTOP: &[(&str, &[&str])] = &[
+    ("showing apps", &["Super+A"]),
+    ("showing open windows", &["Super+S"]),
+    ("minimizing windows", &["Super+H"]),
+    ("notifications", &["Super+V", "Super+M", "Super+N"]),
+    ("showing the desktop", &["Ctrl+Alt+D", "Ctrl+Super+D"]),
+    ("switching languages", &["Super+Space", "Shift+Super+Space"]),
+    ("switching windows", &["Alt+F6", "Alt+Shift+F6"]),
+    ("recording the screen", &["Ctrl+Alt+Shift+R"]),
+    ("the screen reader", &["Alt+Super+S"]),
+    (
+        "opening apps",
+        &[
+            "Super+1", "Super+2", "Super+3", "Super+4", "Super+5", "Super+6", "Super+7", "Super+8",
+            "Super+9",
+        ],
+    ),
+    (
+        "moving windows",
+        &[
+            "Shift+Super+Up",
+            "Shift+Super+Down",
+            "Shift+Super+Left",
+            "Shift+Super+Right",
+            "Shift+Super+Page Up",
+            "Shift+Super+Page Down",
+            "Shift+Super+Home",
+            "Shift+Super+End",
+            "Ctrl+Alt+Shift+Up",
+            "Ctrl+Alt+Shift+Down",
+            "Ctrl+Alt+Shift+Left",
+            "Ctrl+Alt+Shift+Right",
+        ],
+    ),
+    (
+        "switching workspaces",
+        &[
+            "Super+Home",
+            "Super+End",
+            "Alt+Super+Up",
+            "Alt+Super+Down",
+            "Alt+Super+Left",
+            "Alt+Super+Right",
+        ],
+    ),
+];
+
+impl Hotkey {
+    /// Why the desktop has this exact shortcut already, if it does. Two
+    /// modifiers on their own stay free, or few would be left.
+    pub fn check_desktop(self, gnome: bool) -> Result<(), String> {
+        let text = self.to_string();
+        let gnome = GNOME_DESKTOP.iter().filter(|_| gnome);
+        let used = DESKTOP.iter().chain(gnome);
+        match used.into_iter().find(|(_, keys)| keys.contains(&&*text)) {
+            Some((name, _)) => Err(format!("Already used for {name}.")),
+            None => Ok(()),
+        }
+    }
+}
+
 impl crate::UserConfig {
     /// Refuses a shortcut that differs from `previous` and would set off
     /// another, or be set off by it. Older clashes stay, so they can be fixed
-    /// one at a time. `gnome` also checks those `mumblctl bind-gnome` adds.
+    /// one at a time. `gnome` also checks GNOME's own and those `mumblctl
+    /// bind-gnome` adds.
     pub fn check_hotkeys(&self, previous: &Self, gnome: bool) -> Result<(), String> {
         let raw = self.raw_dictation_hotkey;
         // What it is for, shortcut, whether extra modifiers stop it, whether it is new.
@@ -315,6 +457,9 @@ impl crate::UserConfig {
         for &(name, hotkey, exact, new) in &all {
             if new && exact && hotkey == Hotkey::ESCAPE {
                 return Err(format!("Escape alone can't be the {name} shortcut."));
+            }
+            if new {
+                hotkey.check_desktop(gnome)?;
             }
         }
         let ours = all.len();
@@ -382,7 +527,7 @@ mod tests {
             "Shift+F9",
             "Pause",
             "Mouse 4",
-            "Ctrl+Alt+D",
+            "Ctrl+Alt+J",
             "Alt+Shift",
         ] {
             assert!(alone.parse::<Hotkey>().is_ok(), "{alone}");
@@ -440,7 +585,7 @@ mod tests {
         for (dictation, raw, cancel) in [
             ("Ctrl+Super", "", "Escape"),
             ("F9", "Shift+F9", "Escape"),
-            ("Ctrl+Super", "Ctrl+Alt+D", "F8"),
+            ("Ctrl+Super", "Ctrl+Alt+J", "F8"),
             // Extra modifiers keep F9 from firing.
             ("F9", "", "Shift+F9"),
         ] {
@@ -470,6 +615,36 @@ mod tests {
         for dictation in ["Super+T", "Shift+Super", "Ctrl+Alt"] {
             assert_eq!(check(dictation, "", "Escape", false), Ok(()));
             assert!(check(dictation, "", "Escape", true).is_err());
+        }
+    }
+
+    #[test]
+    fn shortcuts_the_desktop_uses_are_refused() {
+        let check = |text: &str, gnome| {
+            UserConfig {
+                dictation_hotkey: hotkey(text),
+                ..Default::default()
+            }
+            .check_hotkeys(&UserConfig::default(), gnome)
+        };
+        let error = check("tab + ALT", false).unwrap_err();
+        assert_eq!(error, "Already used for switching windows.");
+        for (list, everywhere) in [(DESKTOP, true), (GNOME_DESKTOP, false)] {
+            for keys in list.iter().flat_map(|(_, keys)| *keys) {
+                // Written as they are compared.
+                assert_eq!(hotkey(keys).to_string(), *keys);
+                assert!(check(keys, true).is_err(), "{keys}");
+                assert_eq!(check(keys, false).is_err(), everywhere, "{keys}");
+            }
+        }
+        for free in [
+            "Alt+Super",
+            "Alt+Shift",
+            "F9",
+            "Ctrl+Alt+J",
+            "Ctrl+Alt+Space",
+        ] {
+            assert_eq!(check(free, true), Ok(()), "{free}");
         }
     }
 

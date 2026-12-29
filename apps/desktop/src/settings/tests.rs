@@ -455,7 +455,7 @@ fn render_settings() {
         use mumbl_core::hotkey::{ALT, CTRL, SHIFT, SUPER};
         for (name, modifiers, key, done) in [
             ("Shortcut waiting", 0, None, false),
-            ("Shortcut held", CTRL | ALT, Some(32), false),
+            ("Shortcut held", CTRL | ALT, Some(36), false),
             ("Shortcut taken", CTRL | SHIFT, None, true),
             ("Shortcut typing", 0, Some(14), true),
             (
@@ -2148,4 +2148,40 @@ fn keys_pressed_after_leaving_the_recorder_are_never_saved() {
     app.navigate(SettingsPage::Dictation);
     let config = lock(&app.shared.config);
     assert_eq!(config.dictation_hotkey, mumbl_core::Hotkey::default());
+}
+
+#[test]
+fn a_shortcut_the_desktop_uses_is_refused_and_flagged_if_already_saved() {
+    use crate::input::{Down, HotkeyCapture, HotkeySlot, Shortcuts};
+    let mut app = fixture(SettingsPage::Dictation, "Studio");
+    let used = "Already used for switching windows.";
+    let has = |app: &mut MumblApp, focused| {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let events = vec![egui::Event::WindowFocused(focused)];
+        let mut out = draw(app, &ctx, DEFAULT, SessionPhase::Idle, events);
+        out.textures_delta.clear();
+        labels(&out).any(|(s, _)| s == used)
+    };
+    assert!(!has(&mut app, true));
+    let alt_tab = "Alt+Tab".parse().unwrap();
+    for saved in [mumbl_core::Hotkey::default(), alt_tab] {
+        lock(&app.shared.config).dictation_hotkey = saved;
+        assert_eq!(has(&mut app, true), saved == alt_tab);
+        *lock(&app.shared.hotkey_capture) = Some(HotkeyCapture::new(HotkeySlot::Dictation));
+        assert!(!has(&mut app, true));
+        let mut shortcuts = Shortcuts::new(app.shared.clone());
+        shortcuts.update(Down {
+            modifiers: mumbl_core::hotkey::ALT,
+            keys: [15].into(),
+        });
+        // Another window comes to the front before the keys are let go.
+        assert!(has(&mut app, false));
+        shortcuts.update(Down::default());
+        assert!(has(&mut app, false));
+        assert!(has(&mut app, true));
+        assert!(lock(&app.shared.hotkey_capture).is_some());
+        assert_eq!(lock(&app.shared.config).dictation_hotkey, saved);
+        app.stop_recording_hotkey();
+    }
 }
