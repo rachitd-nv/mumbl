@@ -11,11 +11,11 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use zbus::{
     blocking::{Connection, Proxy},
-    zvariant::{OwnedObjectPath, OwnedValue, Value},
+    zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value},
 };
 
 const DESTINATION: &str = "org.freedesktop.portal.Desktop";
@@ -26,70 +26,117 @@ const KEYBOARD: u32 = 1;
 const PERSIST_UNTIL_REVOKED: u32 = 2;
 const KEYSYM_CONTROL_L: i32 = 0xffe3;
 const KEYSYM_V: i32 = 0x76;
+/// A start that answers this fast showed no consent dialog, so focus is still
+/// on the field the user is dictating into.
+const SILENT_START: Duration = Duration::from_secs(1);
 
 struct Session {
     // The portal closes the session when this connection drops.
     connection: Connection,
     handle: OwnedObjectPath,
-    /// A restore token was saved, so the next session starts without a prompt.
-    restorable: bool,
 }
 
+/// Kept for the whole run: a closed session would ask again on portals
+/// without restore tokens.
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+/// A session start (and maybe its consent dialog) is outstanding.
+static STARTING: AtomicBool = AtomicBool::new(false);
 /// The user said no; don't ask again until Mumbl restarts.
 static REFUSED: AtomicBool = AtomicBool::new(false);
 static TOKEN: AtomicU64 = AtomicU64::new(1);
 
-/// Whether the portal offers keyboard input. Bounded: D-Bus activation of a
-/// missing portal can otherwise hang for the bus's 25 s default.
+/// Whether the portal offers keyboard input and the user hasn't refused it.
+/// Bounded: D-Bus activation of a missing portal can hang for 25 s.
 pub fn keyboard_available() -> bool {
-    bounded(Duration::from_secs(2), || {
-        let connection = Connection::session()?;
-        let portal = Proxy::new(&connection, DESTINATION, PATH, REMOTE_DESKTOP)?;
-        Ok(portal.get_property::<u32>("AvailableDeviceTypes")? & KEYBOARD != 0)
-    })
-    .unwrap_or(false)
+    !REFUSED.load(Ordering::SeqCst)
+        && bounded(Duration::from_secs(2), || {
+            let connection = connect()?;
+            let portal = Proxy::new(&connection, DESTINATION, PATH, REMOTE_DESKTOP)?;
+            Ok(portal.get_property::<u32>("AvailableDeviceTypes")? & KEYBOARD != 0)
+        })
+        .unwrap_or(false)
 }
 
-/// Presses Ctrl+V through the portal. The first call may show the desktop's
-/// "Allow remote interaction" dialog. `false` leaves the text for a manual paste.
-pub fn paste() -> bool {
-    if REFUSED.load(Ordering::SeqCst) {
+/// Presses Ctrl+V through the portal. `false` leaves the text for a manual
+/// paste: the first take while the desktop asks "Allow remote interaction?"
+/// is never pasted, because the dialog has taken focus. Takes after the user
+/// allows it paste normally.
+pub fn paste(is_current: impl Fn() -> bool) -> bool {
+    let ready = has_session() || (start_in_background() && wait_for_session(SILENT_START));
+    if !ready {
         return false;
     }
-    let mut slot = SESSION.lock().unwrap_or_else(PoisonError::into_inner);
-    if slot.is_none() && !keyboard_available() {
+    let slot = SESSION.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(session) = slot.as_ref() else {
+        return false;
+    };
+    if !is_current() {
         return false;
     }
-    if slot.is_none() {
-        // Long enough to answer the consent dialog, not forever.
-        match bounded(Duration::from_secs(60), start_session) {
-            Ok(session) => *slot = Some(session),
-            Err(error) => {
-                eprintln!("mumbl: Remote Desktop portal paste unavailable: {error:#}");
-                return false;
-            }
-        }
+    let (sent_v, result) = press_ctrl_v(session);
+    if let Err(error) = result {
+        eprintln!("mumbl: Remote Desktop portal paste failed: {error:#}");
+        // Restarted on the next take.
+        drop(slot);
+        *SESSION.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
-    let session = slot.as_ref().expect("session just started");
-    let pressed = press_ctrl_v(session);
-    // A failed session is restarted next time; a restorable one is closed so
-    // GNOME's "remote interaction" indicator doesn't stay on between takes.
-    // Dropping the connection closes the portal session.
-    if pressed.is_err() || session.restorable {
-        *slot = None;
-    }
-    match pressed {
-        Ok(()) => true,
-        Err(error) => {
-            eprintln!("mumbl: Remote Desktop portal paste failed: {error:#}");
-            false
-        }
-    }
+    // Once V went down the text may be in, so a retry would paste it twice.
+    sent_v
 }
 
-fn press_ctrl_v(session: &Session) -> Result<()> {
-    let portal = Proxy::new(&session.connection, DESTINATION, PATH, REMOTE_DESKTOP)?;
+fn has_session() -> bool {
+    SESSION
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some()
+}
+
+/// Starts one session at a time on its own thread, so a consent dialog never
+/// holds up delivery. `false` when the portal can't be used.
+fn start_in_background() -> bool {
+    if STARTING.swap(true, Ordering::SeqCst) {
+        return true;
+    }
+    if !keyboard_available() {
+        STARTING.store(false, Ordering::SeqCst);
+        return false;
+    }
+    thread::spawn(|| {
+        match start_session() {
+            Ok(session) => *SESSION.lock().unwrap_or_else(PoisonError::into_inner) = Some(session),
+            Err(error) => eprintln!("mumbl: Remote Desktop portal paste unavailable: {error:#}"),
+        }
+        STARTING.store(false, Ordering::SeqCst);
+    });
+    true
+}
+
+fn wait_for_session(timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if has_session() {
+            return true;
+        }
+        if !STARTING.load(Ordering::SeqCst) {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+/// A session-bus connection whose method calls can't hang delivery.
+fn connect() -> Result<Connection> {
+    Ok(zbus::blocking::connection::Builder::session()?
+        .method_timeout(Duration::from_secs(2))
+        .build()?)
+}
+
+/// Returns whether V-down was sent, and any error.
+fn press_ctrl_v(session: &Session) -> (bool, Result<()>) {
+    let Ok(portal) = Proxy::new(&session.connection, DESTINATION, PATH, REMOTE_DESKTOP) else {
+        return (false, Err(anyhow::anyhow!("no RemoteDesktop proxy")));
+    };
     let key = |keysym: i32, pressed: u32| {
         portal.call_method(
             "NotifyKeyboardKeysym",
@@ -101,17 +148,27 @@ fn press_ctrl_v(session: &Session) -> Result<()> {
             ),
         )
     };
-    key(KEYSYM_CONTROL_L, 1)?;
-    let v = key(KEYSYM_V, 1).and_then(|_| key(KEYSYM_V, 0));
+    if let Err(error) = key(KEYSYM_CONTROL_L, 1) {
+        return (false, Err(error.into()));
+    }
+    let sent_v = key(KEYSYM_V, 1).is_ok();
+    let v_up = if sent_v {
+        key(KEYSYM_V, 0).map(drop)
+    } else {
+        Ok(())
+    };
     // Always let go of Ctrl, even when V failed.
-    let control = key(KEYSYM_CONTROL_L, 0);
-    v?;
-    control?;
-    Ok(())
+    let control_up = key(KEYSYM_CONTROL_L, 0).map(drop);
+    let result = if sent_v {
+        v_up.and(control_up).map_err(Into::into)
+    } else {
+        Err(anyhow::anyhow!("V was not pressed"))
+    };
+    (sent_v, result)
 }
 
 fn start_session() -> Result<Session> {
-    let connection = Connection::session()?;
+    let connection = connect()?;
     let portal = Proxy::new(&connection, DESTINATION, PATH, REMOTE_DESKTOP)?;
     let version = portal.get_property::<u32>("version").unwrap_or(1);
 
@@ -123,9 +180,13 @@ fn start_session() -> Result<Session> {
     })?;
     let handle = results
         .get("session_handle")
-        .cloned()
         .context("portal returned no session")?;
-    let handle = OwnedObjectPath::try_from(String::try_from(handle)?)?;
+    // The spec says `o`; xdg-desktop-portal sends `s`.
+    let handle = match &**handle {
+        Value::ObjectPath(path) => OwnedObjectPath::from(path.clone()),
+        Value::Str(path) => ObjectPath::try_from(path.as_str())?.into(),
+        _ => bail!("portal returned a malformed session"),
+    };
 
     let saved = token_path().and_then(|path| std::fs::read_to_string(path).ok());
     request(&connection, &portal, "SelectDevices", |token| {
@@ -156,18 +217,15 @@ fn start_session() -> Result<Session> {
         bail!("keyboard access was not granted");
     }
     // Tokens are single-use: each start hands out the next one.
-    let restorable = match results
+    if let Some(Ok(token)) = results
         .get("restore_token")
         .map(|t| String::try_from(t.clone()))
+        && let Some(path) = token_path()
+        && let Err(error) = save_token(&path, &token)
     {
-        Some(Ok(token)) => token_path().is_some_and(|path| save_token(&path, &token).is_ok()),
-        _ => false,
-    };
-    Ok(Session {
-        connection,
-        handle,
-        restorable,
-    })
+        eprintln!("mumbl: could not keep the Remote Desktop permission: {error:#}");
+    }
+    Ok(Session { connection, handle })
 }
 
 /// Calls a portal method that answers through a Request object's Response signal.

@@ -48,7 +48,7 @@ impl MumblApp {
                     .clone()
                     .unwrap_or_else(|| "Manual copy only".into()),
                 hint: if wayland {
-                    "Install wl-copy and wtype (wl-copy alone on GNOME and KDE), or copy from History."
+                    "Install wl-copy and wtype (on GNOME or KDE, wl-copy and the Remote Desktop portal), or copy from History."
                 } else {
                     "Install xclip and xdotool, or copy from History."
                 },

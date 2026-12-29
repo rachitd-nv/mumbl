@@ -1533,7 +1533,7 @@ fn a_keyboard_unavailable_wayland_session_keeps_manual_recovery_visible() {
     label(&out, "Manual copy only");
     label(
         &out,
-        "Install wl-copy and wtype (wl-copy alone on GNOME and KDE), or copy from History.",
+        "Install wl-copy and wtype (on GNOME or KDE, wl-copy and the Remote Desktop portal), or copy from History.",
     );
     label(&out, "Open History");
     label(&out, "Keyboard unavailable");

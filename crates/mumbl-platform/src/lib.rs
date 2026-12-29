@@ -134,8 +134,6 @@ fn automatic_delivery(
                 Some("wayland-clipboard-paste".into())
             } else if portal_keyboard() {
                 Some("wayland-portal-paste".into())
-            } else if has("wtype") {
-                Some("wayland-clipboard-paste".into())
             } else {
                 None
             }
@@ -1230,7 +1228,7 @@ fn deliver(
         text,
         // A copy-only result leaves focus where the user put it.
         if x11 && keys.is_some() { target } else { None },
-        is_current,
+        &is_current,
         |text| {
             copy_text(text)?;
             if x11 && saved != ClipboardSnapshot::Unavailable {
@@ -1271,9 +1269,9 @@ fn deliver(
                 let typed = command_exists("wtype")
                     && Command::new("wtype")
                         .args(["-M", "ctrl", "v", "-m", "ctrl"])
-                        .status()?
-                        .success();
-                Ok(typed || portal::paste())
+                        .status()
+                        .is_ok_and(|status| status.success());
+                Ok(typed || portal::paste(&is_current))
             } else {
                 Ok(false)
             }
@@ -1987,17 +1985,15 @@ mod tests {
             pick("wayland", "sway", &no_wtype, true).as_deref(),
             Some("wayland-portal-paste")
         );
-        // Without a portal keyboard, wtype is still reported as before (#82).
-        assert_eq!(
-            pick("wayland", "GNOME", &all, false).as_deref(),
-            Some("wayland-clipboard-paste")
-        );
+        // wtype can't paste on GNOME or KDE, and the portal is refused or missing.
+        assert_eq!(pick("wayland", "GNOME", &all, false).as_deref(), None);
         assert_eq!(pick("wayland", "GNOME", &no_wtype, false), None);
         assert_eq!(
             pick("wayland", "GNOME", &|n: &str| n != "wl-copy", true),
             None
         );
     }
+
     use std::{
         cell::{Cell, RefCell},
         fs,
