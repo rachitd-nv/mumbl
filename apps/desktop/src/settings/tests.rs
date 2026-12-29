@@ -1230,6 +1230,76 @@ fn history_search_keeps_focus_when_notices_change() {
 }
 
 #[test]
+fn messages_never_move_page_controls() {
+    let first = [
+        (SettingsPage::Dictation, "Hold to dictate"),
+        (SettingsPage::Audio, "Avoid Bluetooth microphones"),
+        (SettingsPage::Output, "Smart punctuation"),
+        (SettingsPage::Transforms, "Enable transforms"),
+        (SettingsPage::History, "Keep transcripts after quitting"),
+        (SettingsPage::Diagnostics, "Capabilities"),
+    ];
+    let error = "Model download failed. ".repeat(50);
+    for (page, control) in first {
+        for size in [MIN, DEFAULT] {
+            let mut app = fixture(page, "Studio");
+            let (ctx, out) = frame(&mut app, size, SessionPhase::Idle);
+            let at = label(&out, control);
+            let check = |app: &mut MumblApp, phase, message: Option<&str>| {
+                let mut out = draw(app, &ctx, size, phase, vec![]);
+                out.textures_delta.clear();
+                assert_eq!(label(&out, control), at, "{page:?} {size:?} {message:?}");
+                if let Some(message) = message {
+                    let shown = label(&out, message);
+                    assert!(shown.top() > at.bottom(), "{page:?} {message:?} {shown:?}");
+                }
+            };
+            app.shared.notify("File path copied.");
+            check(&mut app, SessionPhase::Idle, Some("File path copied."));
+            *lock(&app.shared.notice) = None;
+            check(&mut app, SessionPhase::Idle, None);
+            check(&mut app, SessionPhase::Recording, None);
+            lock(&app.settings_cache.dropped).message = "Wrote /tmp/talk.txt".into();
+            check(&mut app, SessionPhase::Idle, Some("Wrote /tmp/talk.txt"));
+            lock(&app.settings_cache.dropped).message.clear();
+            app.shared.set_error(&error);
+            check(&mut app, SessionPhase::Idle, Some(&error));
+        }
+    }
+}
+
+#[test]
+fn focusing_dismiss_scrolls_the_message_and_not_the_page() {
+    for count in [1, 50] {
+        let mut app = fixture(SettingsPage::Audio, "Studio");
+        app.shared
+            .set_error("Model download failed. ".repeat(count));
+        let (ctx, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
+        let control = "Avoid Bluetooth microphones";
+        let at = label(&out, control);
+        let focused = |ctx: &egui::Context| {
+            let id = ctx.memory(|m| m.focused())?;
+            Some(ctx.read_response(id)?.rect)
+        };
+        let mut out = out;
+        for _ in 0..12 {
+            out = key(&mut app, &ctx, egui::Key::Tab);
+            let dismiss = labels(&out).find(|(s, _)| *s == "Dismiss");
+            if dismiss.is_some_and(|(_, r)| focused(&ctx).is_some_and(|f| f.contains(r.center()))) {
+                break;
+            }
+        }
+        for _ in 0..8 {
+            out = input(&mut app, &ctx, vec![]);
+        }
+        let dismiss = label(&out, "Dismiss");
+        assert!(focused(&ctx).unwrap().contains(dismiss.center()));
+        assert!(dismiss.bottom() < DEFAULT[1] as f32 - 8., "{dismiss:?}");
+        assert_eq!(label(&out, control), at, "{count}");
+    }
+}
+
+#[test]
 fn dismiss_behaves_like_every_settings_button() {
     let mut app = fixture(SettingsPage::Dictation, "Studio");
     app.shared.set_error("Check microphone access.");

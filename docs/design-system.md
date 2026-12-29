@@ -151,14 +151,14 @@ Rules:
 
 ### Settings page
 
-Sidebar on the window backdrop, a raised `SIDEBAR` pane, a 56-pt header with the page title and live status on the right, then sections of groups. While recording, the header's rule fills with `ACCENT_TEXT` in step with the voice.
+Sidebar on the window backdrop, a raised `SIDEBAR` pane, a 56-pt header with the page title and live status on the right, then sections of groups. Messages dock in a strip at the bottom of the pane, which shortens the page's scroll area instead of moving its controls. While recording, the header's rule fills with `ACCENT_TEXT` in step with the voice.
 
 ![Dictation page](../apps/desktop/tests/settings/Dictation-780.png)
 
 ### Feedback
 
 - One prominent recovery action per problem, as a primary button.
-- Errors appear as a `DANGER` banner at 10% tint with a View error link; notices fade after six seconds; neither moves page controls.
+- Errors appear as a `DANGER` banner at 10% tint with a View error link; notices go after six seconds. Both sit in the strip under the page, so neither moves page controls.
 - Busy states name the phase in words ("Writing it down…") beside a mark.
 
 ![Error banner](../apps/desktop/tests/settings/Error-620.png)
