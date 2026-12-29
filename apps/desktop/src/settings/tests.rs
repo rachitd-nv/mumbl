@@ -1300,6 +1300,62 @@ fn focusing_dismiss_scrolls_the_message_and_not_the_page() {
 }
 
 #[test]
+fn a_page_scrolled_to_its_end_stays_put_when_a_message_goes() {
+    for (page, row) in [
+        (SettingsPage::Audio, "No saved audio snippet yet."),
+        (SettingsPage::Output, "Sample sentence"),
+    ] {
+        for size in [MIN, DEFAULT] {
+            let mut app = fixture(page, "Studio");
+            app.shared.notify("File path copied.");
+            let (ctx, _) = frame(&mut app, size, SessionPhase::Idle);
+            let row_at = |app: &mut MumblApp, scroll: f32| {
+                let wheel = egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    phase: egui::TouchPhase::Move,
+                    delta: egui::vec2(0., scroll),
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let pointer = egui::Event::PointerMoved(egui::pos2(400., 200.));
+                let mut events = vec![pointer, wheel];
+                let mut tops = vec![];
+                for _ in 0..12 {
+                    let out = draw(
+                        app,
+                        &ctx,
+                        size,
+                        SessionPhase::Idle,
+                        std::mem::take(&mut events),
+                    );
+                    tops.push(labels(&out).find(|(s, _)| *s == row).map(|(_, r)| r.top()));
+                }
+                tops
+            };
+            let end = *row_at(&mut app, -9000.).last().unwrap();
+            assert!(end.is_some());
+            *lock(&app.shared.notice) = None;
+            let after = row_at(&mut app, 0.);
+            assert!(
+                after.iter().all(|top| *top == end),
+                "{page:?} {end:?} {after:?}"
+            );
+            // The blank space goes once scrolled past, back to the normal end.
+            row_at(&mut app, 300.);
+            let normal = *row_at(&mut app, -9000.).last().unwrap();
+            assert!(normal > end, "{page:?} {end:?} {normal:?}");
+        }
+    }
+}
+
+#[test]
+fn dismiss_shows_beside_the_start_of_a_very_long_error() {
+    let mut app = fixture(SettingsPage::Audio, "Studio");
+    app.shared.set_error("Model download failed. ".repeat(100));
+    let (_, out) = frame(&mut app, MIN, SessionPhase::Idle);
+    assert!(label(&out, "Dismiss").bottom() < MIN[1] as f32 - 8.);
+}
+
+#[test]
 fn dismiss_behaves_like_every_settings_button() {
     let mut app = fixture(SettingsPage::Dictation, "Studio");
     app.shared.set_error("Check microphone access.");
