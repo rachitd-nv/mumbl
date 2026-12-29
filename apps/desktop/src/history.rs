@@ -27,6 +27,9 @@ pub(crate) struct HistoryEntry {
     /// Speech model that recognised it, when known.
     #[serde(default)]
     pub(crate) model: Option<String>,
+    /// Dictated raw, without cleanup.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) raw_take: bool,
     /// True when Keep transcripts was off at start or completion. Saved entries default to false.
     #[serde(skip)]
     pub(crate) memory_only: bool,
@@ -260,6 +263,7 @@ mod tests {
             raw: String::new(),
             app: None,
             model: None,
+            raw_take: false,
             memory_only: false,
         };
         append_to(&path, &entry(1)).unwrap();
@@ -312,6 +316,7 @@ mod tests {
             raw: String::new(),
             app: None,
             model: None,
+            raw_take: false,
             memory_only: false,
         };
         let day = HistoryKeepFor::Day.max_age_ms().unwrap();
@@ -326,6 +331,7 @@ mod tests {
         assert!(drop_expired(&mut entries, HistoryKeepFor::Day, now));
         assert_eq!(entries, all[1..]);
         let mut session = vec![HistoryEntry {
+            raw_take: false,
             memory_only: true,
             ..entry(0)
         }];
@@ -341,6 +347,7 @@ mod tests {
             raw: "ship it friday period".into(),
             app: Some("Slack".into()),
             model: Some("parakeet-unified-en".into()),
+            raw_take: false,
             memory_only: false,
         };
         for query in ["friday.", "period", "slack", "parakeet"] {

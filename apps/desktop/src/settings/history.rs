@@ -291,6 +291,9 @@ impl MumblApp {
             {
                 meta.push_str(&format!("  ·  {model}"));
             }
+            if entry.raw_take {
+                meta.push_str("  ·  Raw");
+            }
             if keep && entry.memory_only {
                 meta.push_str("  ·  Session only");
             }

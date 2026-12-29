@@ -46,6 +46,7 @@ impl MumblApp {
         }
         self.settings_cache.focus = None;
         self.settings_cache.more_models = false;
+        self.stop_recording_hotkey();
         // Leaving the onboarding closes its microphone.
         self.settings_cache.onboarding = None;
         self.shared.onboarding_active.store(false, Ordering::SeqCst);
@@ -66,6 +67,7 @@ impl MumblApp {
         self.settings_cache.pending_copy = None;
         self.settings_cache.last_copy = None;
         self.settings_cache.vocabulary_file_done = None;
+        self.stop_recording_hotkey();
         self.history_query.clear();
         self.history_limit = crate::overlay::HISTORY_PAGE;
         self.settings_cache.history_epoch += 1;
@@ -83,16 +85,17 @@ impl MumblApp {
         // egui treats repeated Enter and Space as new button clicks. A held key
         // must never confirm its own Clear all action or toggle retention twice.
         // Text input and arrow-key navigation continue to receive their own events.
+        // Keys pressed for a shortcut recorder must not work the page.
+        let recording_hotkey = lock(&self.shared.hotkey_capture).is_some();
         ui.input_mut(|input| {
-            input.events.retain(|event| {
-                !matches!(
-                    event,
-                    egui::Event::Key {
-                        key: Key::Enter | Key::Space,
-                        repeat: true,
-                        ..
-                    }
-                )
+            input.events.retain(|event| match event {
+                egui::Event::Key { .. } | egui::Event::Text(_) if recording_hotkey => false,
+                egui::Event::Key {
+                    key: Key::Enter | Key::Space,
+                    repeat: true,
+                    ..
+                } => false,
+                _ => true,
             });
         });
         self.poll_copy(ctx);

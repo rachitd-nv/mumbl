@@ -99,7 +99,7 @@ All live in [`settings/widgets.rs`](../apps/desktop/src/settings/widgets.rs). Re
 | Enter button | `enter_button` | A primary button that Enter also triggers; shows a return key |
 | Quiet button | `quiet_button` | Secondary actions: Use, Refresh, Cancel |
 | Subtle button | `subtle_button` | Text-only actions that should recede, such as Remove |
-| Value button | `value_button` | Opens a picker, showing its current value |
+| Value button | `value_button` | Opens a picker, showing its current value. A shortcut's records new keys in place: focus ring, live value in `ACCENT_TEXT`, a cross to cancel. Keys that can't be used turn the ring, the value and the reason in the row's description `DANGER`; a saved shortcut gets a status mark |
 | Switch | `switch`, `toggle` | On and off settings; animated thumb |
 | Segmented | `segmented` | Two to four mutually exclusive options, as one pill |
 | Text field | `text_field` | Single-line input with standard padding |

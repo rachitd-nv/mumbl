@@ -123,6 +123,7 @@ fn populate(app: &MumblApp, count: usize) {
             at: 1_735_732_800_000 - i as i64 * 2_700_000,
             app: Some(name.into()),
             model: None,
+            raw_take: false,
             memory_only: true,
         });
     }
@@ -437,6 +438,46 @@ fn render_settings() {
         capture(&mut app, "Setup", size, SessionPhase::Idle);
         app.shared.push_to_talk_ready.store(false, Ordering::SeqCst);
         capture(&mut app, "No keyboard", size, SessionPhase::Idle);
+    }
+    let mut app = fixture(SettingsPage::Dictation, "Studio microphone");
+    {
+        use crate::input::{HotkeyCapture, HotkeySlot};
+        let mut config = lock(&app.shared.config);
+        config.dictation_hotkey = "Mouse 4".parse().unwrap();
+        config.raw_dictation_hotkey = "Ctrl+Alt+J".parse().ok();
+        config.cancel_hotkey = "Shift+Super+Backspace".parse().unwrap();
+        drop(config);
+        capture(&mut app, "Shortcuts", [780, 800], SessionPhase::Idle);
+        capture(&mut app, "Shortcuts", MIN, SessionPhase::Idle);
+        let mut config = lock(&app.shared.config);
+        config.dictation_hotkey = mumbl_core::Hotkey::default();
+        config.raw_dictation_hotkey = None;
+        config.cancel_hotkey = mumbl_core::Hotkey::ESCAPE;
+        drop(config);
+        use mumbl_core::hotkey::{ALT, CTRL, SHIFT, SUPER};
+        for (name, modifiers, key, done) in [
+            ("Shortcut waiting", 0, None, false),
+            ("Shortcut held", CTRL | ALT, Some(36), false),
+            ("Shortcut taken", CTRL | SHIFT, None, true),
+            ("Shortcut typing", 0, Some(14), true),
+            (
+                "Shortcut widest",
+                CTRL | ALT | SHIFT | SUPER,
+                Some(14),
+                false,
+            ),
+        ] {
+            let mut recorder = HotkeyCapture::new(HotkeySlot::Dictation);
+            (recorder.modifiers, recorder.key, recorder.done) = (modifiers, key, done);
+            *lock(&app.shared.hotkey_capture) = Some(recorder);
+            for size in [DEFAULT, MIN] {
+                capture(&mut app, name, size, SessionPhase::Idle);
+            }
+        }
+        *lock(&app.shared.hotkey_capture) = None;
+        lock(&app.shared.config).dictation_hotkey = "Mouse 4".parse().unwrap();
+        app.settings_cache.hotkey_saved = Some((HotkeySlot::Dictation, Instant::now()));
+        capture(&mut app, "Shortcut saved", DEFAULT, SessionPhase::Idle);
     }
     let mut app = fixture(SettingsPage::Dictation, "Studio microphone");
     capture(&mut app, "Recording", DEFAULT, SessionPhase::Recording);
@@ -872,6 +913,7 @@ fn failed_opt_out_still_clears_history_and_stops_saving() {
         session_id: 1,
         cleaned: "private".into(),
         raw: "private".into(),
+        raw_take: false,
     };
     app.shared.remember(&transcript, None, None, true);
     assert!(std::fs::read_to_string(&path).unwrap().contains("private"));
@@ -917,6 +959,7 @@ fn history_confirmation_cannot_clear_a_new_arrival() {
         session_id: 1,
         cleaned: "new arrival".into(),
         raw: "new arrival".into(),
+        raw_take: false,
     };
     app.shared.remember(&transcript, None, None, false);
     assert!(app.shared.clear_history(Some(rev)).is_err());
@@ -966,7 +1009,7 @@ fn escape_used_by_the_global_listener_does_not_also_leave_models() {
     lock(&app.shared.config).set_shortcut_mode(mumbl_core::ShortcutMode::Tap);
     let (ctx, _) = frame(&mut app, DEFAULT, SessionPhase::Idle);
     lock(&app.shared.machine).start().unwrap();
-    crate::input::cancel_on_escape(&app.shared);
+    crate::input::cancel_from_shortcut(&app.shared);
     assert_eq!(lock(&app.shared.machine).phase(), SessionPhase::Cancelled);
     key(&mut app, &ctx, egui::Key::Escape);
     assert_eq!(app.settings_page, SettingsPage::AllModels);
@@ -1553,6 +1596,7 @@ fn take(app: &MumblApp, text: &str) {
         raw: String::new(),
         app: None,
         model: None,
+        raw_take: false,
         memory_only: true,
     });
     app.shared.history_revision.fetch_add(1, Ordering::SeqCst);
@@ -1958,4 +2002,189 @@ fn vocabulary_csv_buttons_export_and_import_through_a_file() {
     assert!(ctx.read_response(editor).unwrap().enabled());
     app.close_settings();
     assert!(app.settings_cache.vocabulary_file_done.is_none());
+}
+
+#[test]
+fn a_recorded_shortcut_replaces_the_old_one_and_escape_or_a_clash_keeps_it() {
+    use crate::input::{Down, Shortcuts};
+    use mumbl_core::hotkey::{ALT, CTRL, SHIFT};
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = fixture(SettingsPage::Dictation, "Studio");
+    let path = dir.path().join("config.json");
+    Arc::get_mut(&mut app.shared).unwrap().config_path = path.clone();
+    let mut shortcuts = Shortcuts::new(app.shared.clone());
+    let ctx = egui::Context::default();
+    crate::fonts::install(&ctx);
+    let settled = |app: &mut MumblApp, ctx: &egui::Context| {
+        for _ in 0..2 {
+            draw(app, ctx, [780, 1100], SessionPhase::Idle, vec![])
+                .textures_delta
+                .clear();
+        }
+        let mut out = draw(app, ctx, [780, 1100], SessionPhase::Idle, vec![]);
+        out.textures_delta.clear();
+        out
+    };
+    let click = |app: &mut MumblApp, pos| {
+        for pressed in [true, false] {
+            let event = egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let events = vec![egui::Event::PointerMoved(pos), event];
+            draw(app, &ctx, [780, 1100], SessionPhase::Idle, events)
+                .textures_delta
+                .clear();
+        }
+        settled(app, &ctx)
+    };
+    let missing = |out: &egui::FullOutput, text| !labels(out).any(|(s, _)| s == text);
+    // Opens the recorder from the row called `title`, then presses the keys
+    // and lets them go.
+    let mut record = |app: &mut MumblApp, title: &str, modifiers: u8, keys: &[u16]| {
+        let out = settled(app, &ctx);
+        let row = label(&out, title).center().y;
+        let (_, button) = labels(&out)
+            .filter(|(s, _)| ["Ctrl + Super", "Not set", "F9"].contains(s))
+            .min_by_key(|(_, rect)| (rect.center().y - row).abs() as i32)
+            .unwrap();
+        let out = click(app, button.center());
+        label(&out, "Press keys…");
+        let keys = keys.iter().copied().collect();
+        shortcuts.update(Down { modifiers, keys });
+        // The page ignores the keys while the recorder shows them.
+        let tab = egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(app, &ctx, [780, 1100], SessionPhase::Idle, vec![tab])
+            .textures_delta
+            .clear();
+        let held = settled(app, &ctx);
+        shortcuts.update(Down::default());
+        (held, settled(app, &ctx))
+    };
+    let saved =
+        || -> UserConfig { serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap() };
+
+    // Each key shows as it goes down, and letting go saves them.
+    let (held, out) = record(&mut app, "Hold to dictate", CTRL | ALT, &[36]);
+    label(&held, "Ctrl + Alt + J");
+    label(&held, "Let go to save.");
+    label(&out, "Saved.");
+    label(&out, "Ctrl + Alt + J");
+    assert_eq!(saved().dictation_hotkey.to_string(), "Ctrl+Alt+J");
+    let (_, out) = record(&mut app, "Raw dictation", 0, &[67]);
+    label(&out, "F9");
+    app.settings_cache.hotkey_saved = None;
+    label(&settled(&mut app, &ctx), "Clear");
+    assert_eq!(saved().raw_dictation_hotkey.unwrap().to_string(), "F9");
+
+    // Escape keeps it.
+    let (_, out) = record(&mut app, "Raw dictation", 0, &[1]);
+    label(&out, "F9");
+    // Clashes and typing keys say why and wait for other keys.
+    for (modifiers, keys, why) in [
+        (
+            CTRL | SHIFT,
+            &[][..],
+            "Part of Ctrl + Shift + V, used for pasting.",
+        ),
+        (CTRL, &[47], "Already used for pasting."),
+        (CTRL, &[44], "Apps use this. Add Super or Ctrl + Alt."),
+        (0, &[32], "D needs Super or Ctrl + Alt with it."),
+        (0, &[240], "Mumbl can't use that key in a shortcut."),
+        (CTRL, &[], "Add a second key."),
+    ] {
+        let (held, out) = record(&mut app, "Raw dictation", modifiers, keys);
+        // Modifiers may be the start of a longer shortcut.
+        assert_eq!(missing(&held, why), keys.is_empty(), "{why}");
+        // Messages come and go without moving the next row.
+        let next = |out| label(out, "Cancel recording");
+        assert_eq!(next(&held), next(&out));
+        label(&out, why);
+        // Clicking the value, or anywhere else, keeps the old one.
+        let shown = mumbl_core::hotkey::names(modifiers, keys.first().copied());
+        let value = label(&out, &shown.collect::<Vec<_>>().join(" + ")).center();
+        let elsewhere = label(&out, "Microphone").center();
+        let out = click(&mut app, if keys.is_empty() { elsewhere } else { value });
+        label(&out, "F9");
+    }
+    assert_eq!(saved().raw_dictation_hotkey.unwrap().to_string(), "F9");
+
+    // Reset explains itself when the default is taken by now.
+    lock(&app.shared.config).raw_dictation_hotkey = Some(mumbl_core::Hotkey::default());
+    let out = settled(&mut app, &ctx);
+    let out = click(&mut app, label(&out, "Reset").center());
+    label(&out, "Already used for raw dictation.");
+    // None of it started a take.
+    assert_eq!(lock(&app.shared.machine).phase(), SessionPhase::Idle);
+    assert!(lock(&app.shared.error).is_none());
+}
+
+#[test]
+fn keys_pressed_after_leaving_the_recorder_are_never_saved() {
+    use crate::input::{Down, HotkeyCapture, HotkeySlot, Shortcuts};
+    let mut app = fixture(SettingsPage::Dictation, "Studio");
+    let mut shortcuts = Shortcuts::new(app.shared.clone());
+    let alt_f4 = Down {
+        modifiers: mumbl_core::hotkey::ALT,
+        keys: [62].into(),
+    };
+    let start = |app: &MumblApp| {
+        *lock(&app.shared.hotkey_capture) = Some(HotkeyCapture::new(HotkeySlot::Dictation));
+    };
+    // Closed with Alt+F4: the window goes before the keys are let go.
+    start(&app);
+    shortcuts.update(alt_f4);
+    app.close_settings();
+    shortcuts.update(Down::default());
+    assert!(lock(&app.shared.hotkey_capture).is_none());
+    start(&app);
+    app.navigate(SettingsPage::Audio);
+    assert!(lock(&app.shared.hotkey_capture).is_none());
+    app.navigate(SettingsPage::Dictation);
+    let config = lock(&app.shared.config);
+    assert_eq!(config.dictation_hotkey, mumbl_core::Hotkey::default());
+}
+
+#[test]
+fn a_shortcut_the_desktop_uses_is_refused_and_flagged_if_already_saved() {
+    use crate::input::{Down, HotkeyCapture, HotkeySlot, Shortcuts};
+    let mut app = fixture(SettingsPage::Dictation, "Studio");
+    let used = "Already used for switching windows.";
+    let has = |app: &mut MumblApp, focused| {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let events = vec![egui::Event::WindowFocused(focused)];
+        let mut out = draw(app, &ctx, DEFAULT, SessionPhase::Idle, events);
+        out.textures_delta.clear();
+        labels(&out).any(|(s, _)| s == used)
+    };
+    assert!(!has(&mut app, true));
+    let alt_tab = "Alt+Tab".parse().unwrap();
+    for saved in [mumbl_core::Hotkey::default(), alt_tab] {
+        lock(&app.shared.config).dictation_hotkey = saved;
+        assert_eq!(has(&mut app, true), saved == alt_tab);
+        *lock(&app.shared.hotkey_capture) = Some(HotkeyCapture::new(HotkeySlot::Dictation));
+        assert!(!has(&mut app, true));
+        let mut shortcuts = Shortcuts::new(app.shared.clone());
+        shortcuts.update(Down {
+            modifiers: mumbl_core::hotkey::ALT,
+            keys: [15].into(),
+        });
+        // Another window comes to the front before the keys are let go.
+        assert!(has(&mut app, false));
+        shortcuts.update(Down::default());
+        assert!(has(&mut app, false));
+        assert!(has(&mut app, true));
+        assert!(lock(&app.shared.hotkey_capture).is_some());
+        assert_eq!(lock(&app.shared.config).dictation_hotkey, saved);
+        app.stop_recording_hotkey();
+    }
 }

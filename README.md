@@ -7,7 +7,7 @@ Mumbl is an offline-first voice dictation application for GNOME and KDE. A tiny 
 - Linux x86-64
 - PulseAudio or PipeWire's PulseAudio compatibility service
 - X11 hold-to-talk through a native global key grab, with target-preserving paste through `xclip` + `xdotool`
-- Wayland Super + Ctrl hold-to-talk after [opt-in keyboard access](docs/user-guide.md#enable-wayland-hold-to-talk)
+- Wayland hold-to-talk after [opt-in keyboard access](docs/user-guide.md#enable-wayland-hold-to-talk)
 - Wayland automatic paste when `wl-copy` + `wtype` work in the compositor
 - Clipboard fallback when automatic paste is unavailable
 - Native Rust desktop window on X11 and Wayland

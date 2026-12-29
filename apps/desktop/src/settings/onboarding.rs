@@ -1039,11 +1039,16 @@ impl MumblApp {
             painter.text(row.center(), mid, text, font(14., false), theme::WARN);
         } else {
             let hold = self.shared.push_to_talk_ready.load(Ordering::SeqCst);
-            let double_tap = lock(&self.shared.config).shortcut_mode()
-                == mumbl_core::ShortcutMode::DoubleTapOnly;
+            let (hotkey, double_tap) = {
+                let config = lock(&self.shared.config);
+                (
+                    hold.then_some(config.dictation_hotkey),
+                    config.shortcut_mode() == mumbl_core::ShortcutMode::DoubleTapOnly,
+                )
+            };
             centered_row(ui, row, "hold", |ui| {
                 ui.spacing_mut().item_spacing.x = 8.;
-                how_to_say(ui, hold, double_tap, "and say it.");
+                how_to_say(ui, hotkey, double_tap, "and say it.");
             });
         }
     }
@@ -1115,17 +1120,20 @@ impl MumblApp {
 
 /// "Hold Ctrl + Super" (or "Double-tap" in that mode) or "Hold the dash
 /// at the bottom of your screen", then `then`.
-fn how_to_say(ui: &mut Ui, hold: bool, double_tap: bool, then: &str) {
-    let verb = if hold && double_tap {
+fn how_to_say(ui: &mut Ui, hotkey: Option<mumbl_core::Hotkey>, double_tap: bool, then: &str) {
+    let verb = if hotkey.is_some() && double_tap {
         "Double-tap"
     } else {
         "Hold"
     };
     ui.label(egui::RichText::new(verb).size(14.));
-    if hold {
-        key_cap(ui, "Ctrl");
-        ui.label(muted("+").size(13.));
-        key_cap(ui, "Super");
+    if let Some(hotkey) = hotkey {
+        for (i, part) in hotkey.parts().enumerate() {
+            if i > 0 {
+                ui.label(muted("+").size(13.));
+            }
+            key_cap(ui, part);
+        }
     } else {
         ui.label(egui::RichText::new("the dash at the bottom of your screen").size(14.));
     }

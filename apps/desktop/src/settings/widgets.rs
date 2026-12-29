@@ -117,6 +117,19 @@ pub(super) fn row<R>(
     control_width: f32,
     control: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
+    let description = (description, theme::MUTED);
+    row_with(ui, icon, title, description, control_width, control)
+}
+
+/// A [`row`] whose description can stand out from the usual `MUTED`.
+pub(super) fn row_with<R>(
+    ui: &mut egui::Ui,
+    icon: Option<Icon>,
+    title: &str,
+    (description, color): (&str, egui::Color32),
+    control_width: f32,
+    control: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
     let mut rect = ui.available_rect_before_wrap();
     let start = rect.min;
     if icon.is_some() {
@@ -146,7 +159,7 @@ pub(super) fn row<R>(
         ui.painter().layout(
             description.into(),
             egui::FontId::proportional(12.),
-            theme::MUTED,
+            color,
             text_width,
         )
     });
@@ -326,13 +339,17 @@ pub(crate) fn segmented<T: PartialEq + Copy, const N: usize>(
 /// egui's own focus styling.
 pub(crate) fn focus_ring(ui: &egui::Ui, response: &egui::Response, radius: u8) {
     if response.has_focus() {
-        ui.painter().rect_stroke(
-            response.rect,
-            egui::CornerRadius::same(radius),
-            egui::Stroke::new(1.5, theme::ACCENT_TEXT),
-            egui::StrokeKind::Inside,
-        );
+        ring(ui, response.rect, radius, theme::ACCENT_TEXT);
     }
+}
+
+fn ring(ui: &egui::Ui, rect: egui::Rect, radius: u8, color: egui::Color32) {
+    ui.painter().rect_stroke(
+        rect,
+        egui::CornerRadius::same(radius),
+        egui::Stroke::new(1.5, color),
+        egui::StrokeKind::Inside,
+    );
 }
 
 /// An animated on/off switch. Returns true when toggled this frame.
@@ -414,31 +431,57 @@ pub(crate) fn value_button(
     text: &str,
     icon: Icon,
 ) -> egui::Response {
+    live_value_button(ui, label, (text, theme::TEXT), icon, None)
+}
+
+/// A [`value_button`] whose value can be changing: `live` is the colour of the
+/// ring around it, with a tint inside when that is `DANGER`.
+pub(super) fn live_value_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    (text, color): (&str, egui::Color32),
+    icon: Icon,
+    live: Option<egui::Color32>,
+) -> egui::Response {
+    // The keyboard is wider than the arrows.
+    let wide = if matches!(icon, Icon::Keyboard) {
+        5.
+    } else {
+        0.
+    };
     let font = egui::FontId::new(13., crate::fonts::semibold());
     let galley = ui.painter().layout(
         text.into(),
         font,
-        theme::TEXT,
-        (ui.available_width() - 24.).max(20.),
+        color,
+        (ui.available_width() - 24. - wide).max(20.),
     );
-    let size = egui::vec2(galley.size().x + 24., 32f32.max(galley.size().y + 8.));
+    let size = egui::vec2(
+        galley.size().x + 24. + wide,
+        32f32.max(galley.size().y + 8.),
+    );
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let response = ui.interact(
         rect,
         ui.make_persistent_id(("value", label)),
         egui::Sense::click(),
     );
+    let frame = rect.expand2(egui::vec2(if live.is_some() { 5. } else { 0. }, 0.));
     if response.hovered() {
-        ui.painter().rect_filled(rect, 5., theme::FIELD_HOVER);
+        ui.painter().rect_filled(frame, 5., theme::FIELD_HOVER);
+    }
+    if live == Some(theme::DANGER) {
+        let tint = theme::DANGER.gamma_multiply(0.10);
+        ui.painter().rect_filled(frame, 5., tint);
     }
     ui.painter().galley(
         rect.left_center() + egui::vec2(4., -galley.size().y * 0.5),
         galley,
-        theme::TEXT,
+        color,
     );
     icons::draw(
         ui.painter(),
-        rect.right_center() - egui::vec2(7., 0.),
+        rect.right_center() - egui::vec2(7. + wide, 0.),
         icon,
         theme::MUTED,
     );
@@ -449,7 +492,11 @@ pub(crate) fn value_button(
             format!("{label}, {text}"),
         )
     });
-    focus_ring(ui, &response, 5);
+    if let Some(color) = live {
+        ring(ui, frame, 5, color);
+    } else {
+        focus_ring(ui, &response, 5);
+    }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
