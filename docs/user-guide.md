@@ -122,7 +122,7 @@ History starts in **Session only** mode. **Keep transcripts after quitting** sav
 
 With it on, **Keep for** sets how long saved transcripts last: **1 day**, **1 week**, **30 days** or **Forever** (the default). Mumbl deletes older ones from memory and disk at startup and then every 30 seconds, and right away when you pick a shorter time, together with their recordings. Session-only transcripts stay until you quit.
 
-When **Save audio snippets** is on, each transcript remembers its recording. Click **⋯** beside it and choose **Play recording** to open it in your audio player, or **Copy recording path** to attach it somewhere. Recordings saved before this version aren't linked to a transcript; find them in the snippets folder.
+When **Save audio snippets** is on, each transcript remembers its recording. Click **⋯** beside it and choose **Play recording** to open it in your audio player, or **Copy recording path** to attach it somewhere. The delete item then reads **Delete transcript and recording**. Recordings saved before this version, and those of transcripts dropped past the 500-transcript limit, aren't linked to a transcript; find them in the snippets folder. If a recording can't be deleted, for example because the snippets folder is read-only, the transcript stays too and Mumbl shows the error, so you can fix it and try again.
 
 To remove a single transcript, click **⋯** beside it and choose **Delete transcript**. It is removed from History and from the saved file right away, along with its recording if **Save audio snippets** saved one. If it was the latest transcript, `mumblctl copy-last` and `paste-last` have nothing to paste until your next dictation, rather than falling back to an older one.
 

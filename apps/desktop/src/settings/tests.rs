@@ -331,6 +331,7 @@ fn dragging_a_file_explains_the_drop_and_the_result_stays_until_closed() {
 #[ignore = "requires libosmesa6 for software rendering"]
 fn render_settings() {
     let mut passed = true;
+    let mut menu_passed = true;
     let mut capture = |app: &mut MumblApp, name: &str, size, phase| {
         let (ctx, rendered) = render_frame(app, size, phase);
         passed &= render::paint(&ctx, rendered, size, name);
@@ -360,6 +361,14 @@ fn render_settings() {
                     config.history_keep_for = mumbl_core::HistoryKeepFor::Week;
                 }
                 capture(&mut app, "History kept", size, SessionPhase::Idle);
+                let mut menu = fixture(page, "Built-in Audio Analog Stereo");
+                populate(&menu, 5);
+                let snippets = tempfile::tempdir().unwrap();
+                std::fs::write(snippets.path().join("snippet-1.wav"), b"RIFF").unwrap();
+                menu.settings_cache.fixture_desktop().snippets = snippets.path().into();
+                lock(&menu.shared.history).last_mut().unwrap().audio = Some("snippet-1.wav".into());
+                let (ctx, rendered) = open_more_menu(&mut menu);
+                menu_passed &= render::paint(&ctx, rendered, size, "History recording");
             }
             if page == SettingsPage::Dictation && size == MIN {
                 let mode = mumbl_core::ShortcutMode::DoubleTapOnly;
@@ -525,7 +534,7 @@ fn render_settings() {
     assert_eq!(rendered.pixels_per_point, 1.5);
     passed &= render::paint(&ctx, rendered, [1170, 960], "Scaled");
     assert!(
-        passed,
+        passed && menu_passed,
         "Review actuals and diffs in target/settings/screens"
     );
 }
@@ -1961,4 +1970,60 @@ fn vocabulary_csv_buttons_export_and_import_through_a_file() {
     assert!(ctx.read_response(editor).unwrap().enabled());
     app.close_settings();
     assert!(app.settings_cache.vocabulary_file_done.is_none());
+}
+
+/// Open the newest History entry's More menu by keyboard: Copy, Rewrite, then
+/// More. The output keeps every frame's textures so it can be painted.
+fn open_more_menu(app: &mut MumblApp) -> (egui::Context, egui::FullOutput) {
+    let (ctx, mut out) = render_frame(app, DEFAULT, SessionPhase::Idle);
+    ctx.memory_mut(|m| m.request_focus(egui::Id::new("settings-history-search")));
+    let focused = |ctx: &egui::Context| {
+        ctx.read_response(ctx.memory(|m| m.focused()).unwrap())
+            .unwrap()
+            .rect
+    };
+    let tab = |pressed| egui::Event::Key {
+        key: egui::Key::Tab,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    for i in 0..3 {
+        for events in [vec![tab(true), tab(false)], vec![]] {
+            out.append(draw(app, &ctx, DEFAULT, SessionPhase::Idle, events));
+        }
+        if i == 0 {
+            assert_eq!(focused(&ctx).size(), egui::Vec2::splat(ICON_BUTTON_SIZE));
+        }
+    }
+    let more = focused(&ctx).center();
+    for events in [pointer(more, true), pointer(more, false), vec![]] {
+        out.append(draw(app, &ctx, DEFAULT, SessionPhase::Idle, events));
+    }
+    (ctx, out)
+}
+
+#[test]
+fn history_menu_offers_the_recording_only_while_it_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("snippet-1.wav");
+    std::fs::write(&wav, b"RIFF").unwrap();
+    for present in [true, false] {
+        let mut app = fixture(SettingsPage::History, "Studio");
+        app.settings_cache.fixture_desktop().snippets = dir.path().into();
+        populate(&app, 1);
+        lock(&app.shared.history)[0].audio = Some("snippet-1.wav".into());
+        let (_, mut out) = open_more_menu(&mut app);
+        out.textures_delta.clear();
+        if present {
+            label(&out, "Play recording");
+            label(&out, "Copy recording path");
+            label(&out, "Delete transcript and recording");
+            std::fs::remove_file(&wav).unwrap();
+        } else {
+            label(&out, "Delete transcript");
+            assert!(!labels(&out).any(|(s, _)| s == "Play recording"));
+        }
+    }
 }
