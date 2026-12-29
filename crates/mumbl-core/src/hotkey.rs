@@ -21,8 +21,8 @@ pub const MOUSE_5: u16 = 0x114;
 
 /// Evdev code, name, and whether the key works without Ctrl, Alt or Super.
 /// Keys that type or move the cursor don't: every use would start a take.
-/// shortcut: letters are key positions on a US layout, so AZERTY's A key is
-/// named Q; map them through the active layout when users report it.
+/// shortcut: on Wayland letters are key positions on a US layout, so AZERTY's
+/// A key is named Q; map them through the active layout when users report it.
 const KEYS: &[(u16, &str, bool)] = &[
     (ESCAPE, "Escape", true),
     (2, "1", false),
@@ -117,6 +117,16 @@ const KEYS: &[(u16, &str, bool)] = &[
     (MOUSE_4, "Mouse 4", true),
     (MOUSE_5, "Mouse 5", true),
 ];
+
+/// The code this module uses for a letter, whatever key the layout puts it on.
+pub fn letter_code(letter: char) -> Option<u16> {
+    let name = letter.to_ascii_uppercase().to_string();
+    let is_letter = letter.is_ascii_alphabetic();
+    let (code, ..) = KEYS
+        .iter()
+        .find(|(_, known, _)| is_letter && *known == name)?;
+    Some(*code)
+}
 
 /// Two or more modifiers, or one key or mouse button with any modifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

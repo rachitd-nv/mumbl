@@ -196,6 +196,7 @@ impl MumblApp {
                 // desktop can take focus for a moment while Super is held, so
                 // a started recording only expires unless focus comes back.
                 let focused = ui.input(|i| i.focused);
+                current.away = !focused;
                 recording = current.live() && (focused || current.started());
                 if recording && focused {
                     result = current.result.take();

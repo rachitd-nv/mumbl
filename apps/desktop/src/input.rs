@@ -267,6 +267,8 @@ pub(crate) struct HotkeyCapture {
     /// Settings renews this while it shows the recorder, so leaving the page
     /// or closing the window ends the recording.
     pub(crate) seen: Instant,
+    /// Another window has focus. Keys pressed there are not the shortcut.
+    pub(crate) away: bool,
     modifiers: u8,
     key: Option<u16>,
     /// The recorded shortcut, `None` when Escape kept the old one, or why the
@@ -279,6 +281,7 @@ impl HotkeyCapture {
         Self {
             slot,
             seen: Instant::now(),
+            away: false,
             modifiers: 0,
             key: None,
             result: None,
@@ -299,8 +302,16 @@ impl HotkeyCapture {
         if self.result.is_some() {
             return;
         }
-        if self.key.is_none() {
-            self.key = down.keys.difference(&before.keys).next().copied();
+        let mut pressed = down.keys.difference(&before.keys).copied();
+        if self.away && pressed.clone().next().is_some() {
+            self.result = Some(Ok(None));
+            return;
+        }
+        if down.modifiers == 0 && pressed.clone().any(|key| Some(key) == Hotkey::ESCAPE.key()) {
+            // Also gives up on a key already held.
+            (self.modifiers, self.key) = (0, Hotkey::ESCAPE.key());
+        } else if self.key.is_none() {
+            self.key = pressed.next();
             if self.key.is_some() {
                 self.modifiers = down.modifiers;
             } else {
@@ -561,15 +572,17 @@ fn grab_mouse_hotkeys(
         .into_iter()
         .filter(|(bit, _)| hotkey.modifiers() & bit != 0)
         .fold(ModMask::default(), |mask, (_, bit)| mask | bit);
-        // With Caps Lock and Num Lock on or off.
-        let locks = [
-            modifiers,
-            modifiers | ModMask::LOCK,
-            modifiers | ModMask::M2,
-            modifiers | ModMask::LOCK | ModMask::M2,
-        ];
-        let masks = if *any { &[ModMask::ANY][..] } else { &locks };
-        for &mask in masks {
+        // Every state the shortcut accepts: any extra modifiers for cancel,
+        // and otherwise only Caps Lock and Num Lock.
+        let needed = u16::from(modifiers);
+        let extra = if *any {
+            0xff
+        } else {
+            u16::from(ModMask::LOCK | ModMask::M2)
+        };
+        for mask in
+            (0..=0xff_u16).filter(|mask| mask & needed == needed && mask & !(needed | extra) == 0)
+        {
             connection.grab_button(
                 false,
                 root,
@@ -583,13 +596,42 @@ fn grab_mouse_hotkeys(
                 } else {
                     9
                 }),
-                mask,
+                ModMask::from(mask),
             )?;
         }
     }
     connection.flush()?;
     *grabbed = wanted;
     Ok(())
+}
+
+/// The evdev code [`Hotkey`] uses for each X11 keycode. Letters follow the
+/// layout, as the keys Mumbl presses to paste do, and so does Escape, which
+/// many people put on Caps Lock. Other keys go by position.
+fn evdev_codes(first: u8, per_key: usize, keysyms: &[u32]) -> Vec<(u8, u16)> {
+    const ESCAPE: u32 = 0xff1b;
+    // XKB's X11 keycodes are evdev codes plus this.
+    const OFFSET: u16 = 8;
+    let by_symbol = |symbols: &[u32]| {
+        if symbols.contains(&ESCAPE) {
+            return Hotkey::ESCAPE.key();
+        }
+        char::from_u32(*symbols.first()?).and_then(hotkey::letter_code)
+    };
+    let taken: Vec<_> = keysyms
+        .chunks(per_key)
+        .filter_map(by_symbol)
+        .chain(Hotkey::ESCAPE.key())
+        .collect();
+    (first..=u8::MAX)
+        .zip(keysyms.chunks(per_key))
+        .filter_map(|(keycode, symbols)| {
+            let position = u16::from(keycode).checked_sub(OFFSET);
+            let code = by_symbol(symbols)
+                .or_else(|| position.filter(|position| !taken.contains(position)))?;
+            Some((keycode, code))
+        })
+        .collect()
 }
 
 /// Listens for XInput2 raw key and button events and drives the shortcuts
@@ -611,8 +653,6 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
     };
 
     const LEFT_BUTTON: u32 = 1;
-    // XKB's X11 keycodes are evdev codes plus this.
-    const EVDEV_OFFSET: u8 = 8;
     // Keys pressed with these held are shortcuts (Super+R itself, Ctrl+C),
     // which leave a highlight in place.
     const SHORTCUT_MODIFIERS: u8 = hotkey::CTRL | hotkey::ALT | hotkey::SUPER;
@@ -649,8 +689,9 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
     {
         bail!("the X11 keyboard map has no Ctrl or Windows-logo (Super) key")
     }
-    // Also by keysym: many people use Caps Lock as Escape.
-    let escape_keycodes = keycodes_for(&[0xff1b]);
+    let codes: std::collections::HashMap<_, _> = evdev_codes(first, per_key, &mapping.keysyms)
+        .into_iter()
+        .collect();
     // Neither types nor moves a highlight on its own.
     let lock_keycodes = keycodes_for(&[
         0xffe5, 0xffe6, // Caps and Shift Lock
@@ -697,13 +738,9 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
             let modifier = modifiers
                 .iter()
                 .find(|(_, keycodes)| keycodes.contains(keycode));
-            let code = u16::from(keycode.saturating_sub(EVDEV_OFFSET));
-            if let Some((bit, _)) = modifier {
-                down.modifiers |= bit;
-            } else if escape_keycodes.contains(keycode) {
-                down.keys.extend(Hotkey::ESCAPE.key());
-            } else if Some(code) != Hotkey::ESCAPE.key() {
-                down.keys.insert(code);
+            match modifier {
+                Some((bit, _)) => down.modifiers |= bit,
+                None => down.keys.extend(codes.get(keycode)),
             }
         }
         down
@@ -1177,5 +1214,66 @@ mod tests {
             check_hotkeys(&old, &UserConfig::default()).is_ok(),
             is_x11()
         );
+    }
+
+    #[test]
+    fn letters_and_escape_follow_the_x11_layout() {
+        // Some Dvorak keys, with Caps Lock as Escape: physical ' (named Q
+        // on a US keyboard), X (types q), V (types k), . (types v), Caps, Esc.
+        let codes = |keys: &[(u8, u32)]| {
+            let mut keysyms = vec![0; 248];
+            for (keycode, symbol) in keys {
+                keysyms[usize::from(keycode - 8)] = *symbol;
+            }
+            evdev_codes(8, 1, &keysyms)
+        };
+        let dvorak = codes(&[
+            (24, 0x27),
+            (53, 0x71),
+            (55, 0x6b),
+            (60, 0x76),
+            (66, 0xff1b),
+            (9, 0xffe5),
+            (67, 0xffbe),
+        ]);
+        let code = |keycode| {
+            dvorak
+                .iter()
+                .find(|(known, _)| *known == keycode)
+                .map(|(_, code)| *code)
+        };
+        // The key that pastes is V, wherever it is.
+        assert_eq!(code(60), hotkey::letter_code('v'));
+        assert_eq!(code(53), hotkey::letter_code('q'));
+        // The apostrophe key must not pass for Q, nor physical Escape for Escape.
+        assert_eq!(code(24), None);
+        assert_eq!(code(66), Hotkey::ESCAPE.key());
+        assert_eq!(code(9), None);
+        assert_eq!(code(67), Some(59));
+    }
+
+    #[test]
+    fn a_recorder_gives_up_on_escape_and_on_keys_for_another_window() {
+        let run = |away_at: usize, steps: &[Down]| {
+            let mut capture = HotkeyCapture::new(HotkeySlot::Dictation);
+            let mut before = Down::default();
+            for (at, step) in steps.iter().enumerate() {
+                capture.away = at >= away_at;
+                capture.update(&before, step);
+                before = step.clone();
+            }
+            capture.result
+        };
+        let ctrl = hotkey::CTRL;
+        let recorded = Some(Ok("Ctrl+F9".parse().ok()));
+        let (held, both, up) = (down(ctrl, &[]), down(ctrl, &[67]), Down::default());
+        let steps = [held, both, up.clone()];
+        assert_eq!(run(9, &steps), recorded);
+        // Focus lost after the key: letting go still counts.
+        assert_eq!(run(2, &steps), recorded);
+        assert_eq!(run(1, &steps), Some(Ok(None)));
+        // F9 held, then Escape.
+        let steps = [down(0, &[67]), down(0, &[1, 67]), down(0, &[67]), up];
+        assert_eq!(run(9, &steps), Some(Ok(None)));
     }
 }
