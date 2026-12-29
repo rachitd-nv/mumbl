@@ -174,7 +174,7 @@ impl Hotkey {
             Some(code) => match KEYS.iter().find(|(known, ..)| *known == code) {
                 None => Err("Mumbl can't use that key in a shortcut.".into()),
                 Some((_, name, false)) if modifiers & !SHIFT == 0 => {
-                    Err(format!("{name} needs Ctrl, Alt or Super with it."))
+                    Err(format!("{name} needs Super or Ctrl + Alt with it."))
                 }
                 Some(_) => Ok(hotkey),
             },
@@ -361,7 +361,22 @@ const DESKTOP: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// The same for those only GNOME has.
+/// Keys most apps use. Those that type or move the cursor are left to
+/// [`Hotkey::check_taken`].
+const APPS: &[(&str, &[&str])] = &[
+    ("opening help", &["F1"]),
+    ("renaming", &["F2"]),
+    ("finding the next match", &["F3"]),
+    ("reloading", &["F5", "Ctrl+F5", "Shift+F5"]),
+    ("opening a menu", &["F10", "Shift+F10", "Menu"]),
+    ("full screen", &["F11"]),
+    ("developer tools", &["F12"]),
+    ("closing tabs", &["Ctrl+F4"]),
+    ("copying", &["Ctrl+Insert"]),
+    ("pasting", &["Shift+Insert"]),
+];
+
+/// The same as [`DESKTOP`] for those only GNOME has.
 const GNOME_DESKTOP: &[(&str, &[&str])] = &[
     ("showing apps", &["Super+A"]),
     ("showing open windows", &["Super+S"]),
@@ -410,23 +425,31 @@ const GNOME_DESKTOP: &[(&str, &[&str])] = &[
 ];
 
 impl Hotkey {
-    /// Why the desktop has this exact shortcut already, if it does. Two
+    /// Refuses this exact shortcut if the desktop or most apps use it. Two
     /// modifiers on their own stay free, or few would be left.
-    pub fn check_desktop(self, gnome: bool) -> Result<(), String> {
+    pub fn check_taken(self, gnome: bool) -> Result<(), String> {
         let text = self.to_string();
         let gnome = GNOME_DESKTOP.iter().filter(|_| gnome);
-        let used = DESKTOP.iter().chain(gnome);
-        match used.into_iter().find(|(_, keys)| keys.contains(&&*text)) {
-            Some((name, _)) => Err(format!("Already used for {name}.")),
-            None => Ok(()),
+        let mut used = DESKTOP.iter().chain(APPS).chain(gnome);
+        if let Some((name, _)) = used.find(|(_, keys)| keys.contains(&&*text)) {
+            return Err(format!("Already used for {name}."));
         }
+        // Ctrl+Z, Ctrl+Shift+T, Alt+F: some app has nearly every one.
+        let types = KEYS
+            .iter()
+            .any(|(code, _, alone)| Some(*code) == self.key && !alone);
+        let free = self.modifiers & SUPER != 0 || self.modifiers & (CTRL | ALT) == CTRL | ALT;
+        if types && !free {
+            return Err("Apps use this. Add Super or Ctrl + Alt.".into());
+        }
+        Ok(())
     }
 }
 
 impl crate::UserConfig {
     /// Refuses a shortcut that differs from `previous` and would set off
     /// another, or be set off by it. Older clashes stay, so they can be fixed
-    /// one at a time. `gnome` also checks GNOME's own and those `mumblctl
+    /// one at a time. So do ones the desktop or apps use. `gnome` also checks GNOME's own and those `mumblctl
     /// bind-gnome` adds.
     pub fn check_hotkeys(&self, previous: &Self, gnome: bool) -> Result<(), String> {
         let raw = self.raw_dictation_hotkey;
@@ -458,16 +481,12 @@ impl crate::UserConfig {
             if new && exact && hotkey == Hotkey::ESCAPE {
                 return Err(format!("Escape alone can't be the {name} shortcut."));
             }
-            if new {
-                hotkey.check_desktop(gnome)?;
-            }
         }
         let ours = all.len();
-        let gnome = GNOME.iter().filter(|_| gnome);
         all.extend(
             PRESSED_BY_MUMBL
                 .iter()
-                .chain(gnome)
+                .chain(GNOME.iter().filter(|_| gnome))
                 .map(|&(name, modifiers, key)| {
                     let key = Some(key);
                     (name, Hotkey { modifiers, key }, true, false)
@@ -490,6 +509,12 @@ impl crate::UserConfig {
                         format!("Includes {old_label}, used for {used}.")
                     });
                 }
+            }
+        }
+        // Last, so a clash with Mumbl's own names what it is for.
+        for (_, hotkey, _, new) in all {
+            if new {
+                hotkey.check_taken(gnome)?;
             }
         }
         Ok(())
@@ -568,7 +593,7 @@ mod tests {
         let cleared = loaded.with_setting("raw_dictation_hotkey", "null").unwrap();
         assert_eq!(cleared.raw_dictation_hotkey, None);
         let error = loaded.with_setting("dictation_hotkey", "D").unwrap_err();
-        assert!(error.contains("needs Ctrl, Alt or Super"), "{error}");
+        assert!(error.contains("needs Super or Ctrl + Alt"), "{error}");
     }
 
     #[test]
@@ -619,7 +644,7 @@ mod tests {
     }
 
     #[test]
-    fn shortcuts_the_desktop_uses_are_refused() {
+    fn shortcuts_the_desktop_or_apps_use_are_refused() {
         let check = |text: &str, gnome| {
             UserConfig {
                 dictation_hotkey: hotkey(text),
@@ -629,7 +654,7 @@ mod tests {
         };
         let error = check("tab + ALT", false).unwrap_err();
         assert_eq!(error, "Already used for switching windows.");
-        for (list, everywhere) in [(DESKTOP, true), (GNOME_DESKTOP, false)] {
+        for (list, everywhere) in [(DESKTOP, true), (APPS, true), (GNOME_DESKTOP, false)] {
             for keys in list.iter().flat_map(|(_, keys)| *keys) {
                 // Written as they are compared.
                 assert_eq!(hotkey(keys).to_string(), *keys);
@@ -637,7 +662,22 @@ mod tests {
                 assert_eq!(check(keys, false).is_err(), everywhere, "{keys}");
             }
         }
+        for app in [
+            "Ctrl+Z",
+            "Ctrl+Q",
+            "Ctrl+Shift+T",
+            "Alt+F",
+            "Alt+Left",
+            "Alt+Shift+N",
+            "Ctrl+Space",
+        ] {
+            let error = check(app, false).unwrap_err();
+            assert_eq!(error, "Apps use this. Add Super or Ctrl + Alt.", "{app}");
+        }
         for free in [
+            "Super+Z",
+            "Ctrl+Alt+Shift+Z",
+            "Shift+F9",
             "Alt+Super",
             "Alt+Shift",
             "F9",

@@ -214,7 +214,7 @@ pub(crate) fn check_saved(hotkey: Hotkey, x11: bool) -> Result<(), String> {
     if hotkey.is_mouse() && !x11 {
         return Err("Mouse buttons work only in an X11 session.".into());
     }
-    hotkey.check_desktop(is_gnome())
+    hotkey.check_taken(is_gnome())
 }
 
 /// Everything held down right now, in evdev codes on both X11 and Wayland.

@@ -901,10 +901,10 @@ mod tests {
         assert!(set("shortcut_mode", "tap").ok);
         assert!(lock(&shared.config).tap_to_toggle);
 
-        assert!(set("dictation_hotkey", "ctrl+shift+d").ok);
+        assert!(set("dictation_hotkey", "alt+ctrl+j").ok);
         assert!(set("raw_dictation_hotkey", "Shift+F9").ok);
         let hotkey = lock(&shared.config).dictation_hotkey;
-        assert_eq!(hotkey.to_string(), "Ctrl+Shift+D");
+        assert_eq!(hotkey.to_string(), "Ctrl+Alt+J");
 
         assert!(set("language", "de").ok);
         assert!(set("language", "null").ok);
@@ -922,7 +922,7 @@ mod tests {
             ("nope", "1", "Unknown setting"),
             ("indicator_position", "sideways", "Invalid value"),
             ("vocabulary", "[]", "several values"),
-            ("dictation_hotkey", "d", "needs Ctrl, Alt or Super"),
+            ("dictation_hotkey", "d", "needs Super or Ctrl + Alt"),
             ("dictation_hotkey", "Shift+F9", "used for"),
             ("cancel_hotkey", "Shift+F9", "used for"),
         ] {

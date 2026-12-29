@@ -179,14 +179,14 @@ impl MumblApp {
                     ui,
                     HotkeySlot::Raw,
                     "Raw dictation",
-                    "Skips cleanup, replacements and Transforms.",
+                    "No cleanup, replacements or Transforms.",
                 );
                 rule(ui);
                 self.hotkey_row(
                     ui,
                     HotkeySlot::Cancel,
                     "Cancel recording",
-                    "Drops the take. For Hold mode, see Audio.",
+                    "Drops the take. Hold mode: see Audio.",
                 );
             });
         });

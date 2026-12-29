@@ -444,12 +444,14 @@ fn render_settings() {
         use crate::input::{HotkeyCapture, HotkeySlot};
         let mut config = lock(&app.shared.config);
         config.dictation_hotkey = "Mouse 4".parse().unwrap();
-        config.cancel_hotkey = "Ctrl+Shift+Backspace".parse().unwrap();
+        config.raw_dictation_hotkey = "Ctrl+Alt+J".parse().ok();
+        config.cancel_hotkey = "Shift+Super+Backspace".parse().unwrap();
         drop(config);
         capture(&mut app, "Shortcuts", [780, 800], SessionPhase::Idle);
         capture(&mut app, "Shortcuts", MIN, SessionPhase::Idle);
         let mut config = lock(&app.shared.config);
         config.dictation_hotkey = mumbl_core::Hotkey::default();
+        config.raw_dictation_hotkey = None;
         config.cancel_hotkey = mumbl_core::Hotkey::ESCAPE;
         drop(config);
         use mumbl_core::hotkey::{ALT, CTRL, SHIFT, SUPER};
@@ -2005,7 +2007,7 @@ fn vocabulary_csv_buttons_export_and_import_through_a_file() {
 #[test]
 fn a_recorded_shortcut_replaces_the_old_one_and_escape_or_a_clash_keeps_it() {
     use crate::input::{Down, Shortcuts};
-    use mumbl_core::hotkey::{CTRL, SHIFT};
+    use mumbl_core::hotkey::{ALT, CTRL, SHIFT};
     let dir = tempfile::tempdir().unwrap();
     let mut app = fixture(SettingsPage::Dictation, "Studio");
     let path = dir.path().join("config.json");
@@ -2071,12 +2073,12 @@ fn a_recorded_shortcut_replaces_the_old_one_and_escape_or_a_clash_keeps_it() {
         || -> UserConfig { serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap() };
 
     // Each key shows as it goes down, and letting go saves them.
-    let (held, out) = record(&mut app, "Hold to dictate", CTRL | SHIFT, &[32]);
-    label(&held, "Ctrl + Shift + D");
+    let (held, out) = record(&mut app, "Hold to dictate", CTRL | ALT, &[36]);
+    label(&held, "Ctrl + Alt + J");
     label(&held, "Let go to save.");
     label(&out, "Saved.");
-    label(&out, "Ctrl + Shift + D");
-    assert_eq!(saved().dictation_hotkey.to_string(), "Ctrl+Shift+D");
+    label(&out, "Ctrl + Alt + J");
+    assert_eq!(saved().dictation_hotkey.to_string(), "Ctrl+Alt+J");
     let (_, out) = record(&mut app, "Raw dictation", 0, &[67]);
     label(&out, "F9");
     app.settings_cache.hotkey_saved = None;
@@ -2091,10 +2093,11 @@ fn a_recorded_shortcut_replaces_the_old_one_and_escape_or_a_clash_keeps_it() {
         (
             CTRL | SHIFT,
             &[][..],
-            "Part of Ctrl + Shift + D, used for dictation.",
+            "Part of Ctrl + Shift + V, used for pasting.",
         ),
         (CTRL, &[47], "Already used for pasting."),
-        (0, &[32], "D needs Ctrl, Alt or Super with it."),
+        (CTRL, &[44], "Apps use this. Add Super or Ctrl + Alt."),
+        (0, &[32], "D needs Super or Ctrl + Alt with it."),
         (0, &[240], "Mumbl can't use that key in a shortcut."),
         (CTRL, &[], "Add a second key."),
     ] {
