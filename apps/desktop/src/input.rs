@@ -580,10 +580,13 @@ fn grab_mouse_hotkeys(
         .and_then(|capture| Hotkey::new(capture.modifiers, capture.key).ok());
     // Cancel ignores extra modifiers, so its grab does too.
     let mut wanted: Vec<_> = {
+        // While paused they only finish a take, so apps get the buttons back.
+        let used = !shared.shortcuts_paused.load(Ordering::SeqCst) || is_recording(shared);
         let config = lock(&shared.config);
+        let raw = config.raw_dictation_hotkey.filter(|_| used);
         [
-            Some((config.dictation_hotkey, false)),
-            config.raw_dictation_hotkey.map(|hotkey| (hotkey, false)),
+            used.then_some((config.dictation_hotkey, false)),
+            raw.map(|hotkey| (hotkey, false)),
             // One that does nothing in this mode stays with the app.
             cancel_allowed(&config).then_some((config.cancel_hotkey, true)),
             recorded.map(|hotkey| (hotkey, false)),
@@ -1196,6 +1199,26 @@ mod tests {
         assert!(is_recording(&shared));
         assert_eq!(pressed(&mut shortcuts, 0, &[66]), None);
         assert_eq!(lock(&shared.machine).phase(), SessionPhase::Cancelled);
+    }
+
+    #[test]
+    fn paused_shortcuts_only_finish_their_own_take() {
+        let (shared, id) = busy();
+        shared.shortcuts_paused.store(true, Ordering::SeqCst);
+        let mut shortcuts = Shortcuts::new(shared.clone());
+        let ctrl_alt = hotkey::CTRL | hotkey::ALT;
+        for (modifiers, key) in [(0, hotkey::MOUSE_4), (ctrl_alt, 36)] {
+            shortcuts.update(down(modifiers, &[key]));
+            shortcuts.update(Down::default());
+            assert!(lock(&shared.error).is_none());
+        }
+        // Tapped before the pause, so the next press ends it. This take has no
+        // recorder, so the stop shows up as an error.
+        shortcuts.started = Some(id);
+        shortcuts.latch.latched = true;
+        shortcuts.update(down(0, &[hotkey::MOUSE_4]));
+        assert!(lock(&shared.error).is_some());
+        assert_eq!(shortcuts.started, None);
     }
 
     #[test]
