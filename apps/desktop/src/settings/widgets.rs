@@ -117,6 +117,20 @@ pub(super) fn row<R>(
     control_width: f32,
     control: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
+    let description = (description, theme::MUTED, 0.);
+    row_with(ui, icon, title, description, control_width, control)
+}
+
+/// A [`row`] whose description has a colour and keeps at least a height, so
+/// it can change without moving what is below.
+pub(super) fn row_with<R>(
+    ui: &mut egui::Ui,
+    icon: Option<Icon>,
+    title: &str,
+    (description, color, room): (&str, egui::Color32, f32),
+    control_width: f32,
+    control: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
     let mut rect = ui.available_rect_before_wrap();
     let start = rect.min;
     if icon.is_some() {
@@ -146,11 +160,12 @@ pub(super) fn row<R>(
         ui.painter().layout(
             description.into(),
             egui::FontId::proportional(12.),
-            theme::MUTED,
+            color,
             text_width,
         )
     });
-    let copy_height = title_galley.size().y + detail.as_ref().map_or(0., |d| d.size().y + 4.);
+    let copy_height =
+        title_galley.size().y + detail.as_ref().map_or(0., |d| d.size().y.max(room) + 4.);
     let height = (copy_height + 18.).max(if detail.is_some() { 60. } else { 44. });
     let label_pos = rect.left_top() + egui::vec2(0., (height - copy_height) / 2.);
     if let Some(icon) = icon {
@@ -286,6 +301,15 @@ impl KeyCaps {
 
     fn padding(&self) -> egui::Vec2 {
         self.size * egui::vec2(0.56, 0.24)
+    }
+
+    /// Smaller text when `names` would be wider than `width`.
+    pub(super) fn fit(ui: &egui::Ui, names: &[&str], size: f32, width: f32) -> Self {
+        let caps = Self::new(ui, names, size);
+        if caps.width() <= width {
+            return caps;
+        }
+        Self::new(ui, names, size * width / caps.width())
     }
 
     pub(super) fn width(&self) -> f32 {
@@ -605,8 +629,8 @@ fn button(
         .fill(egui::Color32::TRANSPARENT)
         .stroke(egui::Stroke::new(width, egui::Color32::TRANSPARENT))
         .min_size(egui::vec2(0.0, height));
-    // `atom_ui` reports where the return key goes; enter buttons are disabled
-    // only by their `ui`, and `add_enabled` keeps `id` for enabled buttons.
+    // `atom_ui` reports where the return key goes; enter buttons are never
+    // disabled, and `add_enabled` keeps `id` for enabled buttons.
     let (response, cap) = if enter {
         let laid_out = button.atom_ui(ui);
         let cap = laid_out.rect(key);

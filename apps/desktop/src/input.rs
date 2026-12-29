@@ -261,20 +261,21 @@ impl HotkeySlot {
     }
 }
 
-/// The dialog in Settings that records a shortcut. Shortcuts do nothing
-/// while it listens.
+/// The row in Settings that records a shortcut. Shortcuts do nothing while
+/// it listens.
 pub(crate) struct HotkeyCapture {
     pub(crate) slot: HotkeySlot,
     /// The keys of the last try, shown as they go down.
     pub(crate) modifiers: u8,
     pub(crate) key: Option<u16>,
-    /// They were let go, so they can be saved. Other keys try again.
+    /// They were let go. Settings saves them, or says why not and other keys
+    /// try again.
     pub(crate) done: bool,
-    /// Enter saves (`true`) and Escape closes, since the dialog gets no keys.
-    pub(crate) answer: Option<bool>,
+    /// Escape was pressed, which the page itself doesn't see.
+    pub(crate) cancelled: bool,
     /// Another window has focus. Keys pressed there are not the shortcut.
     away: bool,
-    /// Settings renews this while it shows the dialog, so a hidden window
+    /// Settings renews this while it shows the row, so a hidden window
     /// can't keep the shortcuts from working.
     seen: Instant,
 }
@@ -286,7 +287,7 @@ impl HotkeyCapture {
             modifiers: 0,
             key: None,
             done: false,
-            answer: None,
+            cancelled: false,
             away: false,
             seen: Instant::now(),
         }
@@ -306,7 +307,7 @@ impl HotkeyCapture {
         self.fresh() && (!self.away || (self.started() && !self.done))
     }
 
-    /// Call on every frame that shows the dialog.
+    /// Call on every frame that shows the row.
     pub(crate) fn shown(&mut self, focused: bool) {
         self.away = !focused;
         if focused {
@@ -322,20 +323,14 @@ impl HotkeyCapture {
     }
 
     fn update(&mut self, before: &Down, down: &Down) {
-        const ENTER: u16 = 28;
         let pressed = down.keys.difference(&before.keys).next().copied();
         let more_modifiers = down.modifiers & !before.modifiers != 0;
         if self.away && pressed.is_some() {
             self.restart();
             return;
         }
-        // Neither can be a shortcut alone.
         if down.modifiers == 0 && pressed == Hotkey::ESCAPE.key() {
-            self.answer = Some(false);
-            return;
-        }
-        if self.done && down.modifiers == 0 && pressed == Some(ENTER) {
-            self.answer = Some(true);
+            self.cancelled = true;
             return;
         }
         if self.done && (pressed.is_some() || more_modifiers) {
@@ -567,10 +562,10 @@ fn grab_mouse_hotkeys(
     };
 
     // Recorded in Settings, so its first press after saving is Mumbl's. Read
-    // before the config: saving comes first, then the dialog closes.
+    // before the config: saving comes first, then the recorder goes.
     let recorded = lock(&shared.hotkey_capture)
         .as_ref()
-        .filter(|capture| capture.done && capture.answer != Some(false))
+        .filter(|capture| capture.done && !capture.cancelled)
         .and_then(|capture| Hotkey::new(capture.modifiers, capture.key).ok());
     // Cancel ignores extra modifiers, so its grab does too.
     let mut wanted: Vec<_> = {
@@ -1311,7 +1306,6 @@ mod tests {
     fn a_recorder_shows_each_try_until_one_is_saved_or_dropped() {
         const F9: u16 = 67;
         const D: u16 = 32;
-        const ENTER: u16 = 28;
         let ctrl = hotkey::CTRL;
         let up = Down::default();
         let record = |capture: &mut HotkeyCapture, steps: &[Down]| {
@@ -1333,29 +1327,18 @@ mod tests {
         assert!(!capture.done);
         capture.update(&down(ctrl, &[]), &up);
         assert!(capture.done);
-        // Other keys try again; Enter then saves and Escape closes.
+        // Other keys try again, and Escape gives up.
         assert_eq!(
             record(&mut capture, &[down(0, &[F9])]),
             (0, Some(F9), false)
         );
         capture.update(&down(0, &[F9]), &up);
-        assert_eq!(
-            record(&mut capture, &[down(0, &[ENTER])]),
-            (0, Some(F9), true)
-        );
-        assert_eq!(capture.answer.take(), Some(true));
         capture.update(&up, &down(0, &[1]));
-        assert_eq!(capture.answer, Some(false));
-        // Escape closes even with a key held; Enter first is only a key.
+        assert!(capture.cancelled);
+        // Also with a key held.
         let mut capture = new();
         record(&mut capture, &[down(0, &[F9]), down(0, &[1, F9])]);
-        assert_eq!(capture.answer, Some(false));
-        let mut capture = new();
-        assert_eq!(
-            record(&mut capture, &[down(0, &[ENTER])]),
-            (0, Some(ENTER), false)
-        );
-        assert_eq!(capture.answer, None);
+        assert!(capture.cancelled);
         // With Ctrl still held, the last key counts.
         let steps = [
             down(ctrl, &[D]),

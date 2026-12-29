@@ -338,13 +338,13 @@ impl crate::UserConfig {
                     } else {
                         (b, b_exact, a, name)
                     };
-                    let (label, old_label) = (new.label(), old.label());
+                    let old_label = old.label();
                     return Err(if new == old {
-                        format!("{label} is already used for {used}.")
+                        format!("Already used for {used}.")
                     } else if new.fires_within(exact, old) {
-                        format!("{label} is part of {old_label}, used for {used}.")
+                        format!("Part of {old_label}, used for {used}.")
                     } else {
-                        format!("{label} includes {old_label}, used for {used}.")
+                        format!("Includes {old_label}, used for {used}.")
                     });
                 }
             }
