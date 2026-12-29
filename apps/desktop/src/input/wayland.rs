@@ -2,10 +2,11 @@
 //! cannot pass global key releases to ordinary clients on older GNOME, so an
 //! explicit seat ACL grants read-only access when this feature is enabled.
 
-use super::{ChordAction, ChordLatch, cancel_on_escape, is_recording, stop_unless_tapped_again};
-use crate::session::{Shared, lock};
+use super::{Down, Shortcuts};
+use crate::session::Shared;
+use mumbl_core::hotkey;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::Read,
     os::fd::AsRawFd,
@@ -20,7 +21,17 @@ const KEY_LEFTCTRL: usize = 29;
 const KEY_RIGHTCTRL: usize = 97;
 const KEY_LEFTMETA: usize = 125;
 const KEY_RIGHTMETA: usize = 126;
-const KEY_ESC: usize = 1;
+/// Which modifier each key is, left and right.
+const MODIFIERS: [(u16, u8); 8] = [
+    (KEY_LEFTCTRL as u16, hotkey::CTRL),
+    (KEY_RIGHTCTRL as u16, hotkey::CTRL),
+    (KEY_LEFTMETA as u16, hotkey::SUPER),
+    (KEY_RIGHTMETA as u16, hotkey::SUPER),
+    (56, hotkey::ALT),
+    (100, hotkey::ALT),
+    (42, hotkey::SHIFT),
+    (54, hotkey::SHIFT),
+];
 const EV_KEY: u32 = 1;
 const EV_SYN: u16 = 0;
 const SYN_REPORT: u16 = 0;
@@ -44,44 +55,37 @@ const fn evdev_read_request(number: u32) -> libc::c_ulong {
 const EVIOCGKEY: libc::c_ulong = evdev_read_request(0x18);
 const EVIOCGBIT_KEYS: libc::c_ulong = evdev_read_request(0x20 + EV_KEY);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Modifiers {
-    ctrl: bool,
-    super_key: bool,
-    escape: bool,
+/// The keys one keyboard holds down.
+type Keys = BTreeSet<u16>;
+
+fn apply(keys: &mut Keys, code: u16, value: i32) {
+    // `key_state` can't re-read codes past its bitmap, such as mouse buttons.
+    if usize::from(code) >= KEY_BYTES * 8 {
+        return;
+    }
+    match value {
+        0 => {
+            keys.remove(&code);
+        }
+        1 => {
+            keys.insert(code);
+        }
+        _ => {}
+    }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct KeyState {
-    left_ctrl: bool,
-    right_ctrl: bool,
-    left_super: bool,
-    right_super: bool,
-    escape: bool,
-}
-
-impl KeyState {
-    fn modifiers(self) -> Modifiers {
-        Modifiers {
-            ctrl: self.left_ctrl || self.right_ctrl,
-            super_key: self.left_super || self.right_super,
-            escape: self.escape,
+/// All keyboards together, so a shortcut can span two.
+fn together(devices: &HashMap<PathBuf, Keys>) -> Down {
+    let mut down = Down::default();
+    for &key in devices.values().flatten() {
+        match MODIFIERS.iter().find(|(code, _)| *code == key) {
+            Some((_, bit)) => down.modifiers |= bit,
+            None => {
+                down.keys.insert(key);
+            }
         }
     }
-
-    fn apply(&mut self, code: u16, value: i32) {
-        let key = match usize::from(code) {
-            KEY_LEFTCTRL => &mut self.left_ctrl,
-            KEY_RIGHTCTRL => &mut self.right_ctrl,
-            KEY_LEFTMETA => &mut self.left_super,
-            KEY_RIGHTMETA => &mut self.right_super,
-            KEY_ESC => &mut self.escape,
-            _ => return,
-        };
-        if value == 0 || value == 1 {
-            *key = value == 1;
-        }
-    }
+    down
 }
 
 fn bit(bits: &[u8; KEY_BYTES], code: usize) -> bool {
@@ -97,15 +101,12 @@ fn read_bits(file: &File, request: libc::c_ulong) -> std::io::Result<[u8; KEY_BY
     Ok(bits)
 }
 
-fn key_state(file: &File) -> std::io::Result<KeyState> {
+fn key_state(file: &File) -> std::io::Result<Keys> {
     let bits = read_bits(file, EVIOCGKEY)?;
-    Ok(KeyState {
-        left_ctrl: bit(&bits, KEY_LEFTCTRL),
-        right_ctrl: bit(&bits, KEY_RIGHTCTRL),
-        left_super: bit(&bits, KEY_LEFTMETA),
-        right_super: bit(&bits, KEY_RIGHTMETA),
-        escape: bit(&bits, KEY_ESC),
-    })
+    Ok((0..KEY_BYTES * 8)
+        .filter(|&code| bit(&bits, code))
+        .map(|code| code as u16)
+        .collect())
 }
 
 fn is_keyboard(file: &File) -> bool {
@@ -118,34 +119,8 @@ fn is_keyboard(file: &File) -> bool {
 }
 
 enum DeviceMessage {
-    Modifiers(PathBuf, Modifiers),
+    Keys(PathBuf, Keys),
     Disconnected(PathBuf),
-}
-
-#[derive(Default)]
-struct ChordTracker {
-    devices: HashMap<PathBuf, Modifiers>,
-    held: bool,
-}
-
-impl ChordTracker {
-    fn update(&mut self, path: PathBuf, state: Option<Modifiers>) -> Option<bool> {
-        match state {
-            Some(state) => {
-                self.devices.insert(path, state);
-            }
-            None => {
-                self.devices.remove(&path);
-            }
-        }
-        let down = self.devices.values().any(|state| state.ctrl)
-            && self.devices.values().any(|state| state.super_key);
-        if down == self.held {
-            return None;
-        }
-        self.held = down;
-        Some(down)
-    }
 }
 
 fn read_device(mut file: File, path: PathBuf, sender: mpsc::Sender<DeviceMessage>) {
@@ -153,10 +128,10 @@ fn read_device(mut file: File, path: PathBuf, sender: mpsc::Sender<DeviceMessage
         let _ = sender.send(DeviceMessage::Disconnected(path));
         return;
     };
-    let mut previous = state.modifiers();
-    if previous != Modifiers::default()
+    let mut previous = state.clone();
+    if !previous.is_empty()
         && sender
-            .send(DeviceMessage::Modifiers(path.clone(), previous))
+            .send(DeviceMessage::Keys(path.clone(), previous.clone()))
             .is_err()
     {
         return;
@@ -201,13 +176,12 @@ fn read_device(mut file: File, path: PathBuf, sender: mpsc::Sender<DeviceMessage
                     state = current;
                     resync = false;
                 } else if !resync && u32::from(event.event_type) == EV_KEY {
-                    state.apply(event.code, event.value);
+                    apply(&mut state, event.code, event.value);
                 }
-                let current = state.modifiers();
-                if current != previous {
-                    previous = current;
+                if state != previous {
+                    previous.clone_from(&state);
                     if sender
-                        .send(DeviceMessage::Modifiers(path.clone(), current))
+                        .send(DeviceMessage::Keys(path.clone(), state.clone()))
                         .is_err()
                     {
                         return;
@@ -219,10 +193,10 @@ fn read_device(mut file: File, path: PathBuf, sender: mpsc::Sender<DeviceMessage
             break;
         };
         state = current;
-        if state.modifiers() != previous {
-            previous = state.modifiers();
+        if state != previous {
+            previous.clone_from(&state);
             if sender
-                .send(DeviceMessage::Modifiers(path.clone(), previous))
+                .send(DeviceMessage::Keys(path.clone(), state.clone()))
                 .is_err()
             {
                 return;
@@ -269,10 +243,8 @@ fn discover_keyboards(known: &mut HashSet<PathBuf>, sender: &mpsc::Sender<Device
 fn run(shared: Arc<Shared>) {
     let (sender, receiver) = mpsc::channel();
     let mut known = HashSet::new();
-    let mut tracker = ChordTracker::default();
-    let mut started_session = None;
-    let mut latch = ChordLatch::default();
-    let presses = super::Presses::default();
+    let mut devices = HashMap::new();
+    let mut shortcuts = Shortcuts::new(shared.clone());
     let mut last_scan = Instant::now() - Duration::from_secs(3);
     loop {
         if last_scan.elapsed() >= Duration::from_secs(2) {
@@ -283,60 +255,22 @@ fn run(shared: Arc<Shared>) {
             }
             last_scan = Instant::now();
         }
-        let event = match receiver.recv_timeout(Duration::from_millis(250)) {
-            Ok(DeviceMessage::Modifiers(path, state)) => {
-                if state.escape {
-                    cancel_on_escape(&shared);
-                }
-                tracker.update(path, Some(state))
+        match receiver.recv_timeout(Duration::from_millis(250)) {
+            Ok(DeviceMessage::Keys(path, keys)) => {
+                devices.insert(path, keys);
             }
             Ok(DeviceMessage::Disconnected(path)) => {
                 known.remove(&path);
-                let change = tracker.update(path, None);
+                devices.remove(&path);
                 if known.is_empty() {
                     shared.push_to_talk_ready.store(false, Ordering::SeqCst);
                     shared.repaint();
                 }
-                change
             }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
-        };
-        let action = match event {
-            Some(true) if !super::press_counts(&shared, &mut latch, started_session) => {
-                ChordAction::Nothing
-            }
-            Some(true) => {
-                let mode = lock(&shared.config).shortcut_mode();
-                let mut count = lock(&presses);
-                *count += 1;
-                latch.press(Instant::now(), is_recording(&shared), mode)
-            }
-            Some(false) => latch.release(Instant::now()),
-            None => ChordAction::Nothing,
-        };
-        match action {
-            ChordAction::Start => match super::start_from_shortcut(&shared) {
-                Some(Ok(id)) => started_session = Some(id),
-                // Keep the last id: a late delayed stop's take still ends on release.
-                Some(Err(error)) => shared.set_error(format!("start push-to-talk: {error:#}")),
-                None => {}
-            },
-            ChordAction::Stop => {
-                if let Some(id) = started_session.take()
-                    && let Err(error) = shared.stop_recording_if_id(id)
-                {
-                    shared.set_error(format!("stop push-to-talk: {error:#}"));
-                }
-            }
-            // Keep the id: the delayed stop may not happen.
-            ChordAction::StopLater => {
-                if let Some(id) = started_session {
-                    stop_unless_tapped_again(&shared, id, &presses);
-                }
-            }
-            ChordAction::Nothing => {}
         }
+        shortcuts.update(together(&devices));
     }
 }
 
@@ -351,92 +285,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chord_tracks_press_release_and_device_loss() {
-        let mut tracker = ChordTracker::default();
-        let keyboard = PathBuf::from("keyboard");
+    fn keyboards_are_read_together_and_a_lost_one_lets_go() {
+        let mut left = Keys::new();
+        for (code, value) in [(29, 1), (32, 1), (32, 2), (0x113, 1)] {
+            apply(&mut left, code, value);
+        }
+        // A key repeat changes nothing, and a mouse button isn't tracked.
+        assert_eq!(left, Keys::from([29, 32]));
+        let mut devices = HashMap::from([
+            (PathBuf::from("left"), left),
+            (PathBuf::from("right"), Keys::from([126, 100])),
+        ]);
         assert_eq!(
-            tracker.update(
-                keyboard.clone(),
-                Some(Modifiers {
-                    ctrl: true,
-                    super_key: false,
-                    ..Modifiers::default()
-                })
-            ),
-            None
+            together(&devices),
+            Down {
+                modifiers: hotkey::CTRL | hotkey::SUPER | hotkey::ALT,
+                keys: Keys::from([32]),
+            }
         );
-        assert_eq!(
-            tracker.update(
-                keyboard.clone(),
-                Some(Modifiers {
-                    ctrl: true,
-                    super_key: true,
-                    ..Modifiers::default()
-                })
-            ),
-            Some(true)
-        );
-        assert_eq!(
-            tracker.update(
-                keyboard.clone(),
-                Some(Modifiers {
-                    ctrl: true,
-                    super_key: true,
-                    ..Modifiers::default()
-                })
-            ),
-            None
-        );
-        assert_eq!(
-            tracker.update(
-                keyboard.clone(),
-                Some(Modifiers {
-                    ctrl: false,
-                    super_key: true,
-                    ..Modifiers::default()
-                })
-            ),
-            Some(false)
-        );
-        assert_eq!(
-            tracker.update(
-                keyboard.clone(),
-                Some(Modifiers {
-                    ctrl: true,
-                    super_key: true,
-                    ..Modifiers::default()
-                })
-            ),
-            Some(true)
-        );
-        assert_eq!(tracker.update(keyboard, None), Some(false));
-    }
-
-    #[test]
-    fn chord_can_span_two_keyboards() {
-        let mut tracker = ChordTracker::default();
-        assert_eq!(
-            tracker.update(
-                PathBuf::from("left"),
-                Some(Modifiers {
-                    ctrl: true,
-                    super_key: false,
-                    ..Modifiers::default()
-                })
-            ),
-            None
-        );
-        assert_eq!(
-            tracker.update(
-                PathBuf::from("right"),
-                Some(Modifiers {
-                    ctrl: false,
-                    super_key: true,
-                    ..Modifiers::default()
-                })
-            ),
-            Some(true)
-        );
-        assert_eq!(tracker.update(PathBuf::from("right"), None), Some(false));
+        devices.remove(Path::new("left"));
+        assert_eq!(together(&devices).modifiers, hotkey::SUPER | hotkey::ALT);
     }
 }

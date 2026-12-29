@@ -1,12 +1,15 @@
 use super::*;
+use crate::input::{HotkeyCapture, HotkeySlot};
 use egui::{Response, Ui};
 
 impl MumblApp {
     pub(super) fn settings_dictation(&mut self, ui: &mut Ui) {
         let hold = self.shared.push_to_talk_ready.load(Ordering::SeqCst);
-        let (mode, streaming, live_text, first) = {
+        let (hotkey, cancel, mode, streaming, live_text, first) = {
             let config = lock(&self.shared.config);
             (
+                config.dictation_hotkey,
+                config.cancel_hotkey.label(),
                 config.shortcut_mode(),
                 config.streaming,
                 config.live_text,
@@ -15,42 +18,30 @@ impl MumblApp {
         };
         section(ui, "Recording");
         group(ui, |ui| {
-            let hint = if hold {
-                ""
-            } else {
-                "Keyboard access is unavailable."
-            };
-            row(
-                ui,
-                Some(Icon::Keyboard),
-                if hold && mode == mumbl_core::ShortcutMode::DoubleTapOnly {
+            if hold {
+                let title = if mode == mumbl_core::ShortcutMode::DoubleTapOnly {
                     "Double-tap to dictate"
                 } else {
                     "Hold to dictate"
-                },
-                hint,
-                120.,
-                |ui| {
-                    if hold {
-                        ui.spacing_mut().item_spacing.x = 5.;
-                        key_cap(ui, "Ctrl");
-                        ui.label(muted("+").size(12.));
-                        key_cap(ui, "Super");
-                    } else {
-                        ui.label("Hold the dash");
-                    }
-                },
-            );
+                };
+                self.hotkey_row(ui, HotkeySlot::Dictation, title, "");
+            } else {
+                let hint = "Keyboard access is unavailable.";
+                let icon = Some(Icon::Keyboard);
+                row(ui, icon, "Hold to dictate", hint, 120., |ui| {
+                    ui.label("Hold the dash");
+                });
+            }
             rule(ui);
             let mut next = mode;
             row(
                 ui,
                 Some(Icon::Tap),
                 "Shortcut mode",
-                if hold {
-                    mode_hint(mode)
+                &if hold {
+                    mode_hint(mode, &cancel)
                 } else {
-                    "Requires the keyboard shortcut."
+                    "Requires the keyboard shortcut.".into()
                 },
                 150.,
                 |ui| {
@@ -157,18 +148,134 @@ impl MumblApp {
                 .default_open(first)
                 .show(ui, |ui| {
                     ui.label("Focus a text field, hold the dash while speaking, then release it. Mumbl never presses Enter.");
+                    let keys = hotkey.label();
                     if hold && mode == mumbl_core::ShortcutMode::DoubleTapOnly {
-                        ui.label("You can also double-tap Super (the Windows key) + Ctrl, then press it again to finish.");
+                        ui.label(format!("You can also double-tap {keys}, then press it again to finish."));
                     } else if hold {
-                        ui.label("You can also hold Super (the Windows key) + Ctrl. Release either key to finish.");
+                        ui.label(format!("You can also hold {keys}. Let go of any of its keys to finish."));
                     } else {
-                        ui.label("On Wayland, enable keyboard access for Super + Ctrl. For a GNOME toggle shortcut, run mumblctl bind-gnome.");
+                        ui.label(format!("On Wayland, enable keyboard access for {keys}. For a GNOME toggle shortcut, run mumblctl bind-gnome."));
+                    }
+                    if hotkey.modifiers() & mumbl_core::hotkey::SUPER != 0 {
+                        ui.label("Super is the Windows key.");
                     }
                     if !paste_unavailable {
                         ui.label("Mumbl pastes automatically. If the text is missing, copy it from History.");
                     }
                 });
         });
+        ui.add_space(20.);
+        section(ui, "More shortcuts");
+        group(ui, |ui| {
+            ui.add_enabled_ui(hold, |ui| {
+                self.hotkey_row(
+                    ui,
+                    HotkeySlot::Raw,
+                    "Raw dictation",
+                    "Types the words as heard, without cleanup, replacements or Transforms.",
+                );
+                rule(ui);
+                self.hotkey_row(
+                    ui,
+                    HotkeySlot::Cancel,
+                    "Cancel recording",
+                    "Drops the take. For Hold mode, turn it on in Audio.",
+                );
+            });
+        });
+    }
+
+    /// A row whose button records a new shortcut from the global listener.
+    fn hotkey_row(&mut self, ui: &mut Ui, slot: HotkeySlot, title: &str, hint: &str) {
+        let mut result = None;
+        let mut recording = false;
+        {
+            let mut capture = lock(&self.shared.hotkey_capture);
+            if let Some(current) = capture.as_mut().filter(|c| c.slot == slot) {
+                result = current.result.take();
+                // Typing in another window must not become the shortcut.
+                let left = !current.started() && !ui.input(|i| i.focused);
+                recording = result.is_none() && current.live() && !left;
+                if recording {
+                    current.seen = Instant::now();
+                } else {
+                    *capture = None;
+                }
+            }
+        }
+        match result {
+            Some(Ok(Some(hotkey))) => self.set_hotkey(slot, Some(hotkey)),
+            Some(Err(error)) => self.settings_cache.hotkey_error = Some((slot, error)),
+            Some(Ok(None)) | None => {}
+        }
+        let (current, default) = {
+            let config = lock(&self.shared.config);
+            (slot.get(&config), slot.get(&UserConfig::default()))
+        };
+        let dead_mouse = current.is_some_and(mumbl_core::Hotkey::is_mouse)
+            && self
+                .settings_cache
+                .desktop()
+                .report
+                .as_ref()
+                .is_some_and(|r| r.session_type != "x11");
+        let hint = match &self.settings_cache.hotkey_error {
+            _ if recording => "Escape keeps the current one.",
+            Some((failed, error)) if *failed == slot => error,
+            _ if dead_mouse => "Mouse buttons work as shortcuts only in an X11 session.",
+            _ => hint,
+        }
+        .to_owned();
+        let label = match current {
+            _ if recording => "Press keys…".into(),
+            Some(hotkey) => hotkey.label(),
+            None => "Not set".into(),
+        };
+        let (mut record, mut reset) = (false, false);
+        let changed = !recording && current != default;
+        let width = if changed { 220. } else { 130. };
+        row(ui, Some(Icon::Keyboard), title, &hint, width, |ui| {
+            let name = format!("{title} shortcut");
+            let response = value_button(ui, &name, &label, Icon::Keyboard);
+            record = response.clicked();
+            if recording {
+                // Tab, arrows and Escape belong to the recorder too.
+                response.request_focus();
+                ui.memory_mut(|m| {
+                    m.set_focus_lock_filter(
+                        response.id,
+                        egui::EventFilter {
+                            tab: true,
+                            horizontal_arrows: true,
+                            vertical_arrows: true,
+                            escape: true,
+                        },
+                    );
+                });
+                ui.ctx().request_repaint_after(Duration::from_millis(250));
+            } else if changed {
+                let text = if default.is_some() { "Reset" } else { "Clear" };
+                reset = subtle_button(ui, text).clicked();
+            }
+        });
+        if record {
+            self.settings_cache.hotkey_error = None;
+            *lock(&self.shared.hotkey_capture) = (!recording).then(|| HotkeyCapture::new(slot));
+            ui.ctx().request_repaint();
+        } else if reset {
+            self.set_hotkey(slot, None);
+        }
+    }
+
+    fn set_hotkey(&mut self, slot: HotkeySlot, hotkey: Option<mumbl_core::Hotkey>) {
+        let mut next = lock(&self.shared.config).clone();
+        slot.set(&mut next, hotkey);
+        self.settings_cache.hotkey_error = crate::input::check_hotkeys(&next)
+            .err()
+            .map(|error| (slot, error));
+        if self.settings_cache.hotkey_error.is_none() {
+            self.edit_config(|c| slot.set(c, hotkey));
+        }
     }
 
     pub(super) fn focus_destination(&mut self, destination: Destination, response: &Response) {
@@ -403,12 +510,12 @@ pub(crate) fn picker<'a, T: PartialEq>(
     }
 }
 
-fn mode_hint(mode: mumbl_core::ShortcutMode) -> &'static str {
+fn mode_hint(mode: mumbl_core::ShortcutMode, cancel: &str) -> String {
     use mumbl_core::ShortcutMode::*;
     match mode {
-        Hold => "Release the keys to finish.",
-        Tap => "Tap to start or finish. Escape cancels.",
-        HoldOrDoubleTap => "Double-tap for hands-free. Escape cancels.",
-        DoubleTapOnly => "Double-tap to start, press to finish.",
+        Hold => "Release the keys to finish.".into(),
+        Tap => format!("Tap to start or finish. {cancel} cancels."),
+        HoldOrDoubleTap => format!("Double-tap for hands-free. {cancel} cancels."),
+        DoubleTapOnly => "Double-tap to start, press to finish.".into(),
     }
 }

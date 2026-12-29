@@ -57,15 +57,18 @@ impl MumblApp {
                 label: "Hold to dictate",
                 ok: hold,
                 value: if hold {
-                    if wayland {
-                        "Super + Ctrl via keyboard device"
-                    } else {
-                        "Super + Ctrl via XInput2"
-                    }
+                    format!(
+                        "{} via {}",
+                        lock(&self.shared.config).dictation_hotkey.label(),
+                        if wayland {
+                            "keyboard device"
+                        } else {
+                            "XInput2"
+                        }
+                    )
                 } else {
-                    "Keyboard unavailable"
-                }
-                .into(),
+                    "Keyboard unavailable".into()
+                },
                 hint: if wayland {
                     "Enable keyboard access as described in the user guide, or hold the dash."
                 } else {

@@ -1,4 +1,6 @@
+pub mod hotkey;
 mod text;
+pub use hotkey::Hotkey;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -35,6 +37,9 @@ pub struct Transcript {
     pub session_id: u64,
     pub raw: String,
     pub cleaned: String,
+    /// Dictated raw: `cleaned` is the words as heard.
+    #[serde(default)]
+    pub raw_take: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,7 +103,7 @@ impl ShortcutMode {
         }
     }
 
-    /// A take can keep recording with hands off the chord, so Escape cancels it.
+    /// A take can keep recording with hands off the chord, so the cancel shortcut works.
     pub fn hands_free(self) -> bool {
         self != Self::Hold
     }
@@ -330,9 +335,16 @@ pub struct UserConfig {
     /// Always written, so a save replaces a value this build can't read.
     #[serde(default)]
     pub shortcut_mode: Option<ShortcutMode>,
-    /// Escape also cancels in Hold mode, where it otherwise does nothing.
+    /// The cancel shortcut also works in Hold mode, where it otherwise does nothing.
     #[serde(default)]
     pub cancel_any_mode: bool,
+    #[serde(default)]
+    pub dictation_hotkey: Hotkey,
+    /// Starts a take that skips cleanup, replacements and Transforms.
+    #[serde(default)]
+    pub raw_dictation_hotkey: Option<Hotkey>,
+    #[serde(default = "default_cancel_hotkey")]
+    pub cancel_hotkey: Hotkey,
     /// Optional short signature appended to dictated text (never in terminals).
     #[serde(default)]
     pub dictation_signature: String,
@@ -372,6 +384,10 @@ pub struct UserConfig {
     /// microphone can't hear.
     #[serde(default)]
     pub speakers_only: bool,
+}
+
+fn default_cancel_hotkey() -> Hotkey {
+    Hotkey::ESCAPE
 }
 
 fn default_sound_volume() -> f32 {
@@ -516,12 +532,12 @@ impl UserConfig {
             }
         };
         let text = serde_json::Value::String(value.to_owned());
-        serde_json::from_str(value)
-            .map_err(serde::de::Error::custom)
-            .and_then(&with)
+        let changed = match serde_json::from_str(value) {
             // `123` or `true` for a text setting means that text.
-            .or_else(|error| with(text).map_err(|_| error))
-            .map_err(|e| format!("Invalid value for {key}: {e}"))
+            Ok(json) => with(json).or_else(|error| with(text).map_err(|_| error)),
+            Err(_) => with(text),
+        };
+        changed.map_err(|e| format!("Invalid value for {key}: {e}"))
     }
 
     /// The chosen shortcut mode, falling back to the older tap-to-toggle switch.
@@ -645,6 +661,9 @@ impl Default for UserConfig {
             tap_to_toggle: false,
             shortcut_mode: None,
             cancel_any_mode: false,
+            dictation_hotkey: Hotkey::default(),
+            raw_dictation_hotkey: None,
+            cancel_hotkey: default_cancel_hotkey(),
             dictation_signature: String::new(),
             sound_effects: false,
             avoid_bluetooth_microphone: true,
@@ -836,6 +855,7 @@ impl SessionMachine {
                 clipboard,
             ),
             raw,
+            raw_take: false,
         };
         self.transition(id, SessionPhase::Ready)?;
         Ok(transcript)

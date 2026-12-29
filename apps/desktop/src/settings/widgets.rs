@@ -414,14 +414,23 @@ pub(crate) fn value_button(
     text: &str,
     icon: Icon,
 ) -> egui::Response {
+    // The keyboard is wider than the arrows.
+    let wide = if matches!(icon, Icon::Keyboard) {
+        5.
+    } else {
+        0.
+    };
     let font = egui::FontId::new(13., crate::fonts::semibold());
     let galley = ui.painter().layout(
         text.into(),
         font,
         theme::TEXT,
-        (ui.available_width() - 24.).max(20.),
+        (ui.available_width() - 24. - wide).max(20.),
     );
-    let size = egui::vec2(galley.size().x + 24., 32f32.max(galley.size().y + 8.));
+    let size = egui::vec2(
+        galley.size().x + 24. + wide,
+        32f32.max(galley.size().y + 8.),
+    );
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let response = ui.interact(
         rect,
@@ -438,7 +447,7 @@ pub(crate) fn value_button(
     );
     icons::draw(
         ui.painter(),
-        rect.right_center() - egui::vec2(7., 0.),
+        rect.right_center() - egui::vec2(7. + wide, 0.),
         icon,
         theme::MUTED,
     );

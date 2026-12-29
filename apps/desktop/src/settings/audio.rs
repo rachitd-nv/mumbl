@@ -27,11 +27,16 @@ impl MumblApp {
                 self.edit_config(|c| c.avoid_bluetooth_microphone = avoid);
             }
             rule(ui);
-            let mut cancel = lock(&self.shared.config).cancel_any_mode;
+            let (mut cancel, key) = {
+                let config = lock(&self.shared.config);
+                (config.cancel_any_mode, config.cancel_hotkey.label())
+            };
             if switch_row(
                 ui,
-                "Escape cancels in Hold mode",
-                "Escape drops a take, even one started from the dash. Other modes always do this.",
+                &format!("{key} cancels in Hold mode"),
+                &format!(
+                    "{key} drops a take, even one started from the dash. Other modes always do this."
+                ),
                 &mut cancel,
             ) {
                 self.edit_config(|c| c.cancel_any_mode = cancel);

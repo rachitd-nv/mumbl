@@ -54,7 +54,7 @@ mumblctl settings set text_cleanup.remove_fillers false
 mumblctl settings set language null          # back to detecting the language
 ```
 
-`set` takes a JSON value, or plain text for text settings. Each change is saved right away and acts like its control in Settings: `compute_device` reloads the model, `shortcut_mode` takes `hold`, `tap`, `hold_or_double_tap` or `double_tap_only`, and `language` takes a code Settings offers or `null`. Settings that hold lists are changed elsewhere: phrase replacements and app styles in Settings, and the vocabulary in Settings or with `mumblctl vocabulary`. Switch models with `mumblctl model use`, and pick the microphone in Settings. Change **Keep transcripts after quitting** and **Keep for** in Settings, since both can delete saved transcripts.
+`set` takes a JSON value, or plain text for text settings. Each change is saved right away and acts like its control in Settings: `compute_device` reloads the model, `shortcut_mode` takes `hold`, `tap`, `hold_or_double_tap` or `double_tap_only`, `dictation_hotkey`, `raw_dictation_hotkey` and `cancel_hotkey` take a [shortcut](#change-the-shortcuts) such as `Ctrl+Alt+D`, and `language` takes a code Settings offers or `null`. Settings that hold lists are changed elsewhere: phrase replacements and app styles in Settings, and the vocabulary in Settings or with `mumblctl vocabulary`. Switch models with `mumblctl model use`, and pick the microphone in Settings. Change **Keep transcripts after quitting** and **Keep for** in Settings, since both can delete saved transcripts.
 
 ### Parakeet Unified English
 
@@ -93,7 +93,9 @@ The Settings sidebar and **Diagnostics → Copy diagnostics** show the build. `v
    - **Hold or double-tap**: holding works as above. Double-tap the chord to keep recording until your next press. A single quick tap ends its take after the double-tap window (0.4 s), like a short hold.
    - **Double-tap**: double-tap the chord to start and press it once to finish. Holding or a single tap does nothing, so the chord never opens the microphone by accident.
 
-   In every mode except **Hold**, Escape cancels the recording. In **Hold**, turn on **Audio → Recording → Escape cancels in Hold mode** to cancel with Escape too, including takes started from the dash or `mumblctl toggle`. On Wayland, Escape is seen only with [keyboard access](#enable-wayland-hold-to-talk). **Hold or tap** is the former **Tap to toggle** switch, and an older Mumbl still reads it. Older Mumbl versions treat the double-tap modes as **Hold**.
+   To use other keys, see [Change the shortcuts](#change-the-shortcuts).
+
+   In every mode except **Hold**, Escape (or the cancel shortcut you chose) cancels the recording. In **Hold**, turn on **Audio → Recording → Escape cancels in Hold mode** to cancel with it too, including takes started from the dash or `mumblctl toggle`. On Wayland, Escape is seen only with [keyboard access](#enable-wayland-hold-to-talk). **Hold or tap** is the former **Tap to toggle** switch, and an older Mumbl still reads it. Older Mumbl versions treat the double-tap modes as **Hold**.
 5. The dash expands into a live volume waveform while recording and a small pulsing indicator while transcribing. Mumbl then copies the cleaned text and attempts automatic paste when the current desktop supports it. A recording stops by itself after 30 minutes, and what you said is still transcribed. Automatic transforms and voice prompts skip takes longer than about 1,000 words (or 1,000 characters in Chinese or Japanese) and insert them as dictated, because a local model could cut them short.
 
    To move the dash, choose **Dictation → Recording → Indicator**: **Bottom** (the default) or **Top**. Top needs an X display, which GNOME and KDE Wayland sessions provide through XWayland.
@@ -232,6 +234,28 @@ highlight after you click away, so highlight the text right before pressing
 paste. Terminals can't replace highlighted text, so there highlighted rewrites
 are copied for you to paste.
 
+## Change the shortcuts
+
+Open **Settings → Dictation**, click the shortcut on the right of a row, press the new keys and let go. Escape keeps the current shortcut, and **Reset** or **Clear** goes back to the default.
+
+- **Hold to dictate** (`dictation_hotkey`): Ctrl + Super by default. Every **Shortcut mode** works with it.
+- **Raw dictation** (`raw_dictation_hotkey`): not set by default. It works like the dictation shortcut, but that take skips cleanup, replacements and Transforms, as `mumblctl start --raw` does. History marks it **Raw**.
+- **Cancel recording** (`cancel_hotkey`): Escape by default.
+
+A shortcut is two or more of Ctrl, Alt, Shift and Super, or one key with or without them. A key that types or moves the cursor needs Ctrl, Alt or Super with it; F1 to F24, Insert, Pause, Print Screen, Scroll Lock and Menu work alone. Mumbl refuses a shortcut that overlaps another of its own, including, on GNOME, the four that [`mumblctl bind-gnome`](#add-the-gnome-shortcut) adds. It can't see shortcuts that belong to your desktop or other apps.
+
+On X11 the two thumb buttons of a mouse work too, as **Mouse 4** and **Mouse 5** (X11 itself calls them 8 and 9). While one is a Mumbl shortcut, other apps no longer get it, so a browser doesn't go Back when you dictate. Keyboard shortcuts still reach the app you are typing in, so pick one it doesn't use. Letters are named by their place on a US keyboard.
+
+From a terminal:
+
+```bash
+mumblctl settings set dictation_hotkey "Mouse 4"
+mumblctl settings set raw_dictation_hotkey Shift+F9
+mumblctl settings set raw_dictation_hotkey null      # no raw shortcut
+```
+
+An older Mumbl ignores these settings and listens for Ctrl + Super.
+
 ## Add the GNOME shortcut
 
 Run this once after installing the package:
@@ -244,7 +268,7 @@ This optional command adds four shortcuts: Windows-logo key + `T` starts and sto
 
 ## Enable Wayland hold-to-talk
 
-On Wayland, Mumbl needs read access to keyboard event devices to detect when Super or Ctrl is released while another app has focus. This opt-in system rule gives the active desktop user access to **all raw keyboard events**, including typed keys. Enable it only if you accept that access for processes running as your user.
+On Wayland, Mumbl needs read access to keyboard event devices to detect when the shortcut is pressed and released while another app has focus. This opt-in system rule gives the active desktop user access to **all raw keyboard events**, including typed keys. Enable it only if you accept that access for processes running as your user.
 
 For a Debian package installation, run:
 

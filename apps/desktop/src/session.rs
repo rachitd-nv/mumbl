@@ -142,6 +142,8 @@ pub(crate) struct Shared {
     /// A recording was started by holding the dash; the X11 input thread stops
     /// it when the left button is released anywhere on screen.
     pub(crate) mouse_release_pending: AtomicBool,
+    /// The shortcut Settings is recording, fed by the global listener.
+    pub(crate) hotkey_capture: Mutex<Option<crate::input::HotkeyCapture>>,
     /// The global listener and the Settings window can receive the same Escape.
     pub(crate) escape_cancelled_at: Mutex<Option<Instant>>,
     /// X server time of the last click or plain keystroke, which clears or
@@ -309,6 +311,7 @@ impl Shared {
             push_to_talk_ready: AtomicBool::new(false),
             shortcuts_paused: AtomicBool::new(false),
             mouse_release_pending: AtomicBool::new(false),
+            hotkey_capture: Mutex::new(None),
             escape_cancelled_at: Mutex::new(None),
             last_deselect_input: AtomicU32::new(0),
             show_settings_requested: AtomicBool::new(false),
@@ -390,11 +393,7 @@ impl Shared {
     }
 
     pub(crate) fn start_recording(self: &Arc<Self>) -> Result<()> {
-        self.start_recording_with_id().map(|_| ())
-    }
-
-    pub(crate) fn start_recording_with_id(self: &Arc<Self>) -> Result<u64> {
-        self.start_take(false)
+        self.start_take(false).map(|_| ())
     }
 
     /// `raw` skips cleanup, phrase replacements, Transforms and the signature
@@ -782,6 +781,7 @@ impl Shared {
             previous.as_deref(),
             clipboard_splice.as_deref(),
         )?;
+        transcript.raw_take = config.raw_take;
         transcript.cleaned = if config.raw_take {
             // The words as heard: no spacing rules, and no join to the last take.
             transcript.raw.trim().to_owned()
@@ -1035,6 +1035,7 @@ impl Shared {
             raw: transcript.raw.trim().to_owned(),
             app,
             model,
+            raw_take: transcript.raw_take,
             memory_only: !keep_on_disk,
         };
         history.push(entry.clone());
@@ -1658,6 +1659,7 @@ mod tests {
             session_id: id,
             raw: format!("raw {id}"),
             cleaned: format!("clean {id}"),
+            raw_take: false,
         }
     }
 
@@ -1699,6 +1701,7 @@ mod tests {
             raw: String::new(),
             app: None,
             model: None,
+            raw_take: false,
             memory_only: false,
         };
         append_to(&shared.history_path, &old(now_ms() - 8 * day, "stale")).unwrap();
@@ -2613,6 +2616,8 @@ mod tests {
         // exactly as heard: no splice, signature, capitals, spacing or join.
         let delivered = run("[ -f my clipboard ] um", Some("Firefox"), true);
         assert_eq!(delivered, "[ -f my clipboard ] um");
+        let marked: Vec<_> = lock(&shared.history).iter().map(|e| e.raw_take).collect();
+        assert_eq!(marked, [false, true]);
 
         // Revoking spoken_clipboard_splice mid-recording prevents reading the clipboard at completion.
         fs::write(&clipboard, "secret-token").unwrap();

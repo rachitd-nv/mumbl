@@ -1,0 +1,417 @@
+//! A global shortcut such as `Ctrl+Super`, `Shift+F9` or `Mouse 4`, saved as that text.
+
+use serde::{Deserialize, Serialize};
+use std::{fmt, str::FromStr};
+
+pub const CTRL: u8 = 1;
+pub const ALT: u8 = 2;
+pub const SHIFT: u8 = 4;
+pub const SUPER: u8 = 8;
+const MODIFIERS: [(u8, &str); 4] = [
+    (CTRL, "Ctrl"),
+    (ALT, "Alt"),
+    (SHIFT, "Shift"),
+    (SUPER, "Super"),
+];
+
+const ESCAPE: u16 = 1;
+/// The thumb buttons most systems call 4 and 5; X11 numbers them 8 and 9.
+pub const MOUSE_4: u16 = 0x113;
+pub const MOUSE_5: u16 = 0x114;
+
+/// Evdev code, name, and whether the key works without Ctrl, Alt or Super.
+/// Keys that type or move the cursor don't: every use would start a take.
+/// shortcut: letters are key positions on a US layout, so AZERTY's A key is
+/// named Q; map them through the active layout when users report it.
+const KEYS: &[(u16, &str, bool)] = &[
+    (ESCAPE, "Escape", true),
+    (2, "1", false),
+    (3, "2", false),
+    (4, "3", false),
+    (5, "4", false),
+    (6, "5", false),
+    (7, "6", false),
+    (8, "7", false),
+    (9, "8", false),
+    (10, "9", false),
+    (11, "0", false),
+    (12, "Minus", false),
+    (13, "Equal", false),
+    (14, "Backspace", false),
+    (15, "Tab", false),
+    (16, "Q", false),
+    (17, "W", false),
+    (18, "E", false),
+    (19, "R", false),
+    (20, "T", false),
+    (21, "Y", false),
+    (22, "U", false),
+    (23, "I", false),
+    (24, "O", false),
+    (25, "P", false),
+    (26, "[", false),
+    (27, "]", false),
+    (28, "Enter", false),
+    (30, "A", false),
+    (31, "S", false),
+    (32, "D", false),
+    (33, "F", false),
+    (34, "G", false),
+    (35, "H", false),
+    (36, "J", false),
+    (37, "K", false),
+    (38, "L", false),
+    (39, ";", false),
+    (40, "'", false),
+    (41, "`", false),
+    (43, "\\", false),
+    (44, "Z", false),
+    (45, "X", false),
+    (46, "C", false),
+    (47, "V", false),
+    (48, "B", false),
+    (49, "N", false),
+    (50, "M", false),
+    (51, "Comma", false),
+    (52, "Period", false),
+    (53, "/", false),
+    (57, "Space", false),
+    (59, "F1", true),
+    (60, "F2", true),
+    (61, "F3", true),
+    (62, "F4", true),
+    (63, "F5", true),
+    (64, "F6", true),
+    (65, "F7", true),
+    (66, "F8", true),
+    (67, "F9", true),
+    (68, "F10", true),
+    (70, "Scroll Lock", true),
+    (87, "F11", true),
+    (88, "F12", true),
+    (99, "Print Screen", true),
+    (102, "Home", false),
+    (103, "Up", false),
+    (104, "Page Up", false),
+    (105, "Left", false),
+    (106, "Right", false),
+    (107, "End", false),
+    (108, "Down", false),
+    (109, "Page Down", false),
+    (110, "Insert", true),
+    (111, "Delete", false),
+    (119, "Pause", true),
+    (127, "Menu", true),
+    (183, "F13", true),
+    (184, "F14", true),
+    (185, "F15", true),
+    (186, "F16", true),
+    (187, "F17", true),
+    (188, "F18", true),
+    (189, "F19", true),
+    (190, "F20", true),
+    (191, "F21", true),
+    (192, "F22", true),
+    (193, "F23", true),
+    (194, "F24", true),
+    (MOUSE_4, "Mouse 4", true),
+    (MOUSE_5, "Mouse 5", true),
+];
+
+/// Two or more modifiers, or one key or mouse button with any modifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Hotkey {
+    modifiers: u8,
+    key: Option<u16>,
+}
+
+/// The hold-to-talk chord Mumbl has always used.
+impl Default for Hotkey {
+    fn default() -> Self {
+        Self {
+            modifiers: CTRL | SUPER,
+            key: None,
+        }
+    }
+}
+
+impl Hotkey {
+    pub const ESCAPE: Self = Self {
+        modifiers: 0,
+        key: Some(ESCAPE),
+    };
+
+    /// `key` is an evdev code; `modifiers` combines [`CTRL`], [`ALT`], [`SHIFT`] and [`SUPER`].
+    pub fn new(modifiers: u8, key: Option<u16>) -> Result<Self, String> {
+        let hotkey = Self { modifiers, key };
+        match key {
+            None if modifiers.count_ones() < 2 => {
+                Err("Add another key: one modifier alone is part of other shortcuts.".into())
+            }
+            None => Ok(hotkey),
+            Some(code) => match KEYS.iter().find(|(known, ..)| *known == code) {
+                None => Err("Mumbl can't use that key in a shortcut.".into()),
+                Some((_, name, false)) if modifiers & !SHIFT == 0 => Err(format!(
+                    "Add Ctrl, Alt or Super: {name} is used for typing."
+                )),
+                Some(_) => Ok(hotkey),
+            },
+        }
+    }
+
+    pub fn modifiers(self) -> u8 {
+        self.modifiers
+    }
+
+    pub fn key(self) -> Option<u16> {
+        self.key
+    }
+
+    pub fn is_mouse(self) -> bool {
+        matches!(self.key, Some(MOUSE_4 | MOUSE_5))
+    }
+
+    /// The names of its keys, in the order people write them.
+    pub fn parts(self) -> impl Iterator<Item = &'static str> {
+        let key = KEYS.iter().find(move |(code, ..)| Some(*code) == self.key);
+        MODIFIERS
+            .into_iter()
+            .filter(move |(bit, _)| self.modifiers & bit != 0)
+            .map(|(_, name)| name)
+            .chain(key.map(|(_, name, _)| *name))
+    }
+
+    /// For display, such as `Ctrl + Super`.
+    pub fn label(self) -> String {
+        self.parts().collect::<Vec<_>>().join(" + ")
+    }
+
+    /// Whether pressing `other` also presses this one on the way. A key with
+    /// `exact` modifiers doesn't fire while others are held.
+    fn fires_within(self, exact: bool, other: Self) -> bool {
+        self == other
+            || ((self.key.is_none() || (!exact && self.key == other.key))
+                && self.modifiers & other.modifiers == self.modifiers)
+    }
+}
+
+impl fmt::Display for Hotkey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.parts().collect::<Vec<_>>().join("+"))
+    }
+}
+
+/// Reads names in any order and case, with or without spaces.
+impl FromStr for Hotkey {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let plain = |name: &str| name.replace(' ', "").to_lowercase();
+        let (mut modifiers, mut key) = (0, None);
+        for part in text.split('+').map(plain) {
+            if let Some((bit, _)) = MODIFIERS.iter().find(|(_, name)| plain(name) == part) {
+                modifiers |= bit;
+                continue;
+            }
+            let part = match part.as_str() {
+                // X11's numbers for the same buttons.
+                "mouse8" => "mouse4",
+                "mouse9" => "mouse5",
+                "esc" => "escape",
+                other => other,
+            };
+            let (code, ..) = KEYS
+                .iter()
+                .find(|(_, name, _)| plain(name) == part)
+                .ok_or_else(|| {
+                    format!("Unknown key in {text:?}. Write it like Ctrl+Super, Ctrl+Alt+D, F9 or Mouse 4.")
+                })?;
+            if key.replace(*code).is_some() {
+                return Err(format!("{text} has two keys. Use modifiers and one key."));
+            }
+        }
+        Self::new(modifiers, key)
+    }
+}
+
+impl TryFrom<String> for Hotkey {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        text.parse()
+    }
+}
+
+impl From<Hotkey> for String {
+    fn from(hotkey: Hotkey) -> Self {
+        hotkey.to_string()
+    }
+}
+
+/// The keys `mumblctl bind-gnome` gives Mumbl's other commands.
+const GNOME: [(&str, u8, u16); 4] = [
+    ("start or stop dictation in GNOME", SUPER, 20),
+    ("transform selection", SUPER, 19),
+    ("transform field", SHIFT | SUPER, 19),
+    ("paste last dictation", CTRL | ALT, 47),
+];
+
+impl crate::UserConfig {
+    /// Refuses shortcuts that would set each other off. `gnome` also checks
+    /// the ones `mumblctl bind-gnome` adds.
+    pub fn check_hotkeys(&self, gnome: bool) -> Result<(), String> {
+        // Cancel works with the dictation keys still held, so not exactly.
+        let mut all = vec![
+            ("dictation", self.dictation_hotkey, true),
+            ("cancel", self.cancel_hotkey, false),
+        ];
+        all.extend(
+            self.raw_dictation_hotkey
+                .map(|h| ("raw dictation", h, true)),
+        );
+        if let Some((name, ..)) = all
+            .iter()
+            .find(|(_, hotkey, exact)| *exact && *hotkey == Hotkey::ESCAPE)
+        {
+            return Err(format!("Escape alone can't be the {name} shortcut."));
+        }
+        let ours = all.len();
+        if gnome {
+            all.extend(GNOME.map(|(name, modifiers, key)| {
+                let key = Some(key);
+                (name, Hotkey { modifiers, key }, true)
+            }));
+        }
+        for (i, &(name, a, a_exact)) in all.iter().enumerate().take(ours) {
+            for &(other, b, b_exact) in &all[i + 1..] {
+                if a.fires_within(a_exact, b) || b.fires_within(b_exact, a) {
+                    return Err(format!(
+                        "{} ({name}) overlaps {} ({other}).",
+                        a.label(),
+                        b.label()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::UserConfig;
+
+    fn hotkey(text: &str) -> Hotkey {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn hotkeys_round_trip_as_text() {
+        assert_eq!(Hotkey::default().to_string(), "Ctrl+Super");
+        assert_eq!(Hotkey::default().label(), "Ctrl + Super");
+        assert_eq!(hotkey("super + CTRL"), Hotkey::default());
+        assert_eq!(hotkey("esc"), Hotkey::ESCAPE);
+        assert_eq!(hotkey("mouse8"), hotkey("Mouse 4"));
+        assert_eq!(hotkey("Mouse9").key(), Some(MOUSE_5));
+        for (code, name, _) in KEYS {
+            let hotkey = Hotkey::new(CTRL | SHIFT, Some(*code)).unwrap();
+            assert_eq!(hotkey.to_string(), format!("Ctrl+Shift+{name}"));
+            assert_eq!(hotkey.to_string().parse(), Ok(hotkey));
+        }
+    }
+
+    #[test]
+    fn hotkeys_that_ordinary_typing_or_clicking_would_press_are_refused() {
+        for alone in [
+            "F9",
+            "Shift+F9",
+            "Pause",
+            "Mouse 4",
+            "Ctrl+Alt+D",
+            "Alt+Shift",
+        ] {
+            assert!(alone.parse::<Hotkey>().is_ok(), "{alone}");
+        }
+        for text in [
+            "",
+            "Ctrl",
+            "D",
+            "Shift+D",
+            "Space",
+            "Left",
+            "Mouse 1",
+            "Mouse 2",
+            "Ctrl+D+F",
+            "Ctrl+Nope",
+        ] {
+            assert!(text.parse::<Hotkey>().is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn old_configs_get_the_default_shortcuts_and_new_ones_round_trip() {
+        let old: UserConfig =
+            serde_json::from_str(r#"{"model":"tiny.en","tap_to_toggle":true}"#).unwrap();
+        assert_eq!(old.dictation_hotkey.to_string(), "Ctrl+Super");
+        assert_eq!(old.cancel_hotkey, Hotkey::ESCAPE);
+        assert_eq!(old.raw_dictation_hotkey, None);
+        assert_eq!(old.shortcut_mode(), crate::ShortcutMode::Tap);
+        let new = old.with_setting("dictation_hotkey", "mouse 4").unwrap();
+        let new = new
+            .with_setting("raw_dictation_hotkey", "Shift+F9")
+            .unwrap();
+        let saved = serde_json::to_value(&new).unwrap();
+        assert_eq!(saved["dictation_hotkey"], "Mouse 4");
+        let loaded: UserConfig = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded.dictation_hotkey, hotkey("Mouse 4"));
+        assert_eq!(loaded.raw_dictation_hotkey, Some(hotkey("Shift+F9")));
+        let cleared = loaded.with_setting("raw_dictation_hotkey", "null").unwrap();
+        assert_eq!(cleared.raw_dictation_hotkey, None);
+        let error = loaded.with_setting("dictation_hotkey", "D").unwrap_err();
+        assert!(error.contains("Add Ctrl, Alt or Super"), "{error}");
+    }
+
+    #[test]
+    fn overlapping_shortcuts_are_refused() {
+        let check = |dictation: &str, raw: &str, cancel: &str, gnome| {
+            UserConfig {
+                dictation_hotkey: hotkey(dictation),
+                raw_dictation_hotkey: (!raw.is_empty()).then(|| hotkey(raw)),
+                cancel_hotkey: hotkey(cancel),
+                ..Default::default()
+            }
+            .check_hotkeys(gnome)
+        };
+        for (dictation, raw, cancel) in [
+            ("Ctrl+Super", "", "Escape"),
+            ("F9", "Shift+F9", "Escape"),
+            ("Ctrl+Super", "Ctrl+Alt+D", "F8"),
+            // Extra modifiers keep F9 from firing.
+            ("F9", "", "Shift+F9"),
+        ] {
+            assert_eq!(check(dictation, raw, cancel, true), Ok(()));
+        }
+        for (dictation, raw, cancel) in [
+            ("F9", "F9", "Escape"),
+            // The two modifiers start a take before the third key arrives.
+            ("Ctrl+Super", "Ctrl+Super+D", "Escape"),
+            ("Ctrl+Super", "Ctrl+Shift+Super", "Escape"),
+            ("Ctrl+Super", "", "Ctrl+Super+X"),
+            // Cancel ignores extra modifiers, so it would eat this.
+            ("Ctrl+Escape", "", "Escape"),
+            ("Escape", "", "F8"),
+            ("F9", "Escape", "F8"),
+        ] {
+            assert!(
+                check(dictation, raw, cancel, false).is_err(),
+                "{dictation} {raw} {cancel}"
+            );
+        }
+        for dictation in ["Super+T", "Shift+Super", "Ctrl+Alt"] {
+            assert_eq!(check(dictation, "", "Escape", false), Ok(()));
+            assert!(check(dictation, "", "Escape", true).is_err());
+        }
+    }
+}

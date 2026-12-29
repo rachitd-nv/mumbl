@@ -380,6 +380,12 @@ fn set_setting(shared: &Arc<Shared>, key: &str, value: &str) -> Result<String> {
         key != "sound_effect_volume" || (0.0..=1.0).contains(&next.sound_effect_volume),
         "sound_effect_volume goes from 0 to 1."
     );
+    if matches!(
+        key,
+        "dictation_hotkey" | "raw_dictation_hotkey" | "cancel_hotkey"
+    ) {
+        crate::input::check_hotkeys(&next).map_err(anyhow::Error::msg)?;
+    }
     if key == "language"
         && let Some(code) = &next.language
     {
@@ -895,6 +901,11 @@ mod tests {
         assert!(set("shortcut_mode", "tap").ok);
         assert!(lock(&shared.config).tap_to_toggle);
 
+        assert!(set("dictation_hotkey", "ctrl+shift+d").ok);
+        assert!(set("raw_dictation_hotkey", "Shift+F9").ok);
+        let hotkey = lock(&shared.config).dictation_hotkey;
+        assert_eq!(hotkey.to_string(), "Ctrl+Shift+D");
+
         assert!(set("language", "de").ok);
         assert!(set("language", "null").ok);
         assert_eq!(lock(&shared.config).language, None);
@@ -911,6 +922,9 @@ mod tests {
             ("nope", "1", "Unknown setting"),
             ("indicator_position", "sideways", "Invalid value"),
             ("vocabulary", "[]", "several values"),
+            ("dictation_hotkey", "d", "Add Ctrl, Alt or Super"),
+            ("dictation_hotkey", "Shift+F9", "overlaps"),
+            ("cancel_hotkey", "Shift+F9", "overlaps"),
         ] {
             let refused = set(key, value);
             assert!(
