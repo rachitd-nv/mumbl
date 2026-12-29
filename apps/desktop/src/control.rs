@@ -922,7 +922,7 @@ mod tests {
             ("nope", "1", "Unknown setting"),
             ("indicator_position", "sideways", "Invalid value"),
             ("vocabulary", "[]", "several values"),
-            ("dictation_hotkey", "d", "Add Ctrl, Alt or Super"),
+            ("dictation_hotkey", "d", "needs Ctrl, Alt or Super"),
             ("dictation_hotkey", "Shift+F9", "used for"),
             ("cancel_hotkey", "Shift+F9", "used for"),
         ] {

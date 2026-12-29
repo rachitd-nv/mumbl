@@ -169,15 +169,13 @@ impl Hotkey {
     pub fn new(modifiers: u8, key: Option<u16>) -> Result<Self, String> {
         let hotkey = Self { modifiers, key };
         match key {
-            None if modifiers.count_ones() < 2 => {
-                Err("Add another key. One modifier alone is part of other shortcuts.".into())
-            }
+            None if modifiers.count_ones() < 2 => Err("Add a second key.".into()),
             None => Ok(hotkey),
             Some(code) => match KEYS.iter().find(|(known, ..)| *known == code) {
                 None => Err("Mumbl can't use that key in a shortcut.".into()),
-                Some((_, name, false)) if modifiers & !SHIFT == 0 => Err(format!(
-                    "Add Ctrl, Alt or Super. {name} alone is used for typing."
-                )),
+                Some((_, name, false)) if modifiers & !SHIFT == 0 => {
+                    Err(format!("{name} needs Ctrl, Alt or Super with it."))
+                }
                 Some(_) => Ok(hotkey),
             },
         }
@@ -271,7 +269,7 @@ impl From<Hotkey> for String {
 /// listeners see those too, so a take would start on its own.
 const PRESSED_BY_MUMBL: [(&str, u8, u16); 4] = [
     ("pasting", CTRL, 47),
-    ("pasting in terminals", CTRL | SHIFT, 47),
+    ("pasting", CTRL | SHIFT, 47),
     ("copying", CTRL, 46),
     ("selecting text", CTRL, 30),
 ];
@@ -281,7 +279,7 @@ const GNOME: [(&str, u8, u16); 4] = [
     ("starting and stopping in GNOME", SUPER, 20),
     ("transforming a selection", SUPER, 19),
     ("transforming a field", SHIFT | SUPER, 19),
-    ("pasting the last dictation", CTRL | ALT, 47),
+    ("pasting again", CTRL | ALT, 47),
 ];
 
 impl crate::UserConfig {
@@ -425,7 +423,7 @@ mod tests {
         let cleared = loaded.with_setting("raw_dictation_hotkey", "null").unwrap();
         assert_eq!(cleared.raw_dictation_hotkey, None);
         let error = loaded.with_setting("dictation_hotkey", "D").unwrap_err();
-        assert!(error.contains("Add Ctrl, Alt or Super"), "{error}");
+        assert!(error.contains("needs Ctrl, Alt or Super"), "{error}");
     }
 
     #[test]

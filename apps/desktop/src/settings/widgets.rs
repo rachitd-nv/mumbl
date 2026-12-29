@@ -117,17 +117,16 @@ pub(super) fn row<R>(
     control_width: f32,
     control: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
-    let description = (description, theme::MUTED, 0.);
+    let description = (description, theme::MUTED);
     row_with(ui, icon, title, description, control_width, control)
 }
 
-/// A [`row`] whose description has a colour and keeps at least a height, so
-/// it can change without moving what is below.
+/// A [`row`] whose description can stand out from the usual `MUTED`.
 pub(super) fn row_with<R>(
     ui: &mut egui::Ui,
     icon: Option<Icon>,
     title: &str,
-    (description, color, room): (&str, egui::Color32, f32),
+    (description, color): (&str, egui::Color32),
     control_width: f32,
     control: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
@@ -164,8 +163,7 @@ pub(super) fn row_with<R>(
             text_width,
         )
     });
-    let copy_height =
-        title_galley.size().y + detail.as_ref().map_or(0., |d| d.size().y.max(room) + 4.);
+    let copy_height = title_galley.size().y + detail.as_ref().map_or(0., |d| d.size().y + 4.);
     let height = (copy_height + 18.).max(if detail.is_some() { 60. } else { 44. });
     let label_pos = rect.left_top() + egui::vec2(0., (height - copy_height) / 2.);
     if let Some(icon) = icon {
@@ -267,98 +265,6 @@ pub(crate) fn key_cap(ui: &mut egui::Ui, text: &str) {
     ui.painter().galley(rect.min + padding, galley, theme::TEXT);
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum KeyLook {
-    Rest,
-    /// Held down right now.
-    Pressed,
-    /// Can't be used; a sentence nearby says why.
-    Problem,
-}
-
-/// A shortcut as key caps, `Ctrl` + `Super`. `size` is the text size.
-pub(super) struct KeyCaps {
-    caps: Vec<std::sync::Arc<egui::Galley>>,
-    plus: std::sync::Arc<egui::Galley>,
-    names: String,
-    size: f32,
-}
-
-impl KeyCaps {
-    pub(super) fn new(ui: &egui::Ui, names: &[&str], size: f32) -> Self {
-        let text = |text: &str| {
-            let font = egui::FontId::monospace(size);
-            ui.painter()
-                .layout_no_wrap(text.into(), font, egui::Color32::PLACEHOLDER)
-        };
-        Self {
-            caps: names.iter().map(|name| text(name)).collect(),
-            plus: text("+"),
-            names: names.join(" + "),
-            size,
-        }
-    }
-
-    fn padding(&self) -> egui::Vec2 {
-        self.size * egui::vec2(0.56, 0.24)
-    }
-
-    /// Smaller text when `names` would be wider than `width`.
-    pub(super) fn fit(ui: &egui::Ui, names: &[&str], size: f32, width: f32) -> Self {
-        let caps = Self::new(ui, names, size);
-        if caps.width() <= width {
-            return caps;
-        }
-        Self::new(ui, names, size * width / caps.width())
-    }
-
-    pub(super) fn width(&self) -> f32 {
-        let caps: f32 = self.caps.iter().map(|cap| cap.size().x).sum();
-        let gaps = self.caps.len().saturating_sub(1) as f32;
-        caps + self.caps.len() as f32 * 2. * self.padding().x
-            + gaps * (self.plus.size().x + self.size)
-    }
-
-    pub(super) fn show(self, ui: &mut egui::Ui, look: KeyLook) {
-        let padding = self.padding();
-        let height = self.plus.size().y + padding.y * 2.;
-        let size = egui::vec2(self.width(), height + 2.);
-        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
-        let (fill, stroke, text) = match look {
-            KeyLook::Rest => (theme::FIELD, theme::CARD_STROKE, theme::TEXT),
-            KeyLook::Pressed => (theme::ACCENT, theme::ACCENT_TEXT, theme::ACCENT_INK),
-            KeyLook::Problem => (theme::FIELD, theme::WARN, theme::TEXT),
-        };
-        // A key goes down as far as its edge is high.
-        let sink = if look == KeyLook::Pressed { 2. } else { 0. };
-        let mut x = rect.left();
-        for (i, cap) in self.caps.into_iter().enumerate() {
-            if i > 0 {
-                let at = egui::pos2(x + self.size / 2., rect.top() + padding.y);
-                x += self.plus.size().x + self.size;
-                ui.painter().galley(at, self.plus.clone(), theme::MUTED);
-            }
-            let size = egui::vec2(cap.size().x + padding.x * 2., height);
-            let key = egui::Rect::from_min_size(egui::pos2(x, rect.top() + sink), size);
-            let edge = key.translate(egui::vec2(0., 2. - sink));
-            ui.painter().rect_filled(edge, 6., stroke);
-            ui.painter().rect(
-                key,
-                6.,
-                fill,
-                egui::Stroke::new(1., stroke),
-                egui::StrokeKind::Inside,
-            );
-            ui.painter().galley(key.min + padding, cap, text);
-            x += size.x;
-        }
-        let names = self.names;
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), &names)
-        });
-    }
-}
-
 /// A command badge whose text can be selected and copied.
 pub(crate) fn command_cap(ui: &mut egui::Ui, text: &str) {
     egui::Frame::new()
@@ -433,13 +339,17 @@ pub(crate) fn segmented<T: PartialEq + Copy, const N: usize>(
 /// egui's own focus styling.
 pub(crate) fn focus_ring(ui: &egui::Ui, response: &egui::Response, radius: u8) {
     if response.has_focus() {
-        ui.painter().rect_stroke(
-            response.rect,
-            egui::CornerRadius::same(radius),
-            egui::Stroke::new(1.5, theme::ACCENT_TEXT),
-            egui::StrokeKind::Inside,
-        );
+        ring(ui, response.rect, radius);
     }
+}
+
+fn ring(ui: &egui::Ui, rect: egui::Rect, radius: u8) {
+    ui.painter().rect_stroke(
+        rect,
+        egui::CornerRadius::same(radius),
+        egui::Stroke::new(1.5, theme::ACCENT_TEXT),
+        egui::StrokeKind::Inside,
+    );
 }
 
 /// An animated on/off switch. Returns true when toggled this frame.
@@ -521,6 +431,18 @@ pub(crate) fn value_button(
     text: &str,
     icon: Icon,
 ) -> egui::Response {
+    live_value_button(ui, label, (text, theme::TEXT), icon, false)
+}
+
+/// A [`value_button`] whose value can be changing: `live` gives it the focus
+/// ring, and the text its own colour.
+pub(super) fn live_value_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    (text, color): (&str, egui::Color32),
+    icon: Icon,
+    live: bool,
+) -> egui::Response {
     // The keyboard is wider than the arrows.
     let wide = if matches!(icon, Icon::Keyboard) {
         5.
@@ -531,7 +453,7 @@ pub(crate) fn value_button(
     let galley = ui.painter().layout(
         text.into(),
         font,
-        theme::TEXT,
+        color,
         (ui.available_width() - 24. - wide).max(20.),
     );
     let size = egui::vec2(
@@ -544,13 +466,14 @@ pub(crate) fn value_button(
         ui.make_persistent_id(("value", label)),
         egui::Sense::click(),
     );
+    let frame = rect.expand2(egui::vec2(if live { 5. } else { 0. }, 0.));
     if response.hovered() {
-        ui.painter().rect_filled(rect, 5., theme::FIELD_HOVER);
+        ui.painter().rect_filled(frame, 5., theme::FIELD_HOVER);
     }
     ui.painter().galley(
         rect.left_center() + egui::vec2(4., -galley.size().y * 0.5),
         galley,
-        theme::TEXT,
+        color,
     );
     icons::draw(
         ui.painter(),
@@ -565,7 +488,11 @@ pub(crate) fn value_button(
             format!("{label}, {text}"),
         )
     });
-    focus_ring(ui, &response, 5);
+    if live {
+        ring(ui, frame, 5);
+    } else {
+        focus_ring(ui, &response, 5);
+    }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 

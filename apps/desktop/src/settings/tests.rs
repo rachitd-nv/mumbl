@@ -448,7 +448,10 @@ fn render_settings() {
         drop(config);
         capture(&mut app, "Shortcuts", [780, 800], SessionPhase::Idle);
         capture(&mut app, "Shortcuts", MIN, SessionPhase::Idle);
-        lock(&app.shared.config).cancel_hotkey = mumbl_core::Hotkey::ESCAPE;
+        let mut config = lock(&app.shared.config);
+        config.dictation_hotkey = mumbl_core::Hotkey::default();
+        config.cancel_hotkey = mumbl_core::Hotkey::ESCAPE;
+        drop(config);
         use mumbl_core::hotkey::{ALT, CTRL, SHIFT, SUPER};
         for (name, modifiers, key, done) in [
             ("Shortcut waiting", 0, None, false),
@@ -470,6 +473,7 @@ fn render_settings() {
             }
         }
         *lock(&app.shared.hotkey_capture) = None;
+        lock(&app.shared.config).dictation_hotkey = "Mouse 4".parse().unwrap();
         app.settings_cache.hotkey_saved = Some((HotkeySlot::Dictation, Instant::now()));
         capture(&mut app, "Shortcut saved", DEFAULT, SessionPhase::Idle);
     }
@@ -2041,7 +2045,7 @@ fn a_recorded_shortcut_replaces_the_old_one_and_escape_or_a_clash_keeps_it() {
         let out = settled(app, &ctx);
         let row = label(&out, title).center().y;
         let (_, button) = labels(&out)
-            .filter(|(s, _)| ["Change", "Set"].contains(s))
+            .filter(|(s, _)| ["Ctrl + Super", "Not set", "F9"].contains(s))
             .min_by_key(|(_, rect)| (rect.center().y - row).abs() as i32)
             .unwrap();
         let out = click(app, button.center());
@@ -2068,10 +2072,10 @@ fn a_recorded_shortcut_replaces_the_old_one_and_escape_or_a_clash_keeps_it() {
 
     // Each key shows as it goes down, and letting go saves them.
     let (held, out) = record(&mut app, "Hold to dictate", CTRL | SHIFT, &[32]);
-    label(&held, "D");
+    label(&held, "Ctrl + Shift + D");
     label(&held, "Let go to save.");
-    label(&out, "Saved");
-    assert!(missing(&out, "Cancel"));
+    label(&out, "Saved.");
+    label(&out, "Ctrl + Shift + D");
     assert_eq!(saved().dictation_hotkey.to_string(), "Ctrl+Shift+D");
     let (_, out) = record(&mut app, "Raw dictation", 0, &[67]);
     label(&out, "F9");
@@ -2081,7 +2085,7 @@ fn a_recorded_shortcut_replaces_the_old_one_and_escape_or_a_clash_keeps_it() {
 
     // Escape keeps it.
     let (_, out) = record(&mut app, "Raw dictation", 0, &[1]);
-    assert!(missing(&out, "Cancel"));
+    label(&out, "F9");
     // Clashes and typing keys say why and wait for other keys.
     for (modifiers, keys, why) in [
         (
@@ -2090,17 +2094,9 @@ fn a_recorded_shortcut_replaces_the_old_one_and_escape_or_a_clash_keeps_it() {
             "Part of Ctrl + Shift + D, used for dictation.",
         ),
         (CTRL, &[47], "Already used for pasting."),
-        (
-            0,
-            &[32],
-            "Add Ctrl, Alt or Super. D alone is used for typing.",
-        ),
+        (0, &[32], "D needs Ctrl, Alt or Super with it."),
         (0, &[240], "Mumbl can't use that key in a shortcut."),
-        (
-            CTRL,
-            &[],
-            "Add another key. One modifier alone is part of other shortcuts.",
-        ),
+        (CTRL, &[], "Add a second key."),
     ] {
         let (held, out) = record(&mut app, "Raw dictation", modifiers, keys);
         // Modifiers may be the start of a longer shortcut.
@@ -2109,11 +2105,12 @@ fn a_recorded_shortcut_replaces_the_old_one_and_escape_or_a_clash_keeps_it() {
         let next = |out| label(out, "Cancel recording");
         assert_eq!(next(&held), next(&out));
         label(&out, why);
-        // Clicking Cancel, or anywhere else, keeps the old one.
-        let button = label(&out, "Cancel").center();
+        // Clicking the value, or anywhere else, keeps the old one.
+        let shown = mumbl_core::hotkey::names(modifiers, keys.first().copied());
+        let value = label(&out, &shown.collect::<Vec<_>>().join(" + ")).center();
         let elsewhere = label(&out, "Microphone").center();
-        let out = click(&mut app, if keys.is_empty() { elsewhere } else { button });
-        assert!(missing(&out, "Cancel"));
+        let out = click(&mut app, if keys.is_empty() { elsewhere } else { value });
+        label(&out, "F9");
     }
     assert_eq!(saved().raw_dictation_hotkey.unwrap().to_string(), "F9");
 
