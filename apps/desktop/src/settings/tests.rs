@@ -1309,42 +1309,130 @@ fn a_page_scrolled_to_its_end_stays_put_when_a_message_goes() {
             let mut app = fixture(page, "Studio");
             app.shared.notify("File path copied.");
             let (ctx, _) = frame(&mut app, size, SessionPhase::Idle);
-            let row_at = |app: &mut MumblApp, scroll: f32| {
-                let wheel = egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    phase: egui::TouchPhase::Move,
-                    delta: egui::vec2(0., scroll),
-                    modifiers: egui::Modifiers::NONE,
-                };
-                let pointer = egui::Event::PointerMoved(egui::pos2(400., 200.));
-                let mut events = vec![pointer, wheel];
-                let mut tops = vec![];
-                for _ in 0..12 {
-                    let out = draw(
-                        app,
-                        &ctx,
-                        size,
-                        SessionPhase::Idle,
-                        std::mem::take(&mut events),
-                    );
-                    tops.push(labels(&out).find(|(s, _)| *s == row).map(|(_, r)| r.top()));
-                }
-                tops
-            };
-            let end = *row_at(&mut app, -9000.).last().unwrap();
+            let end = *row_after(&mut app, &ctx, size, row, -9000.).last().unwrap();
             assert!(end.is_some());
             *lock(&app.shared.notice) = None;
-            let after = row_at(&mut app, 0.);
+            let after = row_after(&mut app, &ctx, size, row, 0.);
             assert!(
                 after.iter().all(|top| *top == end),
                 "{page:?} {end:?} {after:?}"
             );
             // The blank space goes once scrolled past, back to the normal end.
-            row_at(&mut app, 300.);
-            let normal = *row_at(&mut app, -9000.).last().unwrap();
+            row_after(&mut app, &ctx, size, row, 300.);
+            let normal = *row_after(&mut app, &ctx, size, row, -9000.).last().unwrap();
             assert!(normal > end, "{page:?} {end:?} {normal:?}");
         }
     }
+}
+
+/// Draws a page scrolled by `wheel` and returns where `row` settles, if shown.
+fn row_after(
+    app: &mut MumblApp,
+    ctx: &egui::Context,
+    size: [u32; 2],
+    row: &str,
+    wheel: f32,
+) -> Vec<Option<f32>> {
+    let mut events = vec![
+        egui::Event::PointerMoved(egui::pos2(400., 200.)),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            phase: egui::TouchPhase::Move,
+            delta: egui::vec2(0., wheel),
+            modifiers: egui::Modifiers::NONE,
+        },
+    ];
+    let mut tops = vec![];
+    for _ in 0..12 {
+        let mut out = draw(
+            app,
+            ctx,
+            size,
+            SessionPhase::Idle,
+            std::mem::take(&mut events),
+        );
+        out.textures_delta.clear();
+        tops.push(labels(&out).find(|(s, _)| *s == row).map(|(_, r)| r.top()));
+    }
+    tops
+}
+
+#[test]
+fn space_left_by_a_message_belongs_to_its_page_and_window() {
+    let row = "No saved audio snippet yet.";
+    let error = "Model download failed. ".repeat(50);
+    let scrolled = || {
+        let mut app = fixture(SettingsPage::Audio, "Studio");
+        app.shared.set_error(&error);
+        let (ctx, _) = frame(&mut app, MIN, SessionPhase::Idle);
+        let top = *row_after(&mut app, &ctx, MIN, row, -9000.).last().unwrap();
+        assert!(top.is_some());
+        (app, ctx, top)
+    };
+    // A taller window keeps the last row in view.
+    let (mut app, ctx, _) = scrolled();
+    let tops = row_after(&mut app, &ctx, [620, 720], row, 0.);
+    assert!(
+        tops.iter().all(|top| *top == tops[0] && top.is_some()),
+        "{tops:?}"
+    );
+    // Leaving the page and coming back doesn't move it.
+    let (mut app, ctx, top) = scrolled();
+    *lock(&app.shared.error) = None;
+    row_after(&mut app, &ctx, MIN, row, 0.);
+    app.navigate(SettingsPage::Dictation);
+    row_after(&mut app, &ctx, MIN, row, 0.);
+    app.navigate(SettingsPage::Audio);
+    let tops = row_after(&mut app, &ctx, MIN, row, 0.);
+    assert!(tops.iter().all(|t| *t == top), "{top:?} {tops:?}");
+    // Neither does the model comparison, which hides the message for a while.
+    let mut app = fixture(SettingsPage::Dictation, "Studio");
+    app.shared.set_error(&error);
+    let (ctx, _) = frame(&mut app, DEFAULT, SessionPhase::Idle);
+    let top = *row_after(&mut app, &ctx, DEFAULT, "Not set", -9000.)
+        .last()
+        .unwrap();
+    assert!(top.is_some());
+    app.navigate(SettingsPage::AllModels);
+    row_after(&mut app, &ctx, DEFAULT, "Not set", 0.);
+    app.navigate(SettingsPage::Dictation);
+    let tops = row_after(&mut app, &ctx, DEFAULT, "Not set", 0.);
+    assert!(tops.iter().all(|t| *t == top), "{top:?} {tops:?}");
+    // A page that empties shows its first row again.
+    let first = "Keep transcripts after quitting";
+    let mut app = fixture(SettingsPage::History, "Studio");
+    let (_, out) = frame(&mut app, MIN, SessionPhase::Idle);
+    let top = label(&out, first).top();
+    populate(&app, 5);
+    app.shared.set_error(&error);
+    let (ctx, _) = frame(&mut app, MIN, SessionPhase::Idle);
+    row_after(&mut app, &ctx, MIN, row, -9000.);
+    *lock(&app.shared.error) = None;
+    row_after(&mut app, &ctx, MIN, row, 0.);
+    lock(&app.shared.history).clear();
+    let tops = row_after(&mut app, &ctx, MIN, first, 0.);
+    assert_eq!(*tops.last().unwrap(), Some(top), "{tops:?}");
+}
+
+#[test]
+fn page_keys_scroll_a_long_message_and_not_the_page() {
+    let mut app = fixture(SettingsPage::Audio, "Studio");
+    let files: Vec<_> = (1..=30).map(|i| format!("Wrote {i}.txt")).collect();
+    let files = files.join("\n");
+    lock(&app.settings_cache.dropped).message = files.clone();
+    let (ctx, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
+    let control = "Avoid Bluetooth microphones";
+    let (start, at) = (label(&out, &files), label(&out, control));
+    assert!(start.bottom() > DEFAULT[1] as f32);
+    for _ in 0..3 {
+        key(&mut app, &ctx, egui::Key::PageDown);
+    }
+    let mut out = input(&mut app, &ctx, vec![]);
+    for _ in 0..12 {
+        out = input(&mut app, &ctx, vec![]);
+    }
+    assert!(label(&out, &files).bottom() < DEFAULT[1] as f32 - 8.);
+    assert_eq!(label(&out, control), at);
 }
 
 #[test]

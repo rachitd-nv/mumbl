@@ -187,20 +187,18 @@ impl MumblApp {
         body.min.y = y + 1.;
         // Messages dock under the page and shorten its scroll area, so they never
         // move its controls. Drawn even when empty to keep the page's IDs stable.
-        // `hold` is blank space after the page: when a message goes from a page
-        // scrolled to its end, it stands in for the strip so nothing moves down.
-        let dock = egui::Id::new("settings-messages-dock");
-        let (height, mut hold) = ctx.data(|d| d.get_temp(dock)).unwrap_or((0f32, 0f32));
+        let height_id = egui::Id::new("settings-messages-height");
+        let height = ctx.data(|d| d.get_temp(height_id)).unwrap_or(0f32);
         let limit = body.height() / 2.;
-        body.max.y -= height;
-        let area = Rect::from_min_size(body.left_bottom(), vec2(body.width(), limit));
+        let top = body.left_bottom() - vec2(0., height);
+        let area = Rect::from_min_size(top, vec2(body.width(), limit));
         let mut messages = child(ui, area);
         let message_focused =
             !comparing && self.messages_ui(&mut messages, phase, page, limit, reveal_error);
         let measured = messages.min_rect().height();
+        body.max.y -= measured;
         if measured != height {
-            hold += (height - measured).max(0.);
-            ctx.data_mut(|d| d.insert_temp(dock, (measured, hold)));
+            ctx.data_mut(|d| d.insert_temp(height_id, measured));
             ctx.request_discard("Measure the Settings messages before painting");
         }
         let mut body_ui = child(ui, body);
@@ -230,13 +228,20 @@ impl MumblApp {
                     ui.add_space(20.);
                 });
                 ui.advance_cursor_after_rect(content.min_rect());
-                if hold > 0. && measured == height {
-                    // Only what is still in view; scrolling up uses it up.
-                    hold = hold
-                        .min(viewport.max.y - content.min_rect().height())
-                        .max(0.);
-                    ctx.data_mut(|d| d.insert_temp(dock, (height, hold)));
-                }
+                // When a message goes from a page scrolled to its end, blank space
+                // stands in for the strip until scrolled past, so nothing moves down.
+                // A page that itself got shorter moves anyway, so it lets go.
+                let hold_id = egui::Id::new(("settings-messages-hold", page));
+                let used = content.min_rect().height();
+                let (hold, last) = ctx.data(|d| d.get_temp(hold_id)).unwrap_or((0f32, used));
+                let hold = if used < last {
+                    0.
+                } else {
+                    (hold + (height - measured).max(0.))
+                        .min(viewport.max.y - used)
+                        .max(0.)
+                };
+                ctx.data_mut(|d| d.insert_temp(hold_id, (hold, used)));
                 ui.add_space(hold);
                 // A focused Dismiss sits over the page's hidden rows; don't scroll to it.
                 if !navigating && !message_focused {
@@ -448,6 +453,11 @@ impl MumblApp {
                 let area = column(ui);
                 let content = &mut child(ui, area);
                 content.set_width(area.width());
+                // Nothing else in Settings uses these keys; they do nothing if it all fits.
+                let pages = content.input(|i| {
+                    i.num_presses(Key::PageUp) as f32 - i.num_presses(Key::PageDown) as f32
+                });
+                content.scroll_with_delta(vec2(0., pages * limit * 0.8));
                 content.add_space(12.);
                 let focused = self.alert_ui(content, reveal_error);
                 let accent = |text: &str| RichText::new(text).size(13.).color(theme::ACCENT_TEXT);
