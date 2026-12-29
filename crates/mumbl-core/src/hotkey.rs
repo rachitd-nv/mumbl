@@ -223,6 +223,9 @@ impl FromStr for Hotkey {
     type Err = String;
 
     fn from_str(text: &str) -> Result<Self, String> {
+        if text.trim().is_empty() {
+            return Err("Name the keys, like Ctrl+Super, Ctrl+Alt+J, F9 or Mouse 4.".into());
+        }
         let plain = |name: &str| name.replace(' ', "").to_lowercase();
         let (mut modifiers, mut key) = (0, None);
         for part in text.split('+').map(plain) {
@@ -274,12 +277,17 @@ const PRESSED_BY_MUMBL: [(&str, u8, u16); 4] = [
     ("selecting text", CTRL, 30),
 ];
 
-/// The keys `mumblctl bind-gnome` gives Mumbl's other commands.
-const GNOME: [(&str, u8, u16); 4] = [
-    ("starting and stopping in GNOME", SUPER, 20),
-    ("transforming a selection", SUPER, 19),
-    ("transforming a field", SHIFT | SUPER, 19),
-    ("pasting again", CTRL | ALT, 47),
+/// The keys `mumblctl bind-gnome` gives Mumbl's other commands, as GNOME
+/// writes them, and what they are for.
+pub const GNOME_TOGGLE: &str = "<Super>t";
+pub const GNOME_TRANSFORM: &str = "<Super>r";
+pub const GNOME_TRANSFORM_FIELD: &str = "<Shift><Super>r";
+pub const GNOME_PASTE_LAST: &str = "<Ctrl><Alt>v";
+const GNOME: [(&str, &str); 4] = [
+    ("toggling dictation", GNOME_TOGGLE),
+    ("transforming a selection", GNOME_TRANSFORM),
+    ("transforming a field", GNOME_TRANSFORM_FIELD),
+    ("pasting again", GNOME_PASTE_LAST),
 ];
 
 /// Shortcuts most Linux desktops use themselves, and what for. Taking one would
@@ -449,8 +457,8 @@ impl Hotkey {
 impl crate::UserConfig {
     /// Refuses a shortcut that differs from `previous` and would set off
     /// another, or be set off by it. Older clashes stay, so they can be fixed
-    /// one at a time. So do ones the desktop or apps use. `gnome` also checks GNOME's own and those `mumblctl
-    /// bind-gnome` adds.
+    /// one at a time. So do ones the desktop or apps use. `gnome` also checks
+    /// GNOME's own and those `mumblctl bind-gnome` adds.
     pub fn check_hotkeys(&self, previous: &Self, gnome: bool) -> Result<(), String> {
         let raw = self.raw_dictation_hotkey;
         // What it is for, shortcut, whether extra modifiers stop it, whether it is new.
@@ -483,15 +491,15 @@ impl crate::UserConfig {
             }
         }
         let ours = all.len();
-        all.extend(
-            PRESSED_BY_MUMBL
-                .iter()
-                .chain(GNOME.iter().filter(|_| gnome))
-                .map(|&(name, modifiers, key)| {
-                    let key = Some(key);
-                    (name, Hotkey { modifiers, key }, true, false)
-                }),
-        );
+        all.extend(PRESSED_BY_MUMBL.iter().map(|&(name, modifiers, key)| {
+            let key = Some(key);
+            (name, Hotkey { modifiers, key }, true, false)
+        }));
+        let added = GNOME.iter().filter(|_| gnome);
+        all.extend(added.filter_map(|&(name, keys)| {
+            let hotkey = keys.replace('<', "").replace('>', "+").parse().ok()?;
+            Some((name, hotkey, true, false))
+        }));
         for (i, &(name, a, a_exact, a_new)) in all.iter().enumerate().take(ours) {
             for &(other, b, b_exact, b_new) in &all[i + 1..] {
                 if (a_new || b_new) && (a.fires_within(a_exact, b) || b.fires_within(b_exact, a)) {
@@ -592,6 +600,10 @@ mod tests {
         assert_eq!(loaded.raw_dictation_hotkey, Some(hotkey("Shift+F9")));
         let cleared = loaded.with_setting("raw_dictation_hotkey", "null").unwrap();
         assert_eq!(cleared.raw_dictation_hotkey, None);
+        let error = loaded.with_setting("dictation_hotkey", "1").unwrap_err();
+        assert!(error.contains("needs Super"), "{error}");
+        let error = loaded.with_setting("dictation_hotkey", "").unwrap_err();
+        assert!(error.contains("Name the keys"), "{error}");
         let error = loaded.with_setting("dictation_hotkey", "D").unwrap_err();
         assert!(error.contains("needs Super or Ctrl + Alt"), "{error}");
     }

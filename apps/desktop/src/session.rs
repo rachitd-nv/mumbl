@@ -885,7 +885,7 @@ impl Shared {
         if !is_current() {
             bail!("session was cancelled");
         }
-        if self.automatic_paste_allowed() {
+        if self.can_paste() {
             let target = lock(&self.focus_target).take();
             // The live setting: it may change while a take records.
             let restore = !lock(&self.config).keep_on_clipboard;
@@ -1176,6 +1176,12 @@ impl Shared {
         !self.config_load_failed
     }
 
+    /// Ask after [`Self::begin_delivery`]. Pasting around a shortcut that is
+    /// still held would press it again and start a take.
+    pub(crate) fn can_paste(&self) -> bool {
+        self.automatic_paste_allowed() && !self.shortcut_held.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn begin_delivery(&self) -> DeliveryGuard<'_> {
         // Pasting lifts held modifiers and presses them again, which would
         // start a new take with the shortcut that just ended this one.
@@ -1262,7 +1268,7 @@ impl Shared {
         if !idle() {
             bail!("Dictation started or History was cleared.");
         }
-        let outcome = if self.automatic_paste_allowed() {
+        let outcome = if self.can_paste() {
             let restore = !lock(&self.config).keep_on_clipboard;
             mumbl_platform::deliver_text_to_checked(&text, target.as_ref(), idle, restore)?
         } else {

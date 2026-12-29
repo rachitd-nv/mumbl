@@ -532,9 +532,15 @@ impl UserConfig {
             }
         };
         let text = serde_json::Value::String(value.to_owned());
-        let changed = match serde_json::from_str(value) {
+        let changed = match serde_json::from_str::<serde_json::Value>(value) {
             // `123` or `true` for a text setting means that text.
-            Ok(json) => with(json).or_else(|error| with(text).map_err(|_| error)),
+            // A shortcut's own message says more than "expected a string".
+            Ok(json) => {
+                let shortcut = key.ends_with("_hotkey") && !json.is_string();
+                with(json).or_else(|error| {
+                    with(text).map_err(|unknown| if shortcut { unknown } else { error })
+                })
+            }
             Err(_) => with(text),
         };
         changed.map_err(|e| format!("Invalid value for {key}: {e}"))

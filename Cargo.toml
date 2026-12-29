@@ -27,7 +27,7 @@ tempfile = "3.23"
 sha2 = "0.10"
 hex = "0.4"
 libc = "0.2"
-x11rb = { version = "0.13", features = ["xinput", "shape"] }
+x11rb = { version = "0.13", features = ["xinput", "shape", "xkb"] }
 raw-window-handle = "0.6"
 
 [profile.release]

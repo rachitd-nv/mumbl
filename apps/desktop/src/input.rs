@@ -6,11 +6,12 @@ use anyhow::{Context, Result, bail};
 use eframe::egui;
 use mumbl_core::{Hotkey, SessionPhase, ShortcutMode, UserConfig, hotkey};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     sync::{Arc, atomic::Ordering},
     thread,
     time::{Duration, Instant},
 };
+use x11rb::protocol::xkb;
 
 #[cfg(target_os = "linux")]
 mod wayland;
@@ -197,24 +198,35 @@ fn is_gnome() -> bool {
 
 /// Refuses new shortcuts that overlap or that this session can't deliver.
 /// Ones already in `previous` stay, so one can be changed at a time.
-pub(crate) fn check_hotkeys(config: &UserConfig, previous: &UserConfig) -> Result<(), String> {
+pub(crate) fn check_hotkeys(
+    config: &UserConfig,
+    previous: &UserConfig,
+    x11: bool,
+) -> Result<(), String> {
     let slots = [HotkeySlot::Dictation, HotkeySlot::Raw, HotkeySlot::Cancel];
     let new_mouse = slots.iter().any(|slot| {
         let hotkey = slot.get(config);
         hotkey != slot.get(previous) && hotkey.is_some_and(Hotkey::is_mouse)
     });
-    if new_mouse && !is_x11() {
-        return Err("Mouse buttons work as shortcuts only in an X11 session.".into());
+    if new_mouse && !x11 {
+        return Err("Mouse buttons work only in an X11 session.".into());
     }
     config.check_hotkeys(previous, is_gnome())
 }
 
-/// Why `hotkey` can't work well here, for one that is already saved.
-pub(crate) fn check_saved(hotkey: Hotkey, x11: bool) -> Result<(), String> {
-    if hotkey.is_mouse() && !x11 {
-        return Err("Mouse buttons work only in an X11 session.".into());
+/// Whether `hotkey` could be chosen for `slot` now, even if it already is.
+pub(crate) fn check_hotkey(
+    config: &UserConfig,
+    slot: HotkeySlot,
+    hotkey: Hotkey,
+    x11: bool,
+) -> Result<(), String> {
+    let (mut next, mut previous) = (config.clone(), config.clone());
+    slot.set(&mut next, Some(hotkey));
+    if slot.get(config) == Some(hotkey) {
+        slot.set(&mut previous, None);
     }
-    hotkey.check_taken(is_gnome())
+    check_hotkeys(&next, &previous, x11)
 }
 
 /// Everything held down right now, in evdev codes on both X11 and Wayland.
@@ -233,13 +245,15 @@ impl Down {
     }
 
     /// Whether going from `before` to this pressed `hotkey`. With a key, that
-    /// key goes down last, so letting go of Shift in Shift+F9 is not F9.
-    fn presses(&self, before: &Self, hotkey: Hotkey, exact: bool) -> bool {
+    /// key goes down last, so letting go of Shift in Shift+F9 is not F9. No
+    /// other modifiers may be held then, except those in `extra`.
+    fn presses(&self, before: &Self, hotkey: Hotkey, extra: u8) -> bool {
         self.holds(hotkey)
             && match hotkey.key() {
                 None => !before.holds(hotkey),
                 Some(key) => {
-                    !before.keys.contains(&key) && (!exact || self.modifiers == hotkey.modifiers())
+                    !before.keys.contains(&key)
+                        && self.modifiers & !(hotkey.modifiers() | extra) == 0
                 }
             }
     }
@@ -284,6 +298,8 @@ pub(crate) struct HotkeyCapture {
     pub(crate) done: bool,
     /// Escape was pressed, which the page itself doesn't see.
     pub(crate) cancelled: bool,
+    /// Two keys were down together, which no shortcut has.
+    two_keys: bool,
     /// Another window has focus. Keys pressed there are not the shortcut.
     away: bool,
     /// Settings renews this while it shows the row, so a hidden window
@@ -299,6 +315,7 @@ impl HotkeyCapture {
             key: None,
             done: false,
             cancelled: false,
+            two_keys: false,
             away: false,
             seen: Instant::now(),
         }
@@ -312,31 +329,39 @@ impl HotkeyCapture {
         self.seen.elapsed() < Duration::from_secs(2)
     }
 
-    /// The desktop can take focus for a moment while Super is held, so keys
-    /// already down still count then.
-    fn live(&self) -> bool {
+    /// GNOME takes focus while Super is held, so a try that began here goes on.
+    pub(crate) fn live(&self) -> bool {
         self.fresh() && (!self.away || (self.started() && !self.done))
     }
 
     /// Call on every frame that shows the row.
     pub(crate) fn shown(&mut self, focused: bool) {
         self.away = !focused;
-        if focused {
-            if !self.fresh() && !self.done {
-                self.restart();
-            }
+        if focused && !self.fresh() && !self.done {
+            self.restart();
+        }
+        if focused || self.live() {
             self.seen = Instant::now();
         }
     }
 
+    /// The keys of the last try, if they make a shortcut.
+    pub(crate) fn hotkey(&self) -> Result<Hotkey, String> {
+        if self.two_keys {
+            return Err("Use one key, not two.".into());
+        }
+        Hotkey::new(self.modifiers, self.key)
+    }
+
     fn restart(&mut self) {
-        (self.modifiers, self.key, self.done) = (0, None, false);
+        (self.modifiers, self.key) = (0, None);
+        (self.done, self.two_keys) = (false, false);
     }
 
     fn update(&mut self, before: &Down, down: &Down) {
         let pressed = down.keys.difference(&before.keys).next().copied();
         let more_modifiers = down.modifiers & !before.modifiers != 0;
-        if self.away && pressed.is_some() {
+        if self.away && pressed.is_some() && !self.started() {
             self.restart();
             return;
         }
@@ -353,6 +378,9 @@ impl HotkeyCapture {
         let let_go = |key| !down.keys.contains(&key);
         if pressed.is_some() && self.key.is_none_or(let_go) {
             (self.modifiers, self.key) = (down.modifiers, pressed);
+            self.two_keys = down.keys.len() > 1;
+        } else if pressed.is_some() {
+            self.two_keys = true;
         } else if more_modifiers && self.key.is_none() {
             self.modifiers = down.modifiers;
         }
@@ -401,7 +429,9 @@ impl Shortcuts {
                 config.shortcut_mode(),
             )
         };
-        if self.down.presses(&before, cancel, false) {
+        // The dictation keys may still be held, but Alt+F4 is not F4.
+        let holding = self.held.map_or(0, Hotkey::modifiers);
+        if self.down.presses(&before, cancel, holding) {
             cancel_from_shortcut(&self.shared);
         }
         if let Some(hotkey) = self.held {
@@ -416,7 +446,7 @@ impl Shortcuts {
         let pressed = [(Some(dictation), false), (raw, true)]
             .into_iter()
             .filter_map(|(hotkey, raw)| Some((hotkey?, raw)))
-            .find(|(hotkey, _)| self.down.presses(&before, *hotkey, true));
+            .find(|(hotkey, _)| self.down.presses(&before, *hotkey, 0));
         let Some((hotkey, raw)) = pressed else {
             return false;
         };
@@ -565,7 +595,7 @@ fn grab_mouse_hotkeys(
     connection: &x11rb::rust_connection::RustConnection,
     root: u32,
     shared: &Shared,
-    grabbed: &mut Vec<(Hotkey, bool)>,
+    grabbed: &mut Vec<(Hotkey, u8)>,
 ) -> Result<()> {
     use x11rb::{
         connection::Connection as _,
@@ -577,19 +607,20 @@ fn grab_mouse_hotkeys(
     let recorded = lock(&shared.hotkey_capture)
         .as_ref()
         .filter(|capture| capture.done && !capture.cancelled)
-        .and_then(|capture| Hotkey::new(capture.modifiers, capture.key).ok());
-    // Cancel ignores extra modifiers, so its grab does too.
+        .and_then(|capture| capture.hotkey().ok());
+    // Each with the modifiers that may also be held.
     let mut wanted: Vec<_> = {
-        // While paused they only finish a take, so apps get the buttons back.
-        let used = !shared.shortcuts_paused.load(Ordering::SeqCst) || is_recording(shared);
+        // A button that would do nothing now stays with the app.
+        let recording = is_recording(shared);
+        let used = !shared.shortcuts_paused.load(Ordering::SeqCst) || recording;
         let config = lock(&shared.config);
-        let raw = config.raw_dictation_hotkey.filter(|_| used);
+        let raw = config.raw_dictation_hotkey;
+        let holding = config.dictation_hotkey.modifiers() | raw.map_or(0, Hotkey::modifiers);
         [
-            used.then_some((config.dictation_hotkey, false)),
-            raw.map(|hotkey| (hotkey, false)),
-            // One that does nothing in this mode stays with the app.
-            cancel_allowed(&config).then_some((config.cancel_hotkey, true)),
-            recorded.map(|hotkey| (hotkey, false)),
+            used.then_some((config.dictation_hotkey, 0)),
+            raw.filter(|_| used).map(|hotkey| (hotkey, 0)),
+            (recording && cancel_allowed(&config)).then_some((config.cancel_hotkey, holding)),
+            recorded.map(|hotkey| (hotkey, 0)),
         ]
         .into_iter()
         .flatten()
@@ -600,24 +631,21 @@ fn grab_mouse_hotkeys(
         return Ok(());
     }
     connection.ungrab_button(ButtonIndex::ANY, root, ModMask::ANY)?;
-    for (hotkey, any) in &wanted {
-        let modifiers = [
+    let mask = |modifiers: u8| {
+        [
             (hotkey::CTRL, ModMask::CONTROL),
             (hotkey::ALT, ModMask::M1),
             (hotkey::SHIFT, ModMask::SHIFT),
             (hotkey::SUPER, ModMask::M4),
         ]
         .into_iter()
-        .filter(|(bit, _)| hotkey.modifiers() & bit != 0)
-        .fold(ModMask::default(), |mask, (_, bit)| mask | bit);
-        // Every state the shortcut accepts: any extra modifiers for cancel,
-        // and otherwise only Caps Lock and Num Lock.
-        let needed = u16::from(modifiers);
-        let extra = if *any {
-            0xff
-        } else {
-            u16::from(ModMask::LOCK | ModMask::M2)
-        };
+        .filter(|(bit, _)| modifiers & bit != 0)
+        .fold(0, |mask, (_, bit)| mask | u16::from(bit))
+    };
+    for (hotkey, extra) in &wanted {
+        // Every state the shortcut accepts, also with Caps Lock and Num Lock.
+        let needed = mask(hotkey.modifiers());
+        let extra = mask(*extra) | u16::from(ModMask::LOCK | ModMask::M2);
         for mask in
             (0..=0xff_u16).filter(|mask| mask & needed == needed && mask & !(needed | extra) == 0)
         {
@@ -643,10 +671,18 @@ fn grab_mouse_hotkeys(
     Ok(())
 }
 
+/// The symbols on one key in the keyboard layout in use, counted from 0. A key
+/// with fewer layouts repeats them.
+fn in_layout(key: &xkb::KeySymMap, layout: u8) -> &[u32] {
+    let (width, layouts) = (usize::from(key.width), usize::from(key.group_info & 0xf));
+    let start = usize::from(layout).checked_rem(layouts).unwrap_or(0) * width;
+    key.syms.get(start..start + width).unwrap_or_default()
+}
+
 /// The evdev code [`Hotkey`] uses for each X11 keycode. Letters follow the
 /// layout, as the keys Mumbl presses to paste do, and so does Escape, which
 /// many people put on Caps Lock. Other keys go by position.
-fn evdev_codes(first: u8, per_key: usize, keysyms: &[u32]) -> Vec<(u8, u16)> {
+fn evdev_codes(keys: &[(u8, &[u32])]) -> HashMap<u8, u16> {
     const ESCAPE: u32 = 0xff1b;
     // XKB's X11 keycodes are evdev codes plus this.
     const OFFSET: u16 = 8;
@@ -656,14 +692,13 @@ fn evdev_codes(first: u8, per_key: usize, keysyms: &[u32]) -> Vec<(u8, u16)> {
         }
         char::from_u32(*symbols.first()?).and_then(hotkey::letter_code)
     };
-    let taken: Vec<_> = keysyms
-        .chunks(per_key)
-        .filter_map(by_symbol)
+    let taken: Vec<_> = keys
+        .iter()
+        .filter_map(|(_, symbols)| by_symbol(symbols))
         .chain(Hotkey::ESCAPE.key())
         .collect();
-    (first..=u8::MAX)
-        .zip(keysyms.chunks(per_key))
-        .filter_map(|(keycode, symbols)| {
+    keys.iter()
+        .filter_map(|&(keycode, symbols)| {
             let position = u16::from(keycode).checked_sub(OFFSET);
             let code = by_symbol(symbols)
                 .or_else(|| position.filter(|position| !taken.contains(position)))?;
@@ -672,14 +707,104 @@ fn evdev_codes(first: u8, per_key: usize, keysyms: &[u32]) -> Vec<(u8, u16)> {
         .collect()
 }
 
+/// What the keys do in the keyboard layout in use.
+struct X11Keys {
+    /// The keycodes of Ctrl and the others, by symbol, so Caps Lock remapped to
+    /// Ctrl counts as Ctrl.
+    modifiers: [(u8, Vec<u8>); 4],
+    /// Caps Lock and others that neither type nor move a highlight.
+    locks: Vec<u8>,
+    codes: HashMap<u8, u16>,
+}
+
+impl X11Keys {
+    fn read(connection: &x11rb::rust_connection::RustConnection) -> Result<Self> {
+        use x11rb::protocol::xkb::{ConnectionExt as _, ID, MapPart, VMod};
+
+        let core = ID::USE_CORE_KBD.into();
+        let (all, none) = (MapPart::KEY_SYMS, MapPart::default());
+        // The zeros name ranges of keys, for asking about only some of them.
+        #[rustfmt::skip]
+        let map = connection
+            .xkb_get_map(core, all, none, 0, 0, 0, 0, 0, 0, 0, 0, VMod::default(), 0, 0, 0, 0, 0, 0)?
+            .reply()
+            .context("read the X11 keyboard map")?;
+        let layout = connection.xkb_get_state(core)?.reply()?.group.into();
+        let keys = map.map.syms_rtrn.unwrap_or_default();
+        let keys: Vec<_> = (map.first_key_sym..=u8::MAX).zip(&keys).collect();
+        Ok(Self::new(&keys, layout))
+    }
+
+    fn new(keys: &[(u8, &xkb::KeySymMap)], layout: u8) -> Self {
+        let keys: Vec<_> = keys
+            .iter()
+            .map(|(keycode, key)| (*keycode, in_layout(key, layout)))
+            .collect();
+        let with = |wanted: &[u32]| {
+            keys.iter()
+                .filter(|(_, symbols)| symbols.iter().any(|symbol| wanted.contains(symbol)))
+                .map(|(keycode, _)| *keycode)
+                .collect()
+        };
+        Self {
+            modifiers: [
+                (hotkey::CTRL, with(&[0xffe3, 0xffe4])),
+                (hotkey::ALT, with(&[0xffe9, 0xffea])),
+                (hotkey::SHIFT, with(&[0xffe1, 0xffe2])),
+                (hotkey::SUPER, with(&[0xffeb, 0xffec])),
+            ],
+            // Caps and Shift Lock, and AltGr.
+            locks: with(&[0xffe5, 0xffe6, 0xfe03]),
+            codes: evdev_codes(&keys),
+        }
+    }
+
+    fn modifier(&self, keycode: u8) -> Option<u8> {
+        let has = |(_, keycodes): &&(u8, Vec<u8>)| keycodes.contains(&keycode);
+        self.modifiers.iter().find(has).map(|(bit, _)| *bit)
+    }
+
+    fn down(&self, held: &BTreeSet<u8>, buttons: &BTreeSet<u16>) -> Down {
+        let mut down = Down {
+            modifiers: 0,
+            keys: buttons.clone(),
+        };
+        for &keycode in held {
+            match self.modifier(keycode) {
+                Some(bit) => down.modifiers |= bit,
+                None => down.keys.extend(self.codes.get(&keycode)),
+            }
+        }
+        down
+    }
+}
+
+/// Waits a moment for X11 to send something.
+fn wait_for_x11(connection: &x11rb::rust_connection::RustConnection) -> Result<()> {
+    use std::os::fd::AsRawFd as _;
+    let mut socket = libc::pollfd {
+        fd: connection.stream().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `socket` is one valid pollfd, and the connection keeps it open.
+    if unsafe { libc::poll(&mut socket, 1, 250) } < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error).context("wait for X11 input events");
+        }
+    }
+    Ok(())
+}
+
 /// Listens for XInput2 raw key and button events and drives the shortcuts
 /// from them. Releasing the left mouse button also ends a recording that was
 /// started by holding the dash.
 ///
-/// Raw events arrive regardless of which window has focus and cost nothing
-/// while idle, unlike the earlier keymap polling. Every key event still
-/// re-reads the server keymap once, so a release lost to a screen lock or a
-/// grab cannot leave a shortcut stuck "held".
+/// Raw events arrive regardless of which window has focus. While idle it only
+/// checks a few times a second which mouse buttons it should hold. Every key
+/// event still re-reads the server keymap once, so a release lost to a screen
+/// lock or a grab cannot leave a shortcut stuck "held".
 pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
     use x11rb::{
         connection::Connection,
@@ -698,43 +823,39 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
     let (connection, screen_number) = x11rb::connect(None).context("connect to X11")?;
     let setup = connection.setup();
     let root = setup.roots[screen_number].root;
-    let first = setup.min_keycode;
-    let count = setup.max_keycode - setup.min_keycode + 1;
-    let mapping = connection
-        .get_keyboard_mapping(first, count)?
-        .reply()
-        .context("read X11 keyboard mapping")?;
-    let per_key = usize::from(mapping.keysyms_per_keycode);
-    let keycodes_for = |wanted: &[u32]| {
-        mapping
-            .keysyms
-            .chunks(per_key)
-            .enumerate()
-            .filter(|(_, symbols)| symbols.iter().any(|symbol| wanted.contains(symbol)))
-            .map(|(index, _)| first + u8::try_from(index).unwrap_or(0))
-            .collect::<Vec<_>>()
+    let mut keys = {
+        use xkb::{ConnectionExt as _, EventType, ID, MapPart, SelectEventsAux, StatePart};
+        let supported = connection.xkb_use_extension(1, 0)?.reply();
+        if !supported.is_ok_and(|reply| reply.supported) {
+            bail!("the X11 server has no keyboard (XKB) extension")
+        }
+        // The layout in use, or what its keys do, can change at any time.
+        let state = xkb::SelectEventsAuxStateNotify {
+            affect_state: StatePart::GROUP_STATE,
+            state_details: StatePart::GROUP_STATE,
+        };
+        let maps = EventType::NEW_KEYBOARD_NOTIFY | EventType::MAP_NOTIFY;
+        connection
+            .xkb_select_events(
+                ID::USE_CORE_KBD.into(),
+                EventType::default(),
+                maps,
+                MapPart::KEY_SYMS,
+                MapPart::KEY_SYMS,
+                &SelectEventsAux::new().state_notify(state),
+            )?
+            .check()
+            .context("watch the X11 keyboard layout")?;
+        X11Keys::read(&connection)?
     };
-    // By keysym, so Caps Lock remapped to Ctrl counts as Ctrl.
-    let modifiers = [
-        (hotkey::CTRL, keycodes_for(&[0xffe3, 0xffe4])),
-        (hotkey::ALT, keycodes_for(&[0xffe9, 0xffea])),
-        (hotkey::SHIFT, keycodes_for(&[0xffe1, 0xffe2])),
-        (hotkey::SUPER, keycodes_for(&[0xffeb, 0xffec])),
-    ];
-    if modifiers
-        .iter()
-        .any(|(bit, keycodes)| bit & (hotkey::CTRL | hotkey::SUPER) != 0 && keycodes.is_empty())
-    {
-        bail!("the X11 keyboard map has no Ctrl or Windows-logo (Super) key")
+    let hotkey = lock(&shared.config).dictation_hotkey;
+    let missing = |(bit, keys): &(u8, Vec<u8>)| hotkey.modifiers() & bit != 0 && keys.is_empty();
+    if keys.modifiers.iter().any(missing) {
+        shared.set_error(format!(
+            "This keyboard has no key for part of {}. Choose another shortcut in Settings.",
+            hotkey.label()
+        ));
     }
-    let codes: std::collections::HashMap<_, _> = evdev_codes(first, per_key, &mapping.keysyms)
-        .into_iter()
-        .collect();
-    // Neither types nor moves a highlight on its own.
-    let lock_keycodes = keycodes_for(&[
-        0xffe5, 0xffe6, // Caps and Shift Lock
-        0xfe03, // AltGr
-    ]);
 
     // XI 2.1 or newer delivers raw events even while another client holds a
     // grab, which is what a lock screen does.
@@ -767,22 +888,6 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
     shared.push_to_talk_ready.store(true, Ordering::SeqCst);
     shared.repaint();
 
-    let down = |held: &BTreeSet<u8>, buttons: &BTreeSet<u16>| {
-        let mut down = Down {
-            modifiers: 0,
-            keys: buttons.clone(),
-        };
-        for keycode in held {
-            let modifier = modifiers
-                .iter()
-                .find(|(_, keycodes)| keycodes.contains(keycode));
-            match modifier {
-                Some((bit, _)) => down.modifiers |= bit,
-                None => down.keys.extend(codes.get(keycode)),
-            }
-        }
-        down
-    };
     let deselected_at = |time: u32| shared.last_deselect_input.store(time, Ordering::SeqCst);
     let stop_if_recording = |what: &str| {
         if is_recording(&shared)
@@ -799,11 +904,15 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
     let mut grabbed = Vec::new();
     loop {
         grab_mouse_hotkeys(&connection, root, &shared, &mut grabbed)?;
-        let event = match queued.take() {
-            Some(event) => event,
+        let next = match queued.take() {
+            Some(event) => Some(event),
             None => connection
-                .wait_for_event()
+                .poll_for_event()
                 .context("read X11 input events")?,
+        };
+        let Some(event) = next else {
+            wait_for_x11(&connection)?;
+            continue;
         };
         let pressed = matches!(
             event,
@@ -829,7 +938,7 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
             } else {
                 buttons.remove(&code);
             }
-            shortcuts.update(down(&held, &buttons));
+            shortcuts.update(keys.down(&held, &buttons));
             continue;
         }
         match event {
@@ -852,10 +961,9 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
                         .filter(|code| keymap[usize::from(code / 8)] & (1 << (code % 8)) != 0)
                         .collect();
                 }
-                let now = down(&held, &buttons);
+                let now = keys.down(&held, &buttons);
                 let with = now.modifiers;
-                let modifier = lock_keycodes.contains(&keycode)
-                    || modifiers.iter().any(|(_, codes)| codes.contains(&keycode));
+                let modifier = keys.locks.contains(&keycode) || keys.modifier(keycode).is_some();
                 // Typing replaces a highlight; a shortcut or modifier keeps it.
                 if !shortcuts.update(now) && pressed && !modifier && with & SHORTCUT_MODIFIERS == 0
                 {
@@ -872,6 +980,9 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
                     && shared.mouse_release_pending.swap(false, Ordering::SeqCst) =>
             {
                 stop_if_recording("mouse hold-to-talk");
+            }
+            Event::XkbStateNotify(_) | Event::XkbMapNotify(_) | Event::XkbNewKeyboardNotify(_) => {
+                keys = X11Keys::read(&connection)?;
             }
             _ => {}
         }
@@ -1112,26 +1223,27 @@ mod tests {
             down(hotkey::SHIFT, &[F9]),
             down(0, &[F9]),
         );
-        assert!(key.presses(&up, plain, true));
-        assert!(both.presses(&shift, shifted, true));
-        assert!(!both.presses(&shift, plain, true));
+        assert!(key.presses(&up, plain, 0));
+        assert!(both.presses(&shift, shifted, 0));
+        assert!(!both.presses(&shift, plain, 0));
         // Letting go of Shift first leaves F9 held, which is not a press.
-        assert!(!key.presses(&both, plain, true));
+        assert!(!key.presses(&both, plain, 0));
         assert!(!both.holds("Ctrl+F9".parse().unwrap()));
 
         // The default chord starts with either modifier last, and with others held.
         let chord = Hotkey::default();
         let ctrl = down(hotkey::CTRL, &[]);
         let ctrl_super = down(hotkey::CTRL | hotkey::SUPER, &[]);
-        assert!(ctrl_super.presses(&ctrl, chord, true));
-        assert!(
-            down(hotkey::CTRL | hotkey::SUPER | hotkey::SHIFT, &[]).presses(&shift, chord, true)
-        );
-        assert!(!down(hotkey::CTRL | hotkey::SUPER, &[F9]).presses(&ctrl_super, chord, true));
+        assert!(ctrl_super.presses(&ctrl, chord, 0));
+        assert!(down(hotkey::CTRL | hotkey::SUPER | hotkey::SHIFT, &[]).presses(&shift, chord, 0));
+        assert!(!down(hotkey::CTRL | hotkey::SUPER, &[F9]).presses(&ctrl_super, chord, 0));
 
         // Cancel works while the dictation keys are still held.
         let escape = down(hotkey::CTRL | hotkey::SUPER, &[1]);
-        assert!(escape.presses(&ctrl_super, Hotkey::ESCAPE, false));
+        assert!(escape.presses(&ctrl_super, Hotkey::ESCAPE, chord.modifiers()));
+        // Alt+Escape and the like belong to the desktop.
+        let alt_escape = down(hotkey::ALT, &[1]);
+        assert!(!alt_escape.presses(&down(hotkey::ALT, &[]), Hotkey::ESCAPE, 0));
     }
 
     /// Default settings, whatever this computer's real ones are.
@@ -1158,6 +1270,12 @@ mod tests {
         shortcuts.update(down(hotkey::SUPER, &[]));
         thread::sleep(Duration::from_millis(200));
         assert!(paste.is_finished());
+        assert!(shared.can_paste());
+
+        // Held for longer than a paste waits: the text is only copied.
+        shortcuts.update(down(chord, &[]));
+        drop(shared.begin_delivery());
+        assert!(!shared.can_paste());
     }
 
     /// A take is already recording, so a press that starts one reports an
@@ -1198,6 +1316,24 @@ mod tests {
         assert_eq!(pressed(&mut shortcuts, 0, &[1]), None);
         assert!(is_recording(&shared));
         assert_eq!(pressed(&mut shortcuts, 0, &[66]), None);
+        assert_eq!(lock(&shared.machine).phase(), SessionPhase::Cancelled);
+    }
+
+    #[test]
+    fn cancel_needs_its_own_modifiers_but_allows_the_held_shortcut() {
+        const F4: u16 = 62;
+        let (shared, _) = busy();
+        lock(&shared.config).cancel_hotkey = "F4".parse().unwrap();
+        lock(&shared.config).dictation_hotkey = Hotkey::default();
+        let mut shortcuts = Shortcuts::new(shared.clone());
+        // Alt+F4 closes a window.
+        shortcuts.update(down(hotkey::ALT, &[]));
+        shortcuts.update(down(hotkey::ALT, &[F4]));
+        shortcuts.update(Down::default());
+        assert!(is_recording(&shared));
+        let chord = Hotkey::default().modifiers();
+        shortcuts.update(down(chord, &[]));
+        shortcuts.update(down(chord, &[F4]));
         assert_eq!(lock(&shared.machine).phase(), SessionPhase::Cancelled);
     }
 
@@ -1292,12 +1428,25 @@ mod tests {
         for slot in [HotkeySlot::Dictation, HotkeySlot::Raw] {
             let mut next = old.clone();
             slot.set(&mut next, None);
-            assert_eq!(check_hotkeys(&next, &old), Ok(()));
+            assert_eq!(check_hotkeys(&next, &old, false), Ok(()));
         }
-        assert_eq!(
-            check_hotkeys(&old, &UserConfig::default()).is_ok(),
-            is_x11()
-        );
+        for x11 in [false, true] {
+            let checked = check_hotkeys(&old, &UserConfig::default(), x11);
+            assert_eq!(checked.is_ok(), x11);
+            // Already saved, and still judged.
+            let checked = check_hotkey(&old, HotkeySlot::Raw, "Mouse 5".parse().unwrap(), x11);
+            assert_eq!(checked.is_ok(), x11);
+        }
+    }
+
+    #[test]
+    fn a_saved_clash_is_still_reported() {
+        let config = UserConfig {
+            raw_dictation_hotkey: Some(Hotkey::default()),
+            ..Default::default()
+        };
+        let raw = check_hotkey(&config, HotkeySlot::Raw, Hotkey::default(), true);
+        assert_eq!(raw, Err("Already used for dictation.".into()));
     }
 
     #[test]
@@ -1305,11 +1454,11 @@ mod tests {
         // Some Dvorak keys, with Caps Lock as Escape: physical ' (named Q
         // on a US keyboard), X (types q), V (types k), . (types v), Caps, Esc.
         let codes = |keys: &[(u8, u32)]| {
-            let mut keysyms = vec![0; 248];
-            for (keycode, symbol) in keys {
-                keysyms[usize::from(keycode - 8)] = *symbol;
-            }
-            evdev_codes(8, 1, &keysyms)
+            let keys: Vec<_> = keys
+                .iter()
+                .map(|(keycode, symbol)| (*keycode, std::slice::from_ref(symbol)))
+                .collect();
+            evdev_codes(&keys)
         };
         let dvorak = codes(&[
             (24, 0x27),
@@ -1320,12 +1469,7 @@ mod tests {
             (9, 0xffe5),
             (67, 0xffbe),
         ]);
-        let code = |keycode| {
-            dvorak
-                .iter()
-                .find(|(known, _)| *known == keycode)
-                .map(|(_, code)| *code)
-        };
+        let code = |keycode| dvorak.get(&keycode).copied();
         // The key that pastes is V, wherever it is.
         assert_eq!(code(60), hotkey::letter_code('v'));
         assert_eq!(code(53), hotkey::letter_code('q'));
@@ -1334,6 +1478,32 @@ mod tests {
         assert_eq!(code(66), Hotkey::ESCAPE.key());
         assert_eq!(code(9), None);
         assert_eq!(code(67), Some(59));
+    }
+
+    #[test]
+    fn the_layout_in_use_decides_what_an_x11_key_does() {
+        let key = |layouts, width: u8, syms: &[u32]| xkb::KeySymMap {
+            kt_index: [0; 4],
+            group_info: layouts,
+            width,
+            syms: syms.to_vec(),
+        };
+        // US, German and Russian: Z is Y in German, and right Alt is AltGr.
+        let z = key(3, 2, &[0x7a, 0x5a, 0x79, 0x59, 0x6d1, 0x6f1]);
+        let alt = key(2, 1, &[0xffea, 0xfe03]);
+        let caps = key(1, 1, &[0xffe3]);
+        let keys = [(52, &z), (108, &alt), (66, &caps)];
+        let code = |layout| X11Keys::new(&keys, layout).codes.get(&52).copied();
+        assert_eq!(code(0), hotkey::letter_code('z'));
+        assert_eq!(code(1), hotkey::letter_code('y'));
+        // No Latin letter there, so its place on a US keyboard counts.
+        assert_eq!(code(2), hotkey::letter_code('z'));
+        assert_eq!(X11Keys::new(&keys, 0).modifier(108), Some(hotkey::ALT));
+        let german = X11Keys::new(&keys, 1);
+        assert_eq!(german.modifier(108), None);
+        assert_eq!(german.locks, [108]);
+        // Caps Lock as Ctrl, in every layout.
+        assert_eq!(german.modifier(66), Some(hotkey::CTRL));
     }
 
     #[test]
@@ -1382,13 +1552,33 @@ mod tests {
         ];
         assert_eq!(record(&mut new(), &steps), (ctrl, Some(F9), true));
 
-        // Keys for another window never count, but letting go there does.
+        // Two keys at once are no shortcut, whichever is let go first.
+        const J: u16 = 36;
         let mut capture = new();
-        record(&mut capture, &[down(ctrl, &[])]);
+        let steps = [
+            down(ctrl, &[J]),
+            down(ctrl, &[J, D]),
+            down(0, &[D]),
+            up.clone(),
+        ];
+        assert!(record(&mut capture, &steps).2);
+        assert!(capture.hotkey().is_err());
+        record(&mut capture, &[down(0, &[F9]), up.clone()]);
+        assert_eq!(capture.hotkey(), "F9".parse());
+
+        // Keys for another window never count.
+        let mut capture = new();
+        capture.shown(false);
+        record(&mut capture, &[down(ctrl, &[F9])]);
+        assert!(!capture.started() && !capture.live());
+        // GNOME takes focus once Super is down; that try goes on.
+        let mut capture = new();
+        let steps = [down(hotkey::SUPER, &[]), down(hotkey::SUPER, &[J])];
+        record(&mut capture, &steps[..1]);
         capture.shown(false);
         assert!(capture.live());
-        capture.update(&down(ctrl, &[]), &down(ctrl, &[F9]));
-        assert!(!capture.started() && !capture.live());
+        record(&mut capture, &steps);
+        assert_eq!(capture.hotkey(), "Super+J".parse());
         let mut capture = new();
         record(&mut capture, &held);
         capture.shown(false);

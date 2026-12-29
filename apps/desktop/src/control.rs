@@ -409,7 +409,7 @@ fn set_setting(shared: &Arc<Shared>, key: &str, value: &str) -> Result<String> {
             let mut failed = None;
             shared.update_config(|c| {
                 let checked = c.with_setting(key, value).and_then(|next| {
-                    crate::input::check_hotkeys(&next, c)?;
+                    crate::input::check_hotkeys(&next, c, crate::input::is_x11())?;
                     Ok(next)
                 });
                 match checked {

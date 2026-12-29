@@ -658,27 +658,25 @@ fn transform_highlighted(
         bail!("Dictation started.");
     }
     // Terminals paste at the cursor instead of replacing the highlight.
-    let outcome = if moved
-        || !shared.automatic_paste_allowed()
-        || !mumbl_platform::replaces_selection(target.as_ref())
-    {
-        mumbl_platform::copy_text(&text)?;
-        DeliveryOutcome::ManualRequired
-    } else {
-        // Copying and restoring focus can also take seconds. Check again
-        // before the paste key, with the result already on the clipboard.
-        let restore = !lock(&shared.config).keep_on_clipboard;
-        mumbl_platform::deliver_text_with_paste_check(
-            &text,
-            target.as_ref(),
-            idle,
-            || {
-                moved = selection_changed();
-                !moved
-            },
-            restore,
-        )?
-    };
+    let outcome =
+        if moved || !shared.can_paste() || !mumbl_platform::replaces_selection(target.as_ref()) {
+            mumbl_platform::copy_text(&text)?;
+            DeliveryOutcome::ManualRequired
+        } else {
+            // Copying and restoring focus can also take seconds. Check again
+            // before the paste key, with the result already on the clipboard.
+            let restore = !lock(&shared.config).keep_on_clipboard;
+            mumbl_platform::deliver_text_with_paste_check(
+                &text,
+                target.as_ref(),
+                idle,
+                || {
+                    moved = selection_changed();
+                    !moved
+                },
+                restore,
+            )?
+        };
     match outcome {
         DeliveryOutcome::Attempted => {
             // The paste replaced a selection, not continued an earlier dictation.
@@ -884,6 +882,9 @@ fn transform_whole_field(shared: &Shared, target: Option<FocusTarget>) -> Result
     let _delivery = shared.begin_delivery();
     if !idle() {
         bail!("Dictation started.");
+    }
+    if !shared.can_paste() {
+        return copy_fallback_preserving_unavailable(&result, "Shortcut held; copied.");
     }
     let input_changed =
         || shared.last_deselect_input.load(Ordering::SeqCst) != input_before_capture;
