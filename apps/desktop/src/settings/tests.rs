@@ -298,6 +298,35 @@ fn missing_model_has_one_download_and_cancel_takes_priority() {
 }
 
 #[test]
+fn dragging_a_file_explains_the_drop_and_the_result_stays_until_closed() {
+    let mut app = fixture(SettingsPage::History, "Studio");
+    let ctx = egui::Context::default();
+    crate::fonts::install(&ctx);
+    let hint = "Drop a recording to write its transcript beside it";
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(780., 640.),
+        )),
+        hovered_files: vec![egui::HoveredFile {
+            path: Some("/tmp/talk.mp3".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(input, |ui| app.settings_ui(ui, &ctx, SessionPhase::Idle));
+    out.textures_delta.clear();
+    label(&out, hint);
+    lock(&app.settings_cache.dropped).message = "Wrote /tmp/talk.txt".into();
+    let (_, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
+    label(&out, "Wrote /tmp/talk.txt");
+    assert!(!labels(&out).any(|(s, _)| s == hint));
+    app.close_settings();
+    let (_, out) = frame(&mut app, DEFAULT, SessionPhase::Idle);
+    assert!(!labels(&out).any(|(s, _)| s == "Wrote /tmp/talk.txt"));
+}
+
+#[test]
 #[ignore = "requires libosmesa6 for software rendering"]
 fn render_settings() {
     let mut passed = true;
@@ -323,6 +352,17 @@ fn render_settings() {
                 };
                 app.settings_cache.last_copy = Some((target, Instant::now()));
                 capture(&mut app, "Copied", size, SessionPhase::Idle);
+                lock(&app.settings_cache.dropped).message =
+                    "Wrote /home/user/Recordings/standup.txt".into();
+                capture(&mut app, "Dropped file", size, SessionPhase::Idle);
+                lock(&app.settings_cache.dropped).message.clear();
+                app.history_query.clear();
+                {
+                    let mut config = lock(&app.shared.config);
+                    config.keep_history = true;
+                    config.history_keep_for = mumbl_core::HistoryKeepFor::Week;
+                }
+                capture(&mut app, "History kept", size, SessionPhase::Idle);
             }
             if page == SettingsPage::Dictation && size == MIN {
                 let mode = mumbl_core::ShortcutMode::DoubleTapOnly;
@@ -400,6 +440,9 @@ fn render_settings() {
     }
     let mut app = fixture(SettingsPage::Dictation, "Studio microphone");
     capture(&mut app, "Recording", DEFAULT, SessionPhase::Recording);
+    lock(&app.shared.config).live_text = true;
+    capture(&mut app, "Show words", DEFAULT, SessionPhase::Idle);
+    lock(&app.shared.config).live_text = false;
     capture(&mut app, "Wide", [1834, 1016], SessionPhase::Idle);
     app.shared
         .set_error("Could not load the speech model. Open All models to repair it.");
@@ -1381,6 +1424,7 @@ fn history_diff_expands_side_by_side_and_copy_rewritten_never_mutates_history() 
     app.history_rewrite_job = Some(crate::transforms::HistoryRewriteJob {
         at: entry.at,
         epoch: stale_epoch,
+        clear_epoch: app.shared.history_clear_epoch.load(Ordering::SeqCst),
         receiver: rx,
         cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
@@ -1389,6 +1433,26 @@ fn history_diff_expands_side_by_side_and_copy_rewritten_never_mutates_history() 
     app.poll_history_rewrite(&ctx);
     assert!(app.history_rewrite_job.is_none());
     assert!(app.settings_cache.pending_copy.is_none());
+    assert!(app.settings_cache.last_copy.is_none());
+
+    // So is one whose transcript was deleted or expired while it ran.
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.history_rewrite_job = Some(crate::transforms::HistoryRewriteJob {
+        at: entry.at,
+        epoch: app.settings_cache.history_epoch,
+        clear_epoch: app.shared.history_clear_epoch.load(Ordering::SeqCst),
+        receiver: rx,
+        cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+    app.shared
+        .history_clear_epoch
+        .fetch_add(1, Ordering::SeqCst);
+    tx.send(Ok("expired secret".into())).unwrap();
+    app.poll_history_rewrite(&ctx);
+    for _ in 0..50 {
+        app.poll_copy(&ctx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert!(app.settings_cache.last_copy.is_none());
 }
 

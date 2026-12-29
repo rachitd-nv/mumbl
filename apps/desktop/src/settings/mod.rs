@@ -3,6 +3,7 @@
 mod audio;
 mod diagnostics;
 mod dictation;
+mod dropped;
 mod feedback;
 mod history;
 mod icons;

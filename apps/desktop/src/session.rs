@@ -128,6 +128,9 @@ pub(crate) struct Shared {
     /// Incremented whenever History is cleared so queued async History copies
     /// cannot publish cleared entries to the clipboard.
     pub(crate) history_clear_epoch: AtomicU64,
+    /// The history file may hold transcripts that memory dropped (expired or past the
+    /// cap), so retention must check it even when nothing in memory expires.
+    expired_on_disk: AtomicBool,
     /// The latest entry is a take from this process that was not deleted.
     /// Restored entries never count, so a fresh process has no copy-last.
     last_take_available: AtomicBool,
@@ -157,6 +160,29 @@ pub(crate) struct Shared {
     pub(crate) silent_take: AtomicBool,
     /// Outcome of the latest highlighted-text transform, shown on the overlay until `until`.
     pub(crate) selection_note: Mutex<Option<SelectionNote>>,
+    /// The latest committed words of a take, by take id, for the overlay's
+    /// live text. Read through [`Shared::live_text`].
+    live_text: Mutex<Option<(u64, String)>>,
+}
+
+/// Characters of live text the overlay shows; about two lines above the pill.
+const LIVE_TEXT_CHARS: usize = 60;
+
+/// The last `max` characters of `text` on one line, starting at a whole word
+/// when the cut falls inside one.
+pub(crate) fn live_tail(text: &str, max: usize) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let skip = line.chars().count().saturating_sub(max);
+    let Some((start, _)) = line.char_indices().nth(skip).filter(|_| skip > 0) else {
+        return line;
+    };
+    let tail = &line[start..];
+    if line[..start].ends_with(' ') {
+        return tail.to_owned();
+    }
+    tail.split_once(' ')
+        .map_or(tail, |(_, rest)| rest)
+        .to_owned()
 }
 
 #[derive(Debug, Clone)]
@@ -206,8 +232,20 @@ impl Shared {
         if config.model == "parakeet" {
             config.model = mumbl_asr::PARAKEET_MODEL.into();
         }
+        let mut expired_on_disk = false;
         let history = if config.keep_history {
-            crate::history::load_from(&history_path)
+            // Expired lines leave the file in prune_history, once this instance holds its lock.
+            // Expire before the cap, so an expired row past it is still noticed.
+            let mut saved = crate::history::read_all(&history_path).unwrap_or_default();
+            expired_on_disk = crate::history::drop_expired(
+                &mut saved,
+                config.history_keep_for,
+                crate::history::now_ms(),
+            );
+            let excess = saved.len().saturating_sub(crate::history::MAX_ENTRIES);
+            saved.drain(..excess);
+            expired_on_disk |= excess > 0;
+            saved
         } else {
             Vec::new()
         };
@@ -219,6 +257,7 @@ impl Shared {
         let mut shared = Self::from_parts(config, history_path, history, snippet, initial_status);
         shared.config_path = config_path;
         shared.config_load_failed = failure.is_some();
+        shared.expired_on_disk = AtomicBool::new(expired_on_disk);
         shared.saved_config = saved;
         *lock(&shared.error) = failure.or(notice);
         shared
@@ -261,6 +300,7 @@ impl Shared {
             history_path,
             history_revision: AtomicU64::new(0),
             history_clear_epoch: AtomicU64::new(0),
+            expired_on_disk: AtomicBool::new(false),
             last_take_available: AtomicBool::new(false),
             model_installing: AtomicBool::new(false),
             push_to_talk_ready: AtomicBool::new(false),
@@ -274,6 +314,7 @@ impl Shared {
             selection_busy: AtomicBool::new(false),
             silent_take: AtomicBool::new(false),
             selection_note: Mutex::new(None),
+            live_text: Mutex::new(None),
         }
     }
     pub(crate) fn set_context(&self, ctx: egui::Context) {
@@ -302,6 +343,32 @@ impl Shared {
     pub(crate) fn set_error(&self, value: impl Into<String>) {
         *lock(&self.error) = Some(value.into());
         self.repaint();
+    }
+
+    /// Publishes take `id`'s committed words while it is still recording.
+    fn publish_live_text(&self, id: u64, pieces: &[SpokenPiece]) {
+        let text = live_tail(&mumbl_core::join_pieces(pieces), LIVE_TEXT_CHARS);
+        // Checked and written under the machine lock, so a take that stops or
+        // is replaced meanwhile never gets this take's words.
+        let machine = lock(&self.machine);
+        if machine.id() == id && machine.phase() == SessionPhase::Recording {
+            *lock(&self.live_text) = Some((id, text));
+            drop(machine);
+            self.repaint();
+        }
+    }
+
+    /// Live text for the take being recorded; never an older take's, and
+    /// nothing once recording stops.
+    pub(crate) fn live_text(&self) -> Option<String> {
+        let machine = lock(&self.machine);
+        if machine.phase() != SessionPhase::Recording {
+            return None;
+        }
+        lock(&self.live_text)
+            .as_ref()
+            .filter(|(take, text)| *take == machine.id() && !text.is_empty())
+            .map(|(_, text)| text.clone())
     }
 
     pub(crate) fn cue(&self, cue: crate::cues::Cue) {
@@ -355,6 +422,7 @@ impl Shared {
             *lock(&self.last_app) = Some(app);
         }
         *lock(&self.focus_target) = focus;
+        *lock(&self.live_text) = None;
         // Reload a model unloaded while idle during the recording, not after it.
         if self.worker.try_lock().is_ok_and(|slot| slot.is_none()) {
             self.prewarm_worker(false);
@@ -412,21 +480,24 @@ impl Shared {
             .spawn(move || {
                 thread::sleep(crate::playback::QUIET_AFTER);
                 // Check and quiet the same output, even if the default changes meanwhile.
-                let Some(sink) = mumbl_platform::default_sink_name() else {
-                    return;
-                };
-                if how.speakers_only && mumbl_platform::sink_uses_headphones(&sink) {
+                let sink = mumbl_platform::default_sink_name();
+                if how.speakers_only
+                    && sink
+                        .as_deref()
+                        .is_some_and(mumbl_platform::sink_uses_headphones)
+                {
                     return;
                 }
                 // Held while changing the volume: a restore after the take
                 // ends waits for this, and then undoes it.
                 let mut slot = lock(&shared.playback);
-                let recording = {
+                // Re-checked during quieting: pausing players can take seconds.
+                let recording = || {
                     let machine = lock(&shared.machine);
                     machine.id() == id && machine.phase() == SessionPhase::Recording
                 };
-                if recording && slot.is_none() {
-                    *slot = crate::playback::quiet(how, sink).map(|q| (id, q));
+                if slot.is_none() {
+                    *slot = crate::playback::quiet(how, sink, recording).map(|q| (id, q));
                 }
             });
     }
@@ -502,6 +573,9 @@ impl Shared {
                 end_ms: chunk.speech_end_ms,
                 text,
             });
+            if config.live_text && config.streaming {
+                self.publish_live_text(id, &pieces);
+            }
         }
         Ok(pieces)
     }
@@ -580,6 +654,8 @@ impl Shared {
         let pump = lock(&self.pump).take();
         let id = lock(&self.machine).id();
         lock(&self.machine).transition(id, SessionPhase::Finalizing)?;
+        // After leaving Recording, so a late phrase cannot publish again.
+        *lock(&self.live_text) = None;
         self.set_status("Finalizing audio…");
         let shared = self.clone();
         thread::spawn(move || {
@@ -922,6 +998,7 @@ impl Shared {
         // The segmenter closes its channel on cancel, so the pump winds down on
         // its own; its result is discarded.
         drop(lock(&self.pump).take());
+        *lock(&self.live_text) = None;
         // An already committed paste can finish, but none may start after
         // cancellation has returned to its caller.
         let _delivery = lock(&self.delivery_gate);
@@ -942,8 +1019,12 @@ impl Shared {
     ) {
         let mut history = lock(&self.history);
         let keep_on_disk = keep_at_start && lock(&self.config).keep_history;
+        let now = crate::history::now_ms();
+        if let Err(error) = self.drop_expired_history(&mut history, now) {
+            self.set_error(format!("remove old transcripts: {error:#}"));
+        }
         let entry = crate::history::HistoryEntry {
-            at: crate::history::now_ms(),
+            at: now,
             // Copy-last and History must reproduce the delivered text, even
             // when the entire dictation was a spoken line break.
             text: transcript.cleaned.clone(),
@@ -959,6 +1040,8 @@ impl Shared {
         if trimmed {
             let excess = history.len() - crate::history::MAX_ENTRIES;
             history.drain(..excess);
+            // The file still holds them until the rewrite below succeeds.
+            self.expired_on_disk.store(true, Ordering::SeqCst);
         }
         if keep_on_disk {
             let saved = if trimmed {
@@ -968,8 +1051,65 @@ impl Shared {
             };
             if let Err(error) = saved {
                 self.set_error(format!("save transcripts: {error:#}"));
+            } else if trimmed {
+                self.expired_on_disk.store(false, Ordering::SeqCst);
             }
         }
+    }
+
+    /// Drop transcripts older than the chosen retention, from disk, then memory.
+    pub(crate) fn prune_history(&self) -> Result<()> {
+        let mut history = lock(&self.history);
+        self.drop_expired_history(&mut history, crate::history::now_ms())
+    }
+
+    fn drop_expired_history(
+        &self,
+        history: &mut Vec<crate::history::HistoryEntry>,
+        now: i64,
+    ) -> Result<()> {
+        let (keep, keep_for) = {
+            let config = lock(&self.config);
+            (config.keep_history, config.history_keep_for)
+        };
+        if !keep || keep_for.max_age_ms().is_none() {
+            return Ok(());
+        }
+        let latest = history.last().cloned();
+        let dropped = crate::history::drop_expired(history, keep_for, now);
+        if dropped {
+            if history.last() != latest.as_ref() {
+                // copy-last and paste-last must not fall back to an older entry.
+                self.last_take_available.store(false, Ordering::SeqCst);
+                *lock(&self.last_delivery) = None;
+            }
+            self.history_clear_epoch.fetch_add(1, Ordering::SeqCst);
+            self.history_revision.fetch_add(1, Ordering::SeqCst);
+        }
+        if dropped || self.expired_on_disk.swap(false, Ordering::SeqCst) {
+            // Filter the whole file, like delete_history_entry: memory may hold less.
+            let pruned = crate::history::read_all(&self.history_path).and_then(|mut saved| {
+                let before = saved.len();
+                crate::history::drop_expired(&mut saved, keep_for, now);
+                let excess = saved.len().saturating_sub(crate::history::MAX_ENTRIES);
+                saved.drain(..excess);
+                if saved.len() != before {
+                    crate::history::rewrite_to(&self.history_path, &saved)?;
+                }
+                Ok(())
+            });
+            if pruned.is_err() {
+                // Retried on the next background tick; Clear all stays available.
+                self.expired_on_disk.store(true, Ordering::SeqCst);
+            }
+            pruned?;
+        }
+        Ok(())
+    }
+
+    /// Transcripts missing from memory may still be on disk.
+    pub(crate) fn expired_on_disk(&self) -> bool {
+        self.expired_on_disk.load(Ordering::SeqCst)
     }
 
     /// Remove one entry from disk, then memory. Equal entries are interchangeable.
@@ -1013,6 +1153,8 @@ impl Shared {
         }
         // Forget the in-memory copy even if deletion fails; Settings offers a retry.
         let deleted = crate::history::delete_at(&self.history_path);
+        self.expired_on_disk
+            .store(deleted.is_err(), Ordering::SeqCst);
         history.clear();
         *lock(&self.last_delivery) = None;
         self.history_clear_epoch.fetch_add(1, Ordering::SeqCst);
@@ -1495,6 +1637,108 @@ mod tests {
     }
 
     #[test]
+    fn history_retention_drops_expired_transcripts_on_load_and_from_disk() {
+        use crate::history::{HistoryEntry, append_to, load_from, now_ms};
+        let dir = tempfile::tempdir().unwrap();
+        let shared = isolated_shared(dir.path().join("history.jsonl"));
+        shared
+            .update_config(|c| {
+                c.keep_history = true;
+                c.history_keep_for = mumbl_core::HistoryKeepFor::Week;
+            })
+            .unwrap();
+        let day = 86_400_000;
+        let old = |at, text: &str| HistoryEntry {
+            at,
+            text: text.into(),
+            raw: String::new(),
+            app: None,
+            model: None,
+            memory_only: false,
+        };
+        append_to(&shared.history_path, &old(now_ms() - 8 * day, "stale")).unwrap();
+        append_to(&shared.history_path, &old(now_ms() - 6 * day, "recent")).unwrap();
+        let restarted = Shared::from_files(
+            shared.config_path.clone(),
+            shared.history_path.clone(),
+            None,
+        );
+        let texts = |entries: &[HistoryEntry]| -> Vec<String> {
+            entries.iter().map(|e| e.text.clone()).collect()
+        };
+        assert_eq!(texts(&lock(&restarted.history)), ["recent"]);
+        // Loading leaves the file alone; prune_history then rewrites it.
+        assert_eq!(load_from(&shared.history_path).len(), 2);
+        restarted.prune_history().unwrap();
+        assert_eq!(texts(&load_from(&shared.history_path)), ["recent"]);
+        restarted.remember(&transcript(1), None, None, true);
+        assert_eq!(
+            texts(&load_from(&shared.history_path)),
+            ["recent", "clean 1"]
+        );
+        // Shortening retention prunes memory and disk right away.
+        restarted
+            .update_config(|c| c.history_keep_for = mumbl_core::HistoryKeepFor::Day)
+            .unwrap();
+        restarted.prune_history().unwrap();
+        assert_eq!(texts(&lock(&restarted.history)), ["clean 1"]);
+        assert_eq!(texts(&load_from(&shared.history_path)), ["clean 1"]);
+        assert_eq!(restarted.last_text().unwrap(), "clean 1");
+        // An expired row past the 500 cap is still found and deleted.
+        let path = &shared.history_path;
+        crate::history::delete_at(path).unwrap();
+        append_to(path, &old(now_ms() - 2 * day, "stale")).unwrap();
+        for i in 0..crate::history::MAX_ENTRIES {
+            append_to(path, &old(now_ms() - 1000 + i as i64, "recent")).unwrap();
+        }
+        let capped = Shared::from_files(shared.config_path.clone(), path.clone(), None);
+        assert!(capped.expired_on_disk());
+        capped.prune_history().unwrap();
+        assert!(!capped.expired_on_disk());
+        let on_disk = crate::history::read_all(path).unwrap();
+        assert_eq!(on_disk.len(), crate::history::MAX_ENTRIES);
+        assert!(on_disk.iter().all(|e| e.text == "recent"));
+        // So is one the cap hid before it expired: at startup, or when a session-only
+        // take trims memory without rewriting the file.
+        for trimmed_at_startup in [true, false] {
+            let set_keep_for = |shared: &Shared, keep_for| {
+                shared
+                    .update_config(|c| c.history_keep_for = keep_for)
+                    .unwrap();
+            };
+            set_keep_for(&capped, mumbl_core::HistoryKeepFor::Forever);
+            crate::history::delete_at(path).unwrap();
+            append_to(path, &old(now_ms() - 2 * day, "stale")).unwrap();
+            let recent = crate::history::MAX_ENTRIES - usize::from(!trimmed_at_startup);
+            for i in 0..recent {
+                append_to(path, &old(now_ms() - 1000 + i as i64, "recent")).unwrap();
+            }
+            let hidden = Shared::from_files(shared.config_path.clone(), path.clone(), None);
+            if !trimmed_at_startup {
+                assert!(!hidden.expired_on_disk());
+                hidden.remember(&transcript(1), None, None, false);
+            }
+            hidden.prune_history().unwrap();
+            assert_eq!(crate::history::read_all(path).unwrap()[0].text, "stale");
+            set_keep_for(&hidden, mumbl_core::HistoryKeepFor::Day);
+            hidden.prune_history().unwrap();
+            assert!(!hidden.expired_on_disk());
+            let on_disk = crate::history::read_all(path).unwrap();
+            assert_eq!(on_disk.len(), recent);
+            assert!(on_disk.iter().all(|e| e.text == "recent"));
+        }
+        // Once the newest transcript expires, copy-last has nothing to copy.
+        let mut history = lock(&restarted.history);
+        restarted
+            .drop_expired_history(&mut history, now_ms() + 2 * day)
+            .unwrap();
+        assert!(history.is_empty());
+        drop(history);
+        assert!(restarted.last_text().is_err());
+        assert!(load_from(&shared.history_path).is_empty());
+    }
+
+    #[test]
     fn clearing_history_removes_the_copy_last_source() {
         let dir = tempfile::tempdir().unwrap();
         let shared = isolated_shared(dir.path().join("history.jsonl"));
@@ -1968,6 +2212,7 @@ mod tests {
         let config = UserConfig {
             model: mumbl_asr::WHISPER_TURBO_Q5.into(),
             vocabulary: vec!["Kubernetes".into()],
+            live_text: true,
             ..UserConfig::default()
         };
         let model = mumbl_asr::model_path(&config.model);
@@ -1984,13 +2229,7 @@ mod tests {
         let shared = Arc::new(Shared::new());
         *lock(&shared.worker) =
             Some((model.clone(), WorkerClient::spawn(&worker, &model).unwrap()));
-        let id = {
-            let mut machine = lock(&shared.machine);
-            let id = machine.start().unwrap();
-            machine.transition(id, SessionPhase::Finalizing).unwrap();
-            machine.transition(id, SessionPhase::Transcribing).unwrap();
-            id
-        };
+        let id = lock(&shared.machine).start().unwrap();
         let audio = home.join("audio.raw");
         fs::write(&audio, vec![0_u8; 12_800]).unwrap();
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -2008,12 +2247,54 @@ mod tests {
         drop(sender);
         let pieces = shared.pump_chunks(id, receiver, &audio, &config).unwrap();
         assert_eq!(pieces.len(), 2);
+        // Phrases committed while recording show as live text, until it stops.
+        assert_eq!(shared.live_text().as_deref(), Some("Hello. world."));
+        {
+            let mut machine = lock(&shared.machine);
+            machine.transition(id, SessionPhase::Finalizing).unwrap();
+            machine.transition(id, SessionPhase::Transcribing).unwrap();
+        }
+        assert_eq!(shared.live_text(), None);
         let raw = mumbl_core::join_pieces(&pieces);
         assert_eq!(raw, "Hello. world.");
         let result = lock(&shared.machine)
             .finish(id, raw, &[], &config.text_cleanup)
             .unwrap();
         assert_eq!(result.cleaned, "Hello. World.");
+    }
+
+    #[test]
+    fn live_text_shows_only_the_recording_take() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = isolated_shared(dir.path().join("history.jsonl"));
+        let piece = |text: &str| SpokenPiece {
+            start_ms: 0,
+            end_ms: 100,
+            text: text.into(),
+        };
+        let first = lock(&shared.machine).start().unwrap();
+        shared.publish_live_text(first, &[piece("one"), piece("two")]);
+        assert_eq!(shared.live_text().as_deref(), Some("one two"));
+        lock(&shared.machine).cancel();
+        let second = lock(&shared.machine).start().unwrap();
+        // An old take's late phrase never shows on the new take.
+        assert_eq!(shared.live_text(), None);
+        shared.publish_live_text(first, &[piece("stale")]);
+        assert_eq!(shared.live_text(), None);
+        shared.publish_live_text(second, &[piece("fresh")]);
+        assert_eq!(shared.live_text().as_deref(), Some("fresh"));
+    }
+
+    #[test]
+    fn live_tail_keeps_whole_words_of_multibyte_text() {
+        assert_eq!(live_tail("  short\n\ntext ", 60), "short text");
+        assert_eq!(live_tail("one two three", 8), "three");
+        assert_eq!(live_tail("one two three", 9), "two three");
+        assert_eq!(live_tail("one two three", 10), "two three");
+        assert_eq!(live_tail("café crème brûlée", 8), "brûlée");
+        assert_eq!(live_tail("日本語のテキスト", 4), "テキスト");
+        assert_eq!(live_tail("abcdef", 3), "def");
+        assert_eq!(live_tail("", 4), "");
     }
 
     #[test]
