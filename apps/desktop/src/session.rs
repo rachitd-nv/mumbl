@@ -338,6 +338,12 @@ impl Shared {
         self.repaint();
     }
 
+    /// Holding the worker slot makes a start skip its background prewarm.
+    #[cfg(test)]
+    pub(crate) fn hold_worker(&self) -> MutexGuard<'_, Option<(PathBuf, WorkerClient)>> {
+        lock(&self.worker)
+    }
+
     pub(crate) fn set_error(&self, value: impl Into<String>) {
         *lock(&self.error) = Some(value.into());
         self.repaint();
@@ -395,6 +401,23 @@ impl Shared {
     /// for this take only.
     pub(crate) fn start_take(self: &Arc<Self>, raw: bool) -> Result<u64> {
         let _session = lock(&self.session_gate);
+        // Without a model the whole take would be lost after release.
+        let model = lock(&self.config).model.clone();
+        if !mumbl_asr::model_path(&model).is_file() {
+            self.cue(crate::cues::Cue::Error);
+            *lock(&self.selection_note) = Some(SelectionNote {
+                // The dash pill fits 26 characters.
+                text: "Speech model not installed".into(),
+                failed: true,
+                until: Instant::now() + Duration::from_secs(5),
+            });
+            let message = format!(
+                "{model} is not installed. Download it in Settings → Dictation → Speech model."
+            );
+            // Also for mumblctl starts, whose own error only reaches a terminal.
+            self.set_error(message.clone());
+            bail!(message)
+        }
         let focus = mumbl_platform::focused_window();
         // A rejected start must not change the target of an in-flight result.
         let started = lock(&self.machine).start();
@@ -2112,6 +2135,57 @@ mod tests {
             clearer.join().unwrap();
             assert_eq!(*lock(&shared.history), crate::history::load_from(&path));
         }
+    }
+
+    #[test]
+    fn a_missing_model_refuses_to_start_recording() {
+        const CHILD_HOME: &str = "MUMBL_NO_MODEL_TEST_HOME";
+        if std::env::var_os(CHILD_HOME).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            // A fake parec on an isolated PATH shows whether capture started.
+            let parec = dir.path().join("parec");
+            fs::write(
+                &parec,
+                "#!/bin/sh\n: > \"${0%/*}/recorded\"\nexec /bin/sleep 5\n",
+            )
+            .unwrap();
+            fs::set_permissions(&parec, fs::Permissions::from_mode(0o700)).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "session::tests::a_missing_model_refuses_to_start_recording",
+                ])
+                .env(CHILD_HOME, dir.path())
+                .env("PATH", dir.path())
+                .env("XDG_DATA_HOME", dir.path())
+                .env("XDG_CONFIG_HOME", dir.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(!dir.path().join("recorded").exists(), "parec started");
+            return;
+        }
+        let home = PathBuf::from(std::env::var(CHILD_HOME).unwrap());
+        let shared = isolated_shared(home.join("history.jsonl"));
+        let error = shared.start_take(false).unwrap_err();
+        assert!(error.to_string().contains("Speech model"), "{error}");
+        assert!(
+            lock(&shared.selection_note)
+                .as_ref()
+                .is_some_and(|n| n.failed)
+        );
+        assert!(
+            lock(&shared.error)
+                .as_ref()
+                .is_some_and(|e| e.contains("Speech model"))
+        );
+        assert_eq!(lock(&shared.machine).phase(), SessionPhase::Idle);
+        assert!(lock(&shared.recorder).is_none());
     }
 
     #[test]
