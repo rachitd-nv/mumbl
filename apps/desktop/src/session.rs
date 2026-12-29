@@ -136,6 +136,8 @@ pub(crate) struct Shared {
     last_take_available: AtomicBool,
     pub(crate) model_installing: AtomicBool,
     pub(crate) push_to_talk_ready: AtomicBool,
+    /// A dictation shortcut is held down.
+    pub(crate) shortcut_held: AtomicBool,
     /// Paused from the tray: the shortcut doesn't start a take until resumed.
     /// Not saved, so a restart always listens.
     pub(crate) shortcuts_paused: AtomicBool,
@@ -309,6 +311,7 @@ impl Shared {
             last_take_available: AtomicBool::new(false),
             model_installing: AtomicBool::new(false),
             push_to_talk_ready: AtomicBool::new(false),
+            shortcut_held: AtomicBool::new(false),
             shortcuts_paused: AtomicBool::new(false),
             mouse_release_pending: AtomicBool::new(false),
             hotkey_capture: Mutex::new(None),
@@ -1174,6 +1177,12 @@ impl Shared {
     }
 
     pub(crate) fn begin_delivery(&self) -> DeliveryGuard<'_> {
+        // Pasting lifts held modifiers and presses them again, which would
+        // start a new take with the shortcut that just ended this one.
+        let limit = Instant::now() + Duration::from_secs(2);
+        while self.shortcut_held.load(Ordering::SeqCst) && Instant::now() < limit {
+            thread::sleep(Duration::from_millis(20));
+        }
         DeliveryGuard {
             _clipboard: lock(&self.clipboard),
             _gate: lock(&self.delivery_gate),

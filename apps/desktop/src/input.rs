@@ -377,6 +377,7 @@ impl Shortcuts {
         if let Some(hotkey) = self.held {
             if !self.down.holds(hotkey) {
                 self.held = None;
+                self.shared.shortcut_held.store(false, Ordering::SeqCst);
                 let action = self.latch.release(Instant::now());
                 self.act(action);
             }
@@ -390,6 +391,7 @@ impl Shortcuts {
             return false;
         };
         self.held = Some(hotkey);
+        self.shared.shortcut_held.store(true, Ordering::SeqCst);
         if !press_counts(&self.shared, &mut self.latch, self.started) {
             return true;
         }
@@ -550,7 +552,8 @@ fn grab_mouse_hotkeys(
         [
             Some((config.dictation_hotkey, false)),
             config.raw_dictation_hotkey.map(|hotkey| (hotkey, false)),
-            Some((config.cancel_hotkey, true)),
+            // One that does nothing in this mode stays with the app.
+            cancel_allowed(&config).then_some((config.cancel_hotkey, true)),
             captured.map(|hotkey| (hotkey, false)),
         ]
         .into_iter()
@@ -854,6 +857,7 @@ pub(crate) fn start_push_to_talk(shared: Arc<Shared>) {
         .spawn(move || {
             if let Err(error) = run_x11_input_events(worker.clone()) {
                 worker.push_to_talk_ready.store(false, Ordering::SeqCst);
+                worker.shortcut_held.store(false, Ordering::SeqCst);
                 worker.mouse_release_pending.store(false, Ordering::SeqCst);
                 worker.set_error(format!("push-to-talk unavailable: {error:#}"));
             }
@@ -1094,6 +1098,25 @@ mod tests {
         // Cancel works while the dictation keys are still held.
         let escape = down(hotkey::CTRL | hotkey::SUPER, &[1]);
         assert!(escape.presses(&ctrl_super, Hotkey::ESCAPE, false));
+    }
+
+    #[test]
+    fn a_paste_waits_until_the_shortcut_is_let_go() {
+        let shared = Arc::new(Shared::new());
+        let mut shortcuts = Shortcuts::new(shared.clone());
+        let chord = Hotkey::default().modifiers();
+        // A press that opens no microphone, as the one that ends a take.
+        lock(&shared.config).set_shortcut_mode(ShortcutMode::DoubleTapOnly);
+        assert!(shortcuts.update(down(chord, &[])));
+        let paste = thread::spawn({
+            let shared = shared.clone();
+            move || drop(shared.begin_delivery())
+        });
+        thread::sleep(Duration::from_millis(200));
+        assert!(!paste.is_finished());
+        shortcuts.update(down(hotkey::SUPER, &[]));
+        thread::sleep(Duration::from_millis(200));
+        assert!(paste.is_finished());
     }
 
     /// A take is already recording, so a press that starts one reports an
