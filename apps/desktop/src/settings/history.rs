@@ -43,7 +43,7 @@ impl MumblApp {
                 control_row(
                     ui,
                     "Keep for",
-                    "Older transcripts and their recordings are deleted.",
+                    "Older transcripts are deleted.",
                     120.,
                     |ui| {
                         let response = value_button(ui, "Keep for", keep_for.label(), Icon::Down);
@@ -315,9 +315,11 @@ impl MumblApp {
                 self.history_rewrite_menu(ui, entry);
                 let more = icon_button(ui, Icon::More, "More actions");
                 entry_menu(ui, &more).show(|ui| {
-                    let audio = entry
-                        .audio_in(&self.settings_cache.desktop().snippets)
-                        .filter(|path| path.is_file());
+                    // Before device discovery fills the cache, use the folder delete uses.
+                    let snippets = Some(self.settings_cache.desktop().snippets.clone())
+                        .filter(|dir| !dir.as_os_str().is_empty())
+                        .unwrap_or_else(mumbl_platform::snippets_dir);
+                    let audio = entry.audio_in(&snippets).filter(|path| path.is_file());
                     ui.set_width(if audio.is_some() { 220. } else { 160. });
                     if let Some(audio) = &audio {
                         for (label, play) in

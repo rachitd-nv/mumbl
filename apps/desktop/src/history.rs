@@ -43,7 +43,13 @@ impl HistoryEntry {
         self.audio
             .as_deref()
             .filter(|name| {
-                name.starts_with("snippet-") && name.ends_with(".wav") && !name.contains('/')
+                name.len() < 100
+                    && name.starts_with("snippet-")
+                    && name.ends_with(".wav")
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+                    && !name.contains("..")
             })
             .map(|name| snippets.join(name))
     }
@@ -102,39 +108,28 @@ pub(crate) fn read_all(path: &Path) -> Result<Vec<HistoryEntry>> {
         .collect())
 }
 
-/// Remove saved entries older than `keep_for` allows and return them.
+/// Drop saved entries older than `keep_for` allows; true when any went.
 /// Session-only entries stay until quit, and entries dated after `now`
 /// (the clock moved back) stay too.
 pub(crate) fn drop_expired(
     entries: &mut Vec<HistoryEntry>,
     keep_for: mumbl_core::HistoryKeepFor,
     now: i64,
-) -> Vec<HistoryEntry> {
+) -> bool {
     let Some(max_age) = keep_for.max_age_ms() else {
-        return Vec::new();
+        return false;
     };
-    entries
-        .extract_if(.., |entry| {
-            !entry.memory_only && now.saturating_sub(entry.at) > max_age
-        })
-        .collect()
+    let before = entries.len();
+    entries.retain(|entry| entry.memory_only || now.saturating_sub(entry.at) <= max_age);
+    entries.len() != before
 }
 
-/// Delete the recordings linked to `entries`. Missing files are fine; any
-/// other failure is returned after trying the rest.
-pub(crate) fn delete_audio<'a>(
-    snippets: &Path,
-    entries: impl IntoIterator<Item = &'a HistoryEntry>,
-) -> Result<()> {
-    let mut result = Ok(());
-    for path in entries
-        .into_iter()
-        .filter_map(|entry| entry.audio_in(snippets))
-    {
-        let deleted = delete_file(&path).with_context(|| format!("delete {}", path.display()));
-        result = result.and(deleted);
+/// Delete the entry's linked recording. A missing file is fine.
+pub(crate) fn delete_audio(snippets: &Path, entry: &HistoryEntry) -> Result<()> {
+    match entry.audio_in(snippets) {
+        Some(path) => delete_file(&path).with_context(|| format!("delete {}", path.display())),
+        None => Ok(()),
     }
-    result
 }
 
 fn open(append: bool, path: &Path) -> Result<fs::File> {
@@ -357,18 +352,15 @@ mod tests {
             .map(entry)
             .collect();
         let all = entries.clone();
-        assert!(drop_expired(&mut entries, HistoryKeepFor::Forever, now).is_empty());
+        assert!(!drop_expired(&mut entries, HistoryKeepFor::Forever, now));
         assert_eq!(entries, all);
-        assert_eq!(
-            drop_expired(&mut entries, HistoryKeepFor::Day, now),
-            all[..1]
-        );
+        assert!(drop_expired(&mut entries, HistoryKeepFor::Day, now));
         assert_eq!(entries, all[1..]);
         let mut session = vec![HistoryEntry {
             memory_only: true,
             ..entry(0)
         }];
-        assert!(drop_expired(&mut session, HistoryKeepFor::Week, now).is_empty());
+        assert!(!drop_expired(&mut session, HistoryKeepFor::Week, now));
         assert_eq!(session.len(), 1);
     }
 
@@ -413,18 +405,22 @@ mod tests {
             entry(outside.to_str().unwrap()),
             entry("notes.wav"),
             entry("snippet-1.mp3"),
+            entry("snippet-\u{0}.wav"),
+            entry(&format!("snippet-{}.wav", "1".repeat(300))),
         ];
         assert!(foreign.iter().all(|e| e.audio_in(&snippets).is_none()));
         assert_eq!(
             ours.audio_in(&snippets),
             Some(snippets.join("snippet-1-2-3.wav"))
         );
-        delete_audio(&snippets, foreign.iter().chain([&ours])).unwrap();
+        for entry in foreign.iter().chain([&ours]) {
+            delete_audio(&snippets, entry).unwrap();
+        }
         assert!(outside.exists() && !snippets.join("snippet-1-2-3.wav").exists());
         // Already gone is fine; a file that can't be removed is reported.
-        delete_audio(&snippets, [&ours]).unwrap();
+        delete_audio(&snippets, &ours).unwrap();
         fs::create_dir(snippets.join("snippet-1-2-3.wav")).unwrap();
-        assert!(delete_audio(&snippets, [&ours]).is_err());
+        assert!(delete_audio(&snippets, &ours).is_err());
         let line = serde_json::to_string(&ours).unwrap();
         assert_eq!(serde_json::from_str::<HistoryEntry>(&line).unwrap(), ours);
     }

@@ -237,13 +237,11 @@ impl Shared {
             // Expired lines leave the file in prune_history, once this instance holds its lock.
             // Expire before the cap, so an expired row past it is still noticed.
             let mut saved = crate::history::read_all(&history_path).unwrap_or_default();
-            // Their recordings are deleted there too, never by an instance that may not run.
-            expired_on_disk = !crate::history::drop_expired(
+            expired_on_disk = crate::history::drop_expired(
                 &mut saved,
                 config.history_keep_for,
                 crate::history::now_ms(),
-            )
-            .is_empty();
+            );
             let excess = saved.len().saturating_sub(crate::history::MAX_ENTRIES);
             saved.drain(..excess);
             expired_on_disk |= excess > 0;
@@ -1063,7 +1061,7 @@ impl Shared {
             return Ok(());
         }
         let latest = history.last().cloned();
-        let dropped = !crate::history::drop_expired(history, keep_for, now).is_empty();
+        let dropped = crate::history::drop_expired(history, keep_for, now);
         if dropped {
             if history.last() != latest.as_ref() {
                 // copy-last and paste-last must not fall back to an older entry.
@@ -1077,10 +1075,7 @@ impl Shared {
             // Filter the whole file, like delete_history_entry: memory may hold less.
             let pruned = crate::history::read_all(&self.history_path).and_then(|mut saved| {
                 let before = saved.len();
-                // Recordings first: if one can't go, the file keeps its link for the retry.
-                let expired = crate::history::drop_expired(&mut saved, keep_for, now);
-                crate::history::delete_audio(&mumbl_platform::snippets_dir(), &expired)?;
-                self.refresh_last_snippet();
+                crate::history::drop_expired(&mut saved, keep_for, now);
                 let excess = saved.len().saturating_sub(crate::history::MAX_ENTRIES);
                 saved.drain(..excess);
                 if saved.len() != before {
@@ -1109,9 +1104,10 @@ impl Shared {
             .iter()
             .rposition(|e| e == entry)
             .context("That transcript is no longer in History.")?;
-        // Recording first, so a failure changes nothing and can be retried.
-        crate::history::delete_audio(&mumbl_platform::snippets_dir(), [entry])?;
+        // Recording first: if it can't go, the transcript keeps its link for a retry.
+        let audio = crate::history::delete_audio(&mumbl_platform::snippets_dir(), entry);
         self.refresh_last_snippet();
+        audio?;
         if !entry.memory_only {
             // Filter the file itself, not memory, which may hold less than the file if
             // loading failed. Write first so a failure changes nothing and can be retried.
@@ -2335,24 +2331,6 @@ mod tests {
         shared.delete_history_entry(&entry).unwrap();
         assert!(!snippet.exists());
         assert!(lock(&shared.last_snippet).is_none());
-        // So does letting a saved take expire.
-        shared
-            .update_config(|c| {
-                c.keep_history = true;
-                c.history_keep_for = mumbl_core::HistoryKeepFor::Day;
-            })
-            .unwrap();
-        let old = crate::history::HistoryEntry {
-            at: crate::history::now_ms() - 2 * 86_400_000,
-            ..entry
-        };
-        fs::write(&snippet, b"RIFF").unwrap();
-        crate::history::append_to(&shared.history_path, &old).unwrap();
-        // As after a startup that found it expired on disk.
-        shared.expired_on_disk.store(true, Ordering::SeqCst);
-        shared.prune_history().unwrap();
-        assert!(!snippet.exists());
-        assert!(crate::history::load_from(&shared.history_path).is_empty());
     }
 
     #[test]
