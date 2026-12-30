@@ -796,7 +796,7 @@ fn term(
         .find(|t| t.eq_ignore_ascii_case(word))?;
     let spoken = spoken.to_lowercase();
     let mentions = |text: &str, word: &str| {
-        replace_whole_words(text, word, "\0", &mut Vec::new(), false) != text
+        replace_phrase(text, word, "\0", true, &mut Vec::new(), false) != text
     };
     if replacements.iter().any(|r| {
         let from = r.from.trim().to_lowercase();
@@ -995,7 +995,7 @@ fn clean_tokens(
 
 /// Applies ordered phrase replacements only outside `protected_ranges` so
 /// spliced clipboard literals are never mutated by replacement rules. The first
-/// `capitalize` rules keep the capital of a sentence start in `starts` they replace.
+/// `capitalize` rules, when whole-word, keep the capital of a sentence start.
 fn apply_replacements_preserving(
     text: &str,
     protected_ranges: &[(usize, usize)],
@@ -1007,20 +1007,25 @@ fn apply_replacements_preserving(
     }
     let apply = |start: usize, end: usize| {
         let mut out = text[start..end].to_owned();
-        let mut starts: Vec<usize> = starts
+        let mut starts: Vec<(usize, bool)> = starts
             .iter()
             .filter(|&&s| (start..end).contains(&s))
-            .map(|s| s - start)
+            .map(|s| (s - start, false))
             .collect();
-        for (n, replacement) in replacements.iter().enumerate() {
-            if replacement.whole_word {
-                let from = replacement.from.trim();
-                if !from.is_empty() {
-                    let cap = n < capitalize;
-                    out = replace_whole_words(&out, from, &replacement.to, &mut starts, cap);
-                }
-            } else if !replacement.from.is_empty() {
-                out = replace_substrings(&out, &replacement.from, &replacement.to, &mut starts);
+        for (n, rule) in replacements.iter().enumerate() {
+            let (to, whole) = (&rule.to, rule.whole_word);
+            let from = if whole { rule.from.trim() } else { &rule.from };
+            if !from.is_empty() {
+                // A rule that changes only the case, such as "npm", is there to set it.
+                let recase = from.to_lowercase() == to.to_lowercase();
+                let capital = whole && n < capitalize && !recase && ordinary(to);
+                out = replace_phrase(&out, from, to, whole, &mut starts, capital);
+            }
+        }
+        // Last, so every rule still sees exactly what the earlier ones wrote.
+        for &(i, _) in starts.iter().rev().filter(|s| s.1) {
+            if let Some(c) = out[i..].chars().next() {
+                out.replace_range(i..i + c.len_utf8(), &c.to_uppercase().to_string());
             }
         }
         out
@@ -1056,57 +1061,54 @@ fn match_len(hay: &str, needle: &str) -> Option<usize> {
     }
     Some(chars.next().map_or(hay.len(), |(i, _)| i))
 }
-/// `str::replace`, moving the sentence starts in `starts` to their new offsets.
-fn replace_substrings(text: &str, from: &str, to: &str, starts: &mut Vec<usize>) -> String {
-    let matches: Vec<usize> = text.match_indices(from).map(|(i, _)| i).collect();
-    starts.retain_mut(|start| {
-        let before = matches.partition_point(|&m| m < *start);
-        if before > 0 && matches[before - 1] + from.len() > *start {
-            return false;
-        }
-        *start = *start - before * from.len() + before * to.len();
-        true
-    });
-    text.replace(from, to)
+/// Whether `to` can take a sentence's capital: it opens with a plain word and has
+/// no capitals of its own, unlike "iPhone", "me@example.com" or "src/".
+fn ordinary(to: &str) -> bool {
+    let first = to.split_whitespace().next().unwrap_or_default();
+    first
+        .strip_suffix([',', '.', '!', '?', ';', ':'])
+        .unwrap_or(first)
+        .chars()
+        .all(|c| c.is_alphabetic() || matches!(c, '\'' | '’' | '-'))
+        && !to.chars().any(char::is_uppercase)
 }
-/// `starts` holds the sentence starts `format_tokens` capitalized; they are moved
-/// to their new offsets. With `capitalize`, a `to` that opens with an ordinary
-/// word and has no capitals keeps the one it replaces; "iPhone" and
-/// "me@example.com" stay as typed.
-fn replace_whole_words(
+/// Replaces `from`, matching whole words in any case or else exact substrings.
+/// `starts` holds the sentence starts `format_tokens` capitalized. They move to
+/// their new offsets, and one that is replaced is marked with `capital`.
+fn replace_phrase(
     text: &str,
     from: &str,
     to: &str,
-    starts: &mut Vec<usize>,
-    capitalize: bool,
+    whole_word: bool,
+    starts: &mut Vec<(usize, bool)>,
+    capital: bool,
 ) -> String {
     let word = |c: char| c.is_alphanumeric() || c == '_';
-    let first = to.split_whitespace().next().unwrap_or_default();
-    let ordinary = first
-        .trim_end_matches(|c: char| c.is_ascii_punctuation())
-        .chars()
-        .all(|c| c.is_alphabetic() || matches!(c, '\'' | '’' | '-'));
-    let capitalize = capitalize && ordinary && !to.chars().any(char::is_uppercase);
     let mut out = String::with_capacity(text.len());
     let mut moved = Vec::with_capacity(starts.len());
     let mut i = 0;
     while i < text.len() {
         let rest = &text[i..];
-        let sentence_start = starts.binary_search(&i).is_ok();
-        if sentence_start {
-            moved.push(out.len());
+        let matched = if whole_word {
+            match_len(rest, from).filter(|&len| {
+                text[..i].chars().next_back().is_none_or(|c| !word(c))
+                    && rest[len..].chars().next().is_none_or(|c| !word(c))
+            })
+        } else {
+            rest.starts_with(from).then_some(from.len())
+        };
+        if let Ok(n) = starts.binary_search_by_key(&i, |s| s.0) {
+            moved.push((
+                out.len(),
+                if matched.is_some() {
+                    capital
+                } else {
+                    starts[n].1
+                },
+            ));
         }
-        if text[..i].chars().next_back().is_none_or(|c| !word(c))
-            && let Some(len) = match_len(rest, from)
-            && rest[len..].chars().next().is_none_or(|c| !word(c))
-        {
-            if capitalize && sentence_start {
-                let mut chars = to.chars();
-                out.extend(chars.next().into_iter().flat_map(char::to_uppercase));
-                out.push_str(chars.as_str());
-            } else {
-                out.push_str(to);
-            }
+        if let Some(len) = matched {
+            out.push_str(to);
             i += len;
             continue;
         }
@@ -2249,6 +2251,9 @@ mod tests {
             "me@example.com",
             "https://example.com",
             "src/main.rs",
+            "src/",
+            "len()",
+            "std::",
             "max_retries",
         ] {
             assert_eq!(
@@ -2256,6 +2261,23 @@ mod tests {
                 format!("{to} is here.")
             );
         }
+        // A rule that only sets the case wins over the sentence start.
+        assert_eq!(
+            clean_text("npm install failed", &[rule("NPM", "npm")]),
+            "npm install failed."
+        );
+        // A later rule sees exactly what the earlier one wrote.
+        let address = Replacement {
+            whole_word: false,
+            ..rule("work email", "me@example.com")
+        };
+        assert_eq!(
+            clean_text(
+                "my inbox is down",
+                &[rule("my inbox", "work email"), address]
+            ),
+            "me@example.com is down."
+        );
         // Sounds-like spellings keep the vocabulary's own spelling.
         options.sounds_like = vec![rule("git hub", "github")];
         assert_eq!(
