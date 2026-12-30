@@ -1020,7 +1020,7 @@ fn apply_replacements_preserving(
                     out = replace_whole_words(&out, from, &replacement.to, &mut starts, cap);
                 }
             } else if !replacement.from.is_empty() {
-                out = out.replace(&replacement.from, &replacement.to);
+                out = replace_substrings(&out, &replacement.from, &replacement.to, &mut starts);
             }
         }
         out
@@ -1056,9 +1056,23 @@ fn match_len(hay: &str, needle: &str) -> Option<usize> {
     }
     Some(chars.next().map_or(hay.len(), |(i, _)| i))
 }
+/// `str::replace`, moving the sentence starts in `starts` to their new offsets.
+fn replace_substrings(text: &str, from: &str, to: &str, starts: &mut Vec<usize>) -> String {
+    let matches: Vec<usize> = text.match_indices(from).map(|(i, _)| i).collect();
+    starts.retain_mut(|start| {
+        let before = matches.partition_point(|&m| m < *start);
+        if before > 0 && matches[before - 1] + from.len() > *start {
+            return false;
+        }
+        *start = *start - before * from.len() + before * to.len();
+        true
+    });
+    text.replace(from, to)
+}
 /// `starts` holds the sentence starts `format_tokens` capitalized; they are moved
-/// to their new offsets. With `capitalize`, a lowercase `to` replacing one keeps
-/// the capital; targets with their own capitals, such as "iPhone", stay as typed.
+/// to their new offsets. With `capitalize`, a `to` that opens with an ordinary
+/// word and has no capitals keeps the one it replaces; "iPhone" and
+/// "me@example.com" stay as typed.
 fn replace_whole_words(
     text: &str,
     from: &str,
@@ -1067,6 +1081,12 @@ fn replace_whole_words(
     capitalize: bool,
 ) -> String {
     let word = |c: char| c.is_alphanumeric() || c == '_';
+    let first = to.split_whitespace().next().unwrap_or_default();
+    let ordinary = first
+        .trim_end_matches(|c: char| c.is_ascii_punctuation())
+        .chars()
+        .all(|c| c.is_alphabetic() || matches!(c, '\'' | '’' | '-'));
+    let capitalize = capitalize && ordinary && !to.chars().any(char::is_uppercase);
     let mut out = String::with_capacity(text.len());
     let mut moved = Vec::with_capacity(starts.len());
     let mut i = 0;
@@ -1080,7 +1100,7 @@ fn replace_whole_words(
             && let Some(len) = match_len(rest, from)
             && rest[len..].chars().next().is_none_or(|c| !word(c))
         {
-            if capitalize && sentence_start && !to.chars().any(char::is_uppercase) {
+            if capitalize && sentence_start {
                 let mut chars = to.chars();
                 out.extend(chars.next().into_iter().flat_map(char::to_uppercase));
                 out.push_str(chars.as_str());
@@ -2206,6 +2226,36 @@ mod tests {
             ),
             "Please rename \"Old name?\" mumbl today."
         );
+        // An earlier substring rule moves the sentence starts it shifts.
+        let nyc = Replacement {
+            whole_word: false,
+            ..rule("Boston", "NYC")
+        };
+        let rules = [nyc, rule("mumble", "whisper")];
+        for (input, expected) in [
+            (
+                "we live in Boston. we mumble",
+                "We live in NYC. We whisper.",
+            ),
+            (
+                "we live in Boston. mumble now",
+                "We live in NYC. Whisper now.",
+            ),
+        ] {
+            assert_eq!(clean_text(input, &rules), expected, "{input}");
+        }
+        // Addresses, paths and identifiers are not ordinary words.
+        for to in [
+            "me@example.com",
+            "https://example.com",
+            "src/main.rs",
+            "max_retries",
+        ] {
+            assert_eq!(
+                clean_text("my snippet is here", &[rule("my snippet", to)]),
+                format!("{to} is here.")
+            );
+        }
         // Sounds-like spellings keep the vocabulary's own spelling.
         options.sounds_like = vec![rule("git hub", "github")];
         assert_eq!(

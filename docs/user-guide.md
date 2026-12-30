@@ -361,7 +361,7 @@ Phrase replacements run last, in the order listed. Their output is not interpret
 
 ## Phrase replacements
 
-Enter the phrase your speech model commonly produces on the left and the desired literal text on the right, then press **Add**. Replacements run in order. When a whole-word replacement starts a sentence and its text is all lowercase, its first letter is capitalized while smart punctuation is on, so `gonna` → `going to` still gives "Going to be fine." Text with its own capitals, such as `iPhone`, is kept exactly as typed. Mumbl keeps the unmodified raw transcript for recovery.
+Enter the phrase your speech model commonly produces on the left and the desired literal text on the right, then press **Add**. Replacements run in order. When a whole-word replacement starts a sentence and its text is all lowercase, its first letter is capitalized while smart punctuation is on, so `gonna` → `going to` still gives "Going to be fine." Text with its own capitals, such as `iPhone`, and addresses, paths and identifiers, such as `me@example.com`, are kept exactly as typed. Mumbl keeps the unmodified raw transcript for recovery.
 
 ## Vocabulary
 
