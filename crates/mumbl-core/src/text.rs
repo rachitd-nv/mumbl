@@ -795,7 +795,8 @@ fn term(
         .split_whitespace()
         .find(|t| t.eq_ignore_ascii_case(word))?;
     let spoken = spoken.to_lowercase();
-    let mentions = |text: &str, word: &str| replace_whole_words(text, word, "\0") != text;
+    let mentions =
+        |text: &str, word: &str| replace_whole_words("", text, word, "\0", false) != text;
     if replacements.iter().any(|r| {
         let from = r.from.trim().to_lowercase();
         !from.is_empty()
@@ -981,31 +982,40 @@ fn clean_tokens(
     }
     let (output, protected_ranges) = format_tokens(&ts, options.smart_punctuation);
     // Sounds-like spellings run last and never suppress built-in term casing.
+    let user_rules = replacements.len();
     let replacements: Vec<Replacement> = replacements
         .iter()
         .chain(&options.sounds_like)
         .cloned()
         .collect();
-    apply_replacements_preserving(&output, &protected_ranges, &replacements)
+    let capitalize = if options.smart_punctuation {
+        user_rules
+    } else {
+        0
+    };
+    apply_replacements_preserving(&output, &protected_ranges, &replacements, capitalize)
 }
 
 /// Applies ordered phrase replacements only outside `protected_ranges` so
-/// spliced clipboard literals are never mutated by replacement rules.
+/// spliced clipboard literals are never mutated by replacement rules. The first
+/// `capitalize` whole-word rules keep the capital of a sentence start they replace.
 fn apply_replacements_preserving(
     text: &str,
     protected_ranges: &[(usize, usize)],
     replacements: &[Replacement],
+    capitalize: usize,
 ) -> String {
     if replacements.is_empty() {
         return text.to_owned();
     }
-    let apply = |segment: &str| {
-        let mut out = segment.to_owned();
-        for replacement in replacements {
+    let apply = |start: usize, end: usize| {
+        let mut out = text[start..end].to_owned();
+        for (n, replacement) in replacements.iter().enumerate() {
             if replacement.whole_word {
                 let from = replacement.from.trim();
                 if !from.is_empty() {
-                    out = replace_whole_words(&out, from, &replacement.to);
+                    let to = &replacement.to;
+                    out = replace_whole_words(&text[..start], &out, from, to, n < capitalize);
                 }
             } else if !replacement.from.is_empty() {
                 out = out.replace(&replacement.from, &replacement.to);
@@ -1014,7 +1024,7 @@ fn apply_replacements_preserving(
         out
     };
     if protected_ranges.is_empty() {
-        return apply(text);
+        return apply(0, text.len());
     }
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
@@ -1022,13 +1032,13 @@ fn apply_replacements_preserving(
         let start = start.clamp(cursor, text.len());
         let end = end.clamp(start, text.len());
         if start > cursor {
-            out.push_str(&apply(&text[cursor..start]));
+            out.push_str(&apply(cursor, start));
         }
         out.push_str(&text[start..end]);
         cursor = end;
     }
     if cursor < text.len() {
-        out.push_str(&apply(&text[cursor..]));
+        out.push_str(&apply(cursor, text.len()));
     }
     out
 }
@@ -1044,7 +1054,14 @@ fn match_len(hay: &str, needle: &str) -> Option<usize> {
     }
     Some(chars.next().map_or(hay.len(), |(i, _)| i))
 }
-fn replace_whole_words(text: &str, from: &str, to: &str) -> String {
+/// True when the next word starts a sentence after `head`, as `format_tokens` capitalizes it.
+fn sentence_start(head: &str) -> bool {
+    head.trim().is_empty()
+        || head.ends_with('\n')
+        || (head.ends_with(char::is_whitespace) && crate::ends_sentence(head))
+}
+/// `before` is the text preceding `text`, used only to tell a sentence start.
+fn replace_whole_words(before: &str, text: &str, from: &str, to: &str, capitalize: bool) -> String {
     let word = |c: char| c.is_alphanumeric() || c == '_';
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -1055,14 +1072,10 @@ fn replace_whole_words(text: &str, from: &str, to: &str) -> String {
             && rest[len..].chars().next().is_none_or(|c| !word(c))
         {
             // Keep the capital a sentence start already had; leave cased targets like "iPhone".
-            let sentence_start = text[..i]
-                .trim_end()
-                .chars()
-                .next_back()
-                .is_none_or(|c| matches!(c, '.' | '!' | '?'));
-            if sentence_start
+            if capitalize
                 && rest.starts_with(char::is_uppercase)
                 && !to.chars().any(char::is_uppercase)
+                && sentence_start(&[before, &text[..i]].concat())
             {
                 let mut chars = to.chars();
                 out.extend(chars.next().into_iter().flat_map(char::to_uppercase));
@@ -2139,6 +2152,44 @@ mod tests {
         assert_eq!(
             clean_text("iphone works", &[rule("iphone", "iPhone")]),
             "iPhone works."
+        );
+        // Only a real sentence start keeps its capital.
+        assert_eq!(
+            clean_text(
+                "see https://example.com/file.JSON now",
+                &[rule("json", "yaml")]
+            ),
+            "See https://example.com/file.yaml now."
+        );
+        let mut options = TextCleanupOptions {
+            spoken_clipboard_splice: true,
+            ..TextCleanupOptions::default()
+        };
+        assert_eq!(
+            clean_text_after_with_clipboard(
+                "check my clipboard Mumble for me",
+                &[rule("mumble", "mumbl")],
+                &options,
+                None,
+                Some("Mumble"),
+            ),
+            "Check \"Mumble\" mumbl for me."
+        );
+        // Sounds-like spellings keep the vocabulary's own spelling.
+        options.sounds_like = vec![rule("git hub", "github")];
+        assert_eq!(
+            clean_text_with_options("git hub is down", &[], &options),
+            "github is down."
+        );
+        // Without smart punctuation (Raw style) nothing is capitalized.
+        options.smart_punctuation = false;
+        assert_eq!(
+            clean_text_with_options(
+                "Kube control get pods",
+                &[rule("kube control", "kubectl")],
+                &options
+            ),
+            "kubectl get pods"
         );
         assert_eq!(
             clean_text("ask jira about it", &[rule("jira", "JIRA")]),
