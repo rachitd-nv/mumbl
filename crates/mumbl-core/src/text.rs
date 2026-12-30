@@ -1058,7 +1058,15 @@ fn match_len(hay: &str, needle: &str) -> Option<usize> {
 fn sentence_start(head: &str) -> bool {
     head.trim().is_empty()
         || head.ends_with('\n')
-        || (head.ends_with(char::is_whitespace) && crate::ends_sentence(head))
+        || (head.ends_with(char::is_whitespace)
+            && crate::ends_sentence(head)
+            && head.trim_end().strip_suffix('.').is_none_or(|h| {
+                let word = h
+                    .rsplit(|c: char| !c.is_alphanumeric())
+                    .next()
+                    .unwrap_or("");
+                !abbreviation(&word.to_ascii_lowercase())
+            }))
 }
 /// `before` is the text preceding `text`, used only to tell a sentence start.
 fn replace_whole_words(before: &str, text: &str, from: &str, to: &str, capitalize: bool) -> String {
@@ -1198,6 +1206,27 @@ fn format_tokens(ts: &[Token], smart: bool) -> (String, Vec<(usize, usize)>) {
     }
     (out, protected_ranges)
 }
+/// A word whose following period doesn't end a sentence: "Dr.", "5.", "e.g".
+fn abbreviation(word: &str) -> bool {
+    word.chars().count() <= 1
+        || word.chars().all(|c| c.is_ascii_digit())
+        || matches!(
+            word,
+            "mr" | "mrs"
+                | "ms"
+                | "dr"
+                | "prof"
+                | "sr"
+                | "jr"
+                | "st"
+                | "vs"
+                | "etc"
+                | "eg"
+                | "ie"
+                | "approx"
+                | "no"
+        )
+}
 fn sentence_period(ts: &[Token], i: usize) -> bool {
     if ts[i].text != "." {
         return false;
@@ -1214,26 +1243,7 @@ fn sentence_period(ts: &[Token], i: usize) -> bool {
     if previous.kind != Kind::Word {
         return false;
     }
-    let word = previous.text.to_ascii_lowercase();
-    if word.chars().count() <= 1
-        || word.chars().all(|c| c.is_ascii_digit())
-        || matches!(
-            word.as_str(),
-            "mr" | "mrs"
-                | "ms"
-                | "dr"
-                | "prof"
-                | "sr"
-                | "jr"
-                | "st"
-                | "vs"
-                | "etc"
-                | "eg"
-                | "ie"
-                | "approx"
-                | "no"
-        )
-    {
+    if abbreviation(&previous.text.to_ascii_lowercase()) {
         return false;
     }
     // Adjacent periods belong to an ellipsis, not separate sentence endings.
@@ -2160,6 +2170,10 @@ mod tests {
                 &[rule("json", "yaml")]
             ),
             "See https://example.com/file.yaml now."
+        );
+        assert_eq!(
+            clean_text("ask Dr. Mumble about it", &[rule("mumble", "mumbl")]),
+            "Ask Dr. mumbl about it."
         );
         let mut options = TextCleanupOptions {
             spoken_clipboard_splice: true,
