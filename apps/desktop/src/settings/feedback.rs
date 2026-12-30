@@ -251,6 +251,11 @@ impl SettingsCache {
     }
 
     #[cfg(test)]
+    pub(super) fn fixture_desktop(&mut self) -> &mut Desktop {
+        &mut self.desktop.snapshot
+    }
+
+    #[cfg(test)]
     pub(super) fn fixture_models(&mut self) -> &mut Models {
         &mut self.models.snapshot
     }

@@ -124,11 +124,13 @@ History starts in **Session only** mode. **Keep transcripts after quitting** sav
 
 With it on, **Keep for** sets how long saved transcripts last: **1 day**, **1 week**, **30 days** or **Forever** (the default). Mumbl deletes older ones from memory and disk at startup and then every 30 seconds, and right away when you pick a shorter time. Session-only transcripts stay until you quit.
 
-To remove a single transcript, click **⋯** beside it and choose **Delete transcript**. It is removed from History and from the saved file right away. Its audio snippet, if you save them, stays in the snippets folder. If it was the latest transcript, `mumblctl copy-last` and `paste-last` have nothing to paste until your next dictation, rather than falling back to an older one.
+When **Save audio snippets** is on, each transcript remembers its recording. Click **⋯** beside it and choose **Play recording** to open it in your audio player, or **Copy recording path** to attach it somewhere. The delete item then reads **Delete transcript and recording**. Only that per-transcript delete removes a recording: transcripts that expire, pass the 500-transcript limit or go with **Clear all…** leave theirs in the snippets folder, as do recordings saved before this version. If a recording can't be deleted, for example because the snippets folder is read-only, the transcript stays too and Mumbl shows the error, so you can fix it and try again.
+
+To remove a single transcript, click **⋯** beside it and choose **Delete transcript**. It is removed from History and from the saved file right away, along with its recording if **Save audio snippets** saved one. If it was the latest transcript, `mumblctl copy-last` and `paste-last` have nothing to paste until your next dictation, rather than falling back to an older one.
 
 Search matches the final text, the raw recognition output and the app name. Typing the start of a speech model name, such as `parakeet` or `base`, also finds transcripts made with that model (from this version on), and shows the model beside each match.
 
-Turning retention off clears History and deletes saved copies. Clearing History also removes the current session’s transcript from `mumblctl copy-last`. **Clear all…** covers every entry, even when you have filtered the list. Confirm within four seconds. If deletion fails, use **Clear all…** again after fixing the file permissions. Clearing History leaves audio snippets alone. Audio recording files are kept only when **Audio → Save audio snippets** is enabled.
+Turning retention off clears History and deletes saved copies. Clearing History also removes the current session’s transcript from `mumblctl copy-last`. **Clear all…** covers every entry, even when you have filtered the list. Confirm within four seconds. If deletion fails, use **Clear all…** again after fixing the file permissions. Clearing History, or turning retention off, leaves audio snippets alone. Recordings are saved only while **Audio → Save audio snippets** is on.
 
 Expand **Compare raw & final** on any edited entry to view a highlighted diff between raw recognition output and the final transcript (side by side on wider windows). Click the sparkle icon beside the copy button to **Copy rewritten** text using Prose, Chat, Raw, Polish or Prompt Engineer without modifying the stored History entry.
 
@@ -338,7 +340,7 @@ Enable **Settings → Audio → Save audio snippets**, then dictate normally. Ea
 
 Use **Open latest snippet**, **Copy file path**, or **Open snippets folder** in **Audio** to find the recording and attach it for troubleshooting. Files are saved under `~/.local/share/mumbl/snippets` (or your XDG data directory), with unique filenames. WAV files are mono, 16 kHz, 16-bit PCM, roughly 32 KB per second.
 
-Saving is off by default and the switch applies when you start a recording. Files remain local until you choose to share them. Turning saving off stops new exports; use the snippets folder to delete saved files when you no longer need them. This cannot recover audio from earlier dictations made with saving disabled.
+Saving is off by default and the switch applies when you start a recording. Files remain local until you choose to share them. Turning saving off stops new exports; deleting a transcript from History deletes its recording, and the snippets folder holds the rest until you delete them. This cannot recover audio from earlier dictations made with saving disabled.
 
 ## Text cleanup
 

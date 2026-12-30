@@ -7,7 +7,7 @@ use std::{
     fs,
     io::Write,
     os::unix::fs::OpenOptionsExt,
-    path::Path,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -27,6 +27,10 @@ pub(crate) struct HistoryEntry {
     /// Speech model that recognised it, when known.
     #[serde(default)]
     pub(crate) model: Option<String>,
+    /// File name of the take's recording in the snippets folder, when Save
+    /// audio snippets was on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) audio: Option<String>,
     /// Dictated raw, without cleanup.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) raw_take: bool,
@@ -36,6 +40,23 @@ pub(crate) struct HistoryEntry {
 }
 
 impl HistoryEntry {
+    /// The recording's path under `snippets`. Only names Mumbl generates are
+    /// accepted, so a hand-edited history file can't point anywhere else.
+    pub(crate) fn audio_in(&self, snippets: &Path) -> Option<PathBuf> {
+        self.audio
+            .as_deref()
+            .filter(|name| {
+                name.len() < 100
+                    && name.starts_with("snippet-")
+                    && name.ends_with(".wav")
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+                    && !name.contains("..")
+            })
+            .map(|name| snippets.join(name))
+    }
+
     /// Case-insensitive match on the final and raw text and the app, or a model
     /// name that starts with the query. `query` must already be lowercase.
     pub(crate) fn matches(&self, query: &str) -> bool {
@@ -104,6 +125,14 @@ pub(crate) fn drop_expired(
     let before = entries.len();
     entries.retain(|entry| entry.memory_only || now.saturating_sub(entry.at) <= max_age);
     entries.len() != before
+}
+
+/// Delete the entry's linked recording. A missing file is fine.
+pub(crate) fn delete_audio(snippets: &Path, entry: &HistoryEntry) -> Result<()> {
+    match entry.audio_in(snippets) {
+        Some(path) => delete_file(&path).with_context(|| format!("delete {}", path.display())),
+        None => Ok(()),
+    }
 }
 
 fn open(append: bool, path: &Path) -> Result<fs::File> {
@@ -240,10 +269,10 @@ mod tests {
     fn entries_round_trip_and_tolerate_old_fields() {
         let entry: HistoryEntry = serde_json::from_str(r#"{"at":1,"text":"hi"}"#).unwrap();
         assert_eq!(entry.raw, "");
-        assert!(entry.app.is_none() && entry.model.is_none());
+        assert!(entry.app.is_none() && entry.model.is_none() && entry.audio.is_none());
         assert!(!entry.memory_only);
         let encoded = serde_json::to_string(&entry).unwrap();
-        assert!(!encoded.contains("memory_only"));
+        assert!(!encoded.contains("memory_only") && !encoded.contains("audio"));
         assert_eq!(
             serde_json::from_str::<HistoryEntry>(&encoded).unwrap(),
             entry
@@ -263,6 +292,7 @@ mod tests {
             raw: String::new(),
             app: None,
             model: None,
+            audio: None,
             raw_take: false,
             memory_only: false,
         };
@@ -316,6 +346,7 @@ mod tests {
             raw: String::new(),
             app: None,
             model: None,
+            audio: None,
             raw_take: false,
             memory_only: false,
         };
@@ -347,6 +378,7 @@ mod tests {
             raw: "ship it friday period".into(),
             app: Some("Slack".into()),
             model: Some("parakeet-unified-en".into()),
+            audio: None,
             raw_take: false,
             memory_only: false,
         };
@@ -355,5 +387,49 @@ mod tests {
         }
         assert!(entry.matches_model("parakeet") && !entry.matches_model("slack"));
         assert!(!entry.matches("monday") && !entry.matches("unified"));
+    }
+
+    #[test]
+    fn recordings_resolve_only_inside_the_snippets_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let snippets = dir.path().join("snippets");
+        fs::create_dir(&snippets).unwrap();
+        let entry = |audio: &str| HistoryEntry {
+            at: 1,
+            text: String::new(),
+            raw: String::new(),
+            app: None,
+            model: None,
+            audio: Some(audio.into()),
+            raw_take: false,
+            memory_only: false,
+        };
+        let ours = entry("snippet-1-2-3.wav");
+        let outside = dir.path().join("snippet-x.wav");
+        fs::write(snippets.join("snippet-1-2-3.wav"), b"RIFF").unwrap();
+        fs::write(&outside, b"RIFF").unwrap();
+        let foreign = [
+            entry("../snippet-x.wav"),
+            entry(outside.to_str().unwrap()),
+            entry("notes.wav"),
+            entry("snippet-1.mp3"),
+            entry("snippet-\u{0}.wav"),
+            entry(&format!("snippet-{}.wav", "1".repeat(300))),
+        ];
+        assert!(foreign.iter().all(|e| e.audio_in(&snippets).is_none()));
+        assert_eq!(
+            ours.audio_in(&snippets),
+            Some(snippets.join("snippet-1-2-3.wav"))
+        );
+        for entry in foreign.iter().chain([&ours]) {
+            delete_audio(&snippets, entry).unwrap();
+        }
+        assert!(outside.exists() && !snippets.join("snippet-1-2-3.wav").exists());
+        // Already gone is fine; a file that can't be removed is reported.
+        delete_audio(&snippets, &ours).unwrap();
+        fs::create_dir(snippets.join("snippet-1-2-3.wav")).unwrap();
+        assert!(delete_audio(&snippets, &ours).is_err());
+        let line = serde_json::to_string(&ours).unwrap();
+        assert_eq!(serde_json::from_str::<HistoryEntry>(&line).unwrap(), ours);
     }
 }
