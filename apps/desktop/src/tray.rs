@@ -6,7 +6,7 @@ use ksni::blocking::TrayMethods;
 use mumbl_core::ControlCommand;
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     thread,
 };
 
@@ -15,6 +15,8 @@ const AUTOSTART_FILE: &str = "io.mumbl.Mumbl.desktop";
 #[derive(Debug)]
 enum Action {
     Command(ControlCommand),
+    /// Pause (true) or resume the dictation shortcut.
+    PauseShortcuts(bool),
     Quit,
     Failed(String),
 }
@@ -24,6 +26,7 @@ struct MumblTray {
     models: Vec<(&'static str, &'static str)>,
     active: String,
     launch_at_login: bool,
+    shortcuts_paused: bool,
     /// Quitting now would throw away the take in progress.
     busy: bool,
     config_home: PathBuf,
@@ -46,6 +49,7 @@ pub(crate) fn spawn(shared: Arc<Shared>) {
         models: Vec::new(),
         active: String::new(),
         launch_at_login: false,
+        shortcuts_paused: false,
         busy: false,
         config_home,
         system_autostart: system_autostart_dirs(),
@@ -58,6 +62,7 @@ pub(crate) fn spawn(shared: Arc<Shared>) {
             tray.models =
                 installed_models(&tray.active, |name| mumbl_asr::model_path(name).is_file());
             tray.launch_at_login = launch_at_login(&tray.config_home, &tray.system_autostart);
+            tray.shortcuts_paused = shared.shortcuts_paused.load(Ordering::SeqCst);
             tray.busy = take_unfinished(&shared);
         }),
     };
@@ -86,6 +91,9 @@ fn act(shared: &Arc<Shared>, action: Action) {
                     report(&shared, response.message);
                 }
             });
+        }
+        Action::PauseShortcuts(paused) => {
+            shared.shortcuts_paused.store(paused, Ordering::SeqCst);
         }
         Action::Failed(message) => {
             report(shared, message);
@@ -144,8 +152,13 @@ impl ksni::Tray for MumblTray {
         "io.mumbl.Mumbl".into()
     }
 
+    /// Shown on hover by most panels, so a forgotten pause is visible.
     fn title(&self) -> String {
-        "Mumbl".into()
+        if self.shortcuts_paused {
+            "Mumbl (shortcuts paused)".into()
+        } else {
+            "Mumbl".into()
+        }
     }
 
     fn icon_name(&self) -> String {
@@ -214,6 +227,21 @@ impl ksni::Tray for MumblTray {
             item("Paste last dictation", || {
                 Action::Command(ControlCommand::PasteLast)
             }),
+            StandardItem {
+                label: if self.shortcuts_paused {
+                    "Resume shortcuts"
+                } else {
+                    "Pause shortcuts"
+                }
+                .into(),
+                activate: Box::new(|tray: &mut Self| {
+                    // Flipped here too, so the label is right before the next reload.
+                    tray.shortcuts_paused = !tray.shortcuts_paused;
+                    (tray.act)(Action::PauseShortcuts(tray.shortcuts_paused));
+                }),
+                ..Default::default()
+            }
+            .into(),
             MenuItem::Separator,
             SubMenu {
                 label: "Speech model".into(),
@@ -340,6 +368,7 @@ mod tests {
             models: installed_models("tiny.en", |name| name == mumbl_asr::PARAKEET_MODEL),
             active: "tiny.en".into(),
             launch_at_login: false,
+            shortcuts_paused: false,
             busy: false,
             config_home: config_home.to_owned(),
             system_autostart: vec![system],
@@ -378,11 +407,15 @@ mod tests {
         assert_eq!(names, [mumbl_asr::PARAKEET_MODEL, "tiny.en"]);
         click(&mut tray, "Open Settings");
         click(&mut tray, "Paste last dictation");
+        click(&mut tray, "Pause shortcuts");
+        assert_eq!(tray.title(), "Mumbl (shortcuts paused)");
+        click(&mut tray, "Resume shortcuts");
+        assert_eq!(tray.title(), "Mumbl");
         click(&mut tray, "Quit Mumbl");
         tray.activate(0, 0);
         assert_eq!(
             format!("{:?}", seen.lock().unwrap()),
-            "[Command(Show), Command(PasteLast), Quit, Command(Show)]"
+            "[Command(Show), Command(PasteLast), PauseShortcuts(true), PauseShortcuts(false), Quit, Command(Show)]"
         );
         let (mut tray, seen) = self::tray(dir.path());
         tray.busy = true;
@@ -404,6 +437,15 @@ mod tests {
                 mumbl_asr::PARAKEET_MODEL
             )
         );
+    }
+
+    #[test]
+    fn pause_shortcuts_sets_the_flag_the_listeners_read() {
+        let shared = Arc::new(Shared::new());
+        act(&shared, Action::PauseShortcuts(true));
+        assert!(shared.shortcuts_paused.load(Ordering::SeqCst));
+        act(&shared, Action::PauseShortcuts(false));
+        assert!(!shared.shortcuts_paused.load(Ordering::SeqCst));
     }
 
     #[test]

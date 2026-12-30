@@ -136,9 +136,16 @@ pub(crate) struct Shared {
     last_take_available: AtomicBool,
     pub(crate) model_installing: AtomicBool,
     pub(crate) push_to_talk_ready: AtomicBool,
+    /// A dictation shortcut is held down.
+    pub(crate) shortcut_held: AtomicBool,
+    /// Paused from the tray: the shortcut doesn't start a take until resumed.
+    /// Not saved, so a restart always listens.
+    pub(crate) shortcuts_paused: AtomicBool,
     /// A recording was started by holding the dash; the X11 input thread stops
     /// it when the left button is released anywhere on screen.
     pub(crate) mouse_release_pending: AtomicBool,
+    /// The shortcut Settings is recording, fed by the global listener.
+    pub(crate) hotkey_capture: Mutex<Option<crate::input::HotkeyCapture>>,
     /// The global listener and the Settings window can receive the same Escape.
     pub(crate) escape_cancelled_at: Mutex<Option<Instant>>,
     /// X server time of the last click or plain keystroke, which clears or
@@ -304,7 +311,10 @@ impl Shared {
             last_take_available: AtomicBool::new(false),
             model_installing: AtomicBool::new(false),
             push_to_talk_ready: AtomicBool::new(false),
+            shortcut_held: AtomicBool::new(false),
+            shortcuts_paused: AtomicBool::new(false),
             mouse_release_pending: AtomicBool::new(false),
+            hotkey_capture: Mutex::new(None),
             escape_cancelled_at: Mutex::new(None),
             last_deselect_input: AtomicU32::new(0),
             show_settings_requested: AtomicBool::new(false),
@@ -332,6 +342,12 @@ impl Shared {
     pub(crate) fn notify(&self, text: &'static str) {
         *lock(&self.notice) = Some((text, Instant::now()));
         self.repaint();
+    }
+
+    /// Holding the worker slot makes a start skip its background prewarm.
+    #[cfg(test)]
+    pub(crate) fn hold_worker(&self) -> MutexGuard<'_, Option<(PathBuf, WorkerClient)>> {
+        lock(&self.worker)
     }
 
     pub(crate) fn set_error(&self, value: impl Into<String>) {
@@ -380,17 +396,30 @@ impl Shared {
     }
 
     pub(crate) fn start_recording(self: &Arc<Self>) -> Result<()> {
-        self.start_recording_with_id().map(|_| ())
-    }
-
-    pub(crate) fn start_recording_with_id(self: &Arc<Self>) -> Result<u64> {
-        self.start_take(false)
+        self.start_take(false).map(|_| ())
     }
 
     /// `raw` skips cleanup, phrase replacements, Transforms and the signature
     /// for this take only.
     pub(crate) fn start_take(self: &Arc<Self>, raw: bool) -> Result<u64> {
         let _session = lock(&self.session_gate);
+        // Without a model the whole take would be lost after release.
+        let model = lock(&self.config).model.clone();
+        if !mumbl_asr::model_path(&model).is_file() {
+            self.cue(crate::cues::Cue::Error);
+            *lock(&self.selection_note) = Some(SelectionNote {
+                // The dash pill fits 26 characters.
+                text: "Speech model not installed".into(),
+                failed: true,
+                until: Instant::now() + Duration::from_secs(5),
+            });
+            let message = format!(
+                "{model} is not installed. Download it in Settings → Dictation → Speech model."
+            );
+            // Also for mumblctl starts, whose own error only reaches a terminal.
+            self.set_error(message.clone());
+            bail!(message)
+        }
         let focus = mumbl_platform::focused_window();
         // A rejected start must not change the target of an in-flight result.
         let started = lock(&self.machine).start();
@@ -418,6 +447,9 @@ impl Shared {
                     .take_chunks()
                     .context("recorder did not provide a chunk stream")?;
                 let buffer = recorder.buffer().context("recording buffer is missing")?;
+                if !self.onboarding_active.load(Ordering::SeqCst) {
+                    crate::transforms::preload(&config.transforms);
+                }
                 let shared = self.clone();
                 let pump = thread::Builder::new()
                     .name("mumbl-chunk-pump".into())
@@ -758,6 +790,7 @@ impl Shared {
             previous.as_deref(),
             clipboard_splice.as_deref(),
         )?;
+        transcript.raw_take = config.raw_take;
         transcript.cleaned = if config.raw_take {
             // The words as heard: no spacing rules, and no join to the last take.
             transcript.raw.trim().to_owned()
@@ -861,7 +894,7 @@ impl Shared {
         if !is_current() {
             bail!("session was cancelled");
         }
-        if self.automatic_paste_allowed() {
+        if self.can_paste() {
             let target = lock(&self.focus_target).take();
             // The live setting: it may change while a take records.
             let restore = !lock(&self.config).keep_on_clipboard;
@@ -1016,6 +1049,7 @@ impl Shared {
             app,
             model,
             audio,
+            raw_take: transcript.raw_take,
             memory_only: !keep_on_disk,
         };
         history.push(entry.clone());
@@ -1165,7 +1199,19 @@ impl Shared {
         !self.config_load_failed
     }
 
+    /// Ask after [`Self::begin_delivery`]. Pasting around a shortcut that is
+    /// still held would press it again and start a take.
+    pub(crate) fn can_paste(&self) -> bool {
+        self.automatic_paste_allowed() && !self.shortcut_held.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn begin_delivery(&self) -> DeliveryGuard<'_> {
+        // Pasting lifts held modifiers and presses them again, which would
+        // start a new take with the shortcut that just ended this one.
+        let limit = Instant::now() + Duration::from_secs(2);
+        while self.shortcut_held.load(Ordering::SeqCst) && Instant::now() < limit {
+            thread::sleep(Duration::from_millis(20));
+        }
         DeliveryGuard {
             _clipboard: lock(&self.clipboard),
             _gate: lock(&self.delivery_gate),
@@ -1245,7 +1291,7 @@ impl Shared {
         if !idle() {
             bail!("Dictation started or History was cleared.");
         }
-        let outcome = if self.automatic_paste_allowed() {
+        let outcome = if self.can_paste() {
             let restore = !lock(&self.config).keep_on_clipboard;
             mumbl_platform::deliver_text_to_checked(&text, target.as_ref(), idle, restore)?
         } else {
@@ -1586,6 +1632,47 @@ mod tests {
     }
 
     #[test]
+    fn a_cancelled_request_is_not_retried_on_another_worker() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let shared = isolated_shared(dir.path().join("history.jsonl"));
+        let worker = dir.path().join("fake-worker");
+        let received = dir.path().join("received");
+        fs::write(
+            &worker,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' '{{\"id\":0,\"ok\":true,\"text\":\"ready:test\",\"error\":null}}'\nIFS= read -r request\n: >'{}'\ncat >/dev/null\n",
+                received.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+        let model = dir.path().join("model.bin");
+        // ETXTBSY, as in an_idle_worker_unloads_only_after_the_chosen_minutes.
+        let client = (0..50)
+            .find_map(|_| {
+                WorkerClient::spawn(&worker, &model)
+                    .inspect_err(|_| thread::sleep(Duration::from_millis(20)))
+                    .ok()
+            })
+            .expect("fake worker starts");
+        *lock(&shared.worker) = Some((model.clone(), client));
+        let id = lock(&shared.machine).start().unwrap();
+        let request = WorkerRequest::whole_file(id, dir.path().join("audio.raw"), None);
+        let error = thread::scope(|scope| {
+            let result = scope.spawn(|| shared.transcribe_with_worker(&model, &request));
+            while !received.exists() && !result.is_finished() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            lock(&shared.machine).cancel();
+            result.join().unwrap().unwrap_err()
+        });
+        // A retry would fail on the missing model file instead.
+        assert_eq!(error.to_string(), "inference request was cancelled");
+        assert!(lock(&shared.worker).is_none());
+    }
+
+    #[test]
     fn a_pinned_microphone_or_the_setting_decides_the_bluetooth_fallback() {
         let shared = isolated_shared(tempfile::tempdir().unwrap().path().join("h.jsonl"));
         let mut config = UserConfig::default();
@@ -1610,6 +1697,7 @@ mod tests {
             session_id: id,
             raw: format!("raw {id}"),
             cleaned: format!("clean {id}"),
+            raw_take: false,
         }
     }
 
@@ -1652,6 +1740,7 @@ mod tests {
             app: None,
             model: None,
             audio: None,
+            raw_take: false,
             memory_only: false,
         };
         append_to(&shared.history_path, &old(now_ms() - 8 * day, "stale")).unwrap();
@@ -2132,6 +2221,57 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_model_refuses_to_start_recording() {
+        const CHILD_HOME: &str = "MUMBL_NO_MODEL_TEST_HOME";
+        if std::env::var_os(CHILD_HOME).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            // A fake parec on an isolated PATH shows whether capture started.
+            let parec = dir.path().join("parec");
+            fs::write(
+                &parec,
+                "#!/bin/sh\n: > \"${0%/*}/recorded\"\nexec /bin/sleep 5\n",
+            )
+            .unwrap();
+            fs::set_permissions(&parec, fs::Permissions::from_mode(0o700)).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "session::tests::a_missing_model_refuses_to_start_recording",
+                ])
+                .env(CHILD_HOME, dir.path())
+                .env("PATH", dir.path())
+                .env("XDG_DATA_HOME", dir.path())
+                .env("XDG_CONFIG_HOME", dir.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(!dir.path().join("recorded").exists(), "parec started");
+            return;
+        }
+        let home = PathBuf::from(std::env::var(CHILD_HOME).unwrap());
+        let shared = isolated_shared(home.join("history.jsonl"));
+        let error = shared.start_take(false).unwrap_err();
+        assert!(error.to_string().contains("Speech model"), "{error}");
+        assert!(
+            lock(&shared.selection_note)
+                .as_ref()
+                .is_some_and(|n| n.failed)
+        );
+        assert!(
+            lock(&shared.error)
+                .as_ref()
+                .is_some_and(|e| e.contains("Speech model"))
+        );
+        assert_eq!(lock(&shared.machine).phase(), SessionPhase::Idle);
+        assert!(lock(&shared.recorder).is_none());
+    }
+
+    #[test]
     fn chunk_pump_uses_worker_context_and_finishes_session() {
         const CHILD_HOME: &str = "MUMBL_CHUNK_PUMP_TEST_HOME";
         if std::env::var_os(CHILD_HOME).is_none() {
@@ -2524,6 +2664,8 @@ mod tests {
         // exactly as heard: no splice, signature, capitals, spacing or join.
         let delivered = run("[ -f my clipboard ] um", Some("Firefox"), true);
         assert_eq!(delivered, "[ -f my clipboard ] um");
+        let marked: Vec<_> = lock(&shared.history).iter().map(|e| e.raw_take).collect();
+        assert_eq!(marked, [false, true]);
 
         // Revoking spoken_clipboard_splice mid-recording prevents reading the clipboard at completion.
         fs::write(&clipboard, "secret-token").unwrap();

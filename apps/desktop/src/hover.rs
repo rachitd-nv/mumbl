@@ -403,9 +403,10 @@ impl MumblApp {
                     .frame(egui::Frame::new().fill(theme::WINDOW).inner_margin(18))
                     .show(ui, |ui| {
                         ui.heading("Scratchpad");
-                        ui.label(
-                            "Write here or dictate with Super + Ctrl. Kept until you quit Mumbl.",
-                        );
+                        ui.label(format!(
+                            "Write here or dictate with {}. Kept until you quit Mumbl.",
+                            lock(&self.shared.config).dictation_hotkey.label()
+                        ));
                         ui.add_space(10.0);
                         let busy = self.scratchpad_job.is_some();
                         ui.add_enabled_ui(!busy, |ui| {

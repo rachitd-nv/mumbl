@@ -1230,6 +1230,12 @@ mod tests {
 
     fn exercise_dash(listener_ready: bool) {
         let shared = Arc::new(Shared::new());
+        // Recording refuses to start without an installed model.
+        let model = mumbl_asr::model_path(&lock(&shared.config).model);
+        // Only ever inside the child's temporary HOME, never a real model.
+        assert!(model.starts_with(std::env::var("HOME").unwrap()));
+        fs::create_dir_all(model.parent().unwrap()).unwrap();
+        fs::write(&model, b"fake model").unwrap();
         shared
             .push_to_talk_ready
             .store(listener_ready, Ordering::SeqCst);
@@ -1272,6 +1278,9 @@ mod tests {
         assert!(!shared.mouse_release_pending.load(Ordering::SeqCst));
         assert!(lock(&shared.recorder).is_none());
 
+        // Hold the worker slot so starting skips the background prewarm,
+        // which cannot load the placeholder model.
+        let worker = shared.hold_worker();
         draw(&mut app, vec![button(true)]);
         assert!(app.mouse_recording);
         assert!(!shared.mouse_release_pending.load(Ordering::SeqCst));
@@ -1282,6 +1291,7 @@ mod tests {
             lock(&shared.error).is_none(),
             "held button retriggered recording"
         );
+        drop(worker);
         draw(&mut app, vec![button(false)]);
         assert!(!app.mouse_recording);
         assert!(lock(&shared.recorder).is_none());

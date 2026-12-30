@@ -99,7 +99,7 @@ All live in [`settings/widgets.rs`](../apps/desktop/src/settings/widgets.rs). Re
 | Enter button | `enter_button` | A primary button that Enter also triggers; shows a return key |
 | Quiet button | `quiet_button` | Secondary actions: Use, Refresh, Cancel |
 | Subtle button | `subtle_button` | Text-only actions that should recede, such as Remove |
-| Value button | `value_button` | Opens a picker, showing its current value |
+| Value button | `value_button` | Opens a picker, showing its current value. A shortcut's records new keys in place: focus ring, live value in `ACCENT_TEXT`, a cross to cancel. Keys that can't be used turn the ring, the value and the reason in the row's description `DANGER`; a saved shortcut gets a status mark |
 | Switch | `switch`, `toggle` | On and off settings; animated thumb |
 | Segmented | `segmented` | Two to four mutually exclusive options, as one pill |
 | Text field | `text_field` | Single-line input with standard padding |
@@ -151,14 +151,14 @@ Rules:
 
 ### Settings page
 
-Sidebar on the window backdrop, a raised `SIDEBAR` pane, a 56-pt header with the page title and live status on the right, then sections of groups. While recording, the header's rule fills with `ACCENT_TEXT` in step with the voice.
+Sidebar on the window backdrop, a raised `SIDEBAR` pane, a 56-pt header with the page title and live status on the right, then sections of groups. Messages dock in a strip at the bottom of the pane, which shortens the page's scroll area instead of moving its controls. While recording, the header's rule fills with `ACCENT_TEXT` in step with the voice.
 
 ![Dictation page](../apps/desktop/tests/settings/Dictation-780.png)
 
 ### Feedback
 
 - One prominent recovery action per problem, as a primary button.
-- Errors appear as a `DANGER` banner at 10% tint with a View error link; notices fade after six seconds; neither moves page controls.
+- Errors appear as a `DANGER` banner at 10% tint with a View error link; notices go after six seconds. Both sit in the strip under the page, so neither moves page controls.
 - Busy states name the phase in words ("Writing it down…") beside a mark.
 
 ![Error banner](../apps/desktop/tests/settings/Error-620.png)

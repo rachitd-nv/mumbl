@@ -116,10 +116,12 @@ impl MumblApp {
                         shell::follow_keyboard_focus(ui);
                     });
             });
-        let escape_for_recording = (phase == SessionPhase::Recording
-            && crate::input::escape_cancels(&lock(&self.shared.config)))
-            || lock(&self.shared.escape_cancelled_at)
-                .is_some_and(|at| at.elapsed() < Duration::from_millis(250));
+        let escape_for_recording = (phase == SessionPhase::Recording && {
+            let config = lock(&self.shared.config);
+            config.cancel_hotkey == mumbl_core::Hotkey::ESCAPE
+                && crate::input::cancel_allowed(&config)
+        }) || lock(&self.shared.escape_cancelled_at)
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(250));
         if dialog.response.should_close()
             || (!dialog.any_popup_open && dialog.backdrop_response.clicked())
         {

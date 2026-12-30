@@ -393,10 +393,39 @@ fn transform_body_at(
     if !is_current() {
         bail!("Transform cancelled.");
     }
-    // A loopback endpoint alone does not guarantee local inference: Ollama
-    // also serves cloud models and renamed remote aliases. Check metadata
-    // before sending any user text.
+    check_local_model(config, url, &is_current)?;
     let timeout_secs = config.clamped_timeout_secs();
+    response_text(&ollama_request(url, &body, timeout_secs, &is_current)?)
+}
+
+/// Loads the transform model while a take records, so the take doesn't wait
+/// for it afterwards: Ollama unloads a model after 5 idle minutes. Failures
+/// are left for the transform itself to report.
+pub(crate) fn preload(config: &TransformConfig) {
+    if config.enabled && config.auto_apply && !config.model.trim().is_empty() {
+        let config = config.clone();
+        thread::spawn(move || preload_at(&config, OLLAMA_CHAT_URL));
+    }
+}
+
+fn preload_at(config: &TransformConfig, url: &str) -> Result<()> {
+    // Never cancelled: dropping the request aborts the load, and the next take
+    // would start it over.
+    check_local_model(config, url, &|| true)?;
+    // A chat request without messages only loads the model.
+    let body = serde_json::json!({"model": config.model.trim()});
+    ollama_request(url, &body, config.clamped_timeout_secs(), &|| true)?;
+    Ok(())
+}
+
+/// A loopback endpoint alone does not guarantee local inference: Ollama
+/// also serves cloud models and renamed remote aliases. Check metadata
+/// before sending any user text.
+fn check_local_model(
+    config: &TransformConfig,
+    url: &str,
+    is_current: &impl Fn() -> bool,
+) -> Result<()> {
     let show_url = format!(
         "{}/show",
         url.strip_suffix("/chat")
@@ -405,11 +434,10 @@ fn transform_body_at(
     let metadata = ollama_request(
         &show_url,
         &serde_json::json!({"model": config.model.trim()}),
-        timeout_secs.min(10),
-        &is_current,
+        config.clamped_timeout_secs().min(10),
+        is_current,
     )?;
-    validate_local_model(&metadata)?;
-    response_text(&ollama_request(url, &body, timeout_secs, &is_current)?)
+    validate_local_model(&metadata)
 }
 
 fn validate_local_model(bytes: &[u8]) -> Result<()> {
@@ -658,27 +686,25 @@ fn transform_highlighted(
         bail!("Dictation started.");
     }
     // Terminals paste at the cursor instead of replacing the highlight.
-    let outcome = if moved
-        || !shared.automatic_paste_allowed()
-        || !mumbl_platform::replaces_selection(target.as_ref())
-    {
-        mumbl_platform::copy_text(&text)?;
-        DeliveryOutcome::ManualRequired
-    } else {
-        // Copying and restoring focus can also take seconds. Check again
-        // before the paste key, with the result already on the clipboard.
-        let restore = !lock(&shared.config).keep_on_clipboard;
-        mumbl_platform::deliver_text_with_paste_check(
-            &text,
-            target.as_ref(),
-            idle,
-            || {
-                moved = selection_changed();
-                !moved
-            },
-            restore,
-        )?
-    };
+    let outcome =
+        if moved || !shared.can_paste() || !mumbl_platform::replaces_selection(target.as_ref()) {
+            mumbl_platform::copy_text(&text)?;
+            DeliveryOutcome::ManualRequired
+        } else {
+            // Copying and restoring focus can also take seconds. Check again
+            // before the paste key, with the result already on the clipboard.
+            let restore = !lock(&shared.config).keep_on_clipboard;
+            mumbl_platform::deliver_text_with_paste_check(
+                &text,
+                target.as_ref(),
+                idle,
+                || {
+                    moved = selection_changed();
+                    !moved
+                },
+                restore,
+            )?
+        };
     match outcome {
         DeliveryOutcome::Attempted => {
             // The paste replaced a selection, not continued an earlier dictation.
@@ -884,6 +910,9 @@ fn transform_whole_field(shared: &Shared, target: Option<FocusTarget>) -> Result
     let _delivery = shared.begin_delivery();
     if !idle() {
         bail!("Dictation started.");
+    }
+    if !shared.can_paste() {
+        return copy_fallback_preserving_unavailable(&result, "Shortcut held; copied.");
     }
     let input_changed =
         || shared.last_deselect_input.load(Ordering::SeqCst) != input_before_capture;
@@ -1433,7 +1462,7 @@ impl MumblApp {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 ui.label(muted("or press").size(12.5));
-                                key_cap(ui, "Win");
+                                key_cap(ui, "Super");
                                 ui.label(muted("+").size(12.5));
                                 key_cap(ui, "R");
                             });
@@ -1452,7 +1481,7 @@ impl MumblApp {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             ui.label(muted("or press").size(12.5));
-                            key_cap(ui, "Win");
+                            key_cap(ui, "Super");
                             ui.label(muted("+").size(12.5));
                             key_cap(ui, "Shift");
                             ui.label(muted("+").size(12.5));
@@ -1717,6 +1746,48 @@ mod tests {
             "My custom instructions"
         );
         assert_eq!(request_body(&config, text)["messages"][1]["content"], text);
+    }
+    #[test]
+    fn preload_loads_a_local_model_without_text_and_skips_a_remote_one() {
+        use std::net::TcpListener;
+        for (metadata, expected) in [
+            (r#"{"model_info":{"general.architecture":"test"}}"#, 2),
+            (r#"{"remote_model":"cloud-model"}"#, 1),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/api/chat", listener.local_addr().unwrap());
+            let server = thread::spawn(move || {
+                for path in ["show", "chat"].into_iter().take(expected) {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    let mut received = Vec::new();
+                    let mut buffer = [0; 4096];
+                    while !received.ends_with(br#"{"model":"test"}"#) {
+                        let count = socket.read(&mut buffer).unwrap();
+                        assert!(count > 0, "unexpected body");
+                        received.extend_from_slice(&buffer[..count]);
+                    }
+                    assert!(received.starts_with(format!("POST /api/{path} ").as_bytes()));
+                    write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{metadata}",
+                        metadata.len()
+                    )
+                    .unwrap();
+                }
+                listener
+            });
+            let config = TransformConfig {
+                model: "test".into(),
+                ..Default::default()
+            };
+            assert_eq!(preload_at(&config, &url).is_ok(), expected == 2);
+            let listener = server.join().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            assert!(listener.accept().is_err(), "unexpected extra request");
+        }
     }
     #[test]
     fn local_http_request_and_cancellation() {

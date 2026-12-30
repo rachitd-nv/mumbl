@@ -28,7 +28,7 @@ New profiles start with Parakeet Unified English. Upgrading preserves your saved
 
 Open **7 more models** for the other option, the multilingual Parakeet models below, and the English-only Whisper models Tiny (`tiny.en`, 75 MB), Base (`base.en`, 142 MB), Small (`small.en`, 466 MB) and Medium (`medium.en`, 1.5 GB). English-only models preserve your language preference for the next time you use a multilingual model.
 
-**Download** installs and selects a model. **Use** switches to an installed model. Open **…** beside an installed model to verify or repair it. Repairing another model also selects it. To remove a model, first switch to another one. The command `mumblctl install-model NAME` installs a verified copy without changing your selection.
+**Download** installs and selects a model. **Use** switches to an installed model. Open **…** beside an installed model to verify or repair it. Repairing another model also selects it. To remove a model, first switch to another one. The command `mumblctl install-model NAME` installs a verified copy without changing your selection. Until the selected model is installed, the dictation shortcut shows **Speech model not installed** on the dash, with the error cue if sound cues are on, instead of recording a take that could not be transcribed.
 
 From a terminal, with Mumbl running:
 
@@ -54,7 +54,7 @@ mumblctl settings set text_cleanup.remove_fillers false
 mumblctl settings set language null          # back to detecting the language
 ```
 
-`set` takes a JSON value, or plain text for text settings. Each change is saved right away and acts like its control in Settings: `compute_device` reloads the model, `shortcut_mode` takes `hold`, `tap`, `hold_or_double_tap` or `double_tap_only`, and `language` takes a code Settings offers or `null`. Settings that hold lists are changed elsewhere: phrase replacements and app styles in Settings, and the vocabulary in Settings or with `mumblctl vocabulary`. Switch models with `mumblctl model use`, and pick the microphone in Settings. Change **Keep transcripts after quitting** and **Keep for** in Settings, since both can delete saved transcripts.
+`set` takes a JSON value, or plain text for text settings. Each change is saved right away and acts like its control in Settings: `compute_device` reloads the model, `shortcut_mode` takes `hold`, `tap`, `hold_or_double_tap` or `double_tap_only`, `dictation_hotkey`, `raw_dictation_hotkey` and `cancel_hotkey` take a [shortcut](#change-the-shortcuts) such as `Ctrl+Alt+J`, and `language` takes a code Settings offers or `null`. Settings that hold lists are changed elsewhere: phrase replacements and app styles in Settings, and the vocabulary in Settings or with `mumblctl vocabulary`. Switch models with `mumblctl model use`, and pick the microphone in Settings. Change **Keep transcripts after quitting** and **Keep for** in Settings, since both can delete saved transcripts.
 
 ### Parakeet Unified English
 
@@ -93,7 +93,9 @@ The Settings sidebar and **Diagnostics → Copy diagnostics** show the build. `v
    - **Hold or double-tap**: holding works as above. Double-tap the chord to keep recording until your next press. A single quick tap ends its take after the double-tap window (0.4 s), like a short hold.
    - **Double-tap**: double-tap the chord to start and press it once to finish. Holding or a single tap does nothing, so the chord never opens the microphone by accident.
 
-   In every mode except **Hold**, Escape cancels the recording. In **Hold**, turn on **Audio → Recording → Escape cancels in Hold mode** to cancel with Escape too, including takes started from the dash or `mumblctl toggle`. On Wayland, Escape is seen only with [keyboard access](#enable-wayland-hold-to-talk). **Hold or tap** is the former **Tap to toggle** switch, and an older Mumbl still reads it. Older Mumbl versions treat the double-tap modes as **Hold**.
+   To use other keys, see [Change the shortcuts](#change-the-shortcuts).
+
+   In every mode except **Hold**, Escape (or the cancel shortcut you chose) cancels the recording. In **Hold**, turn on **Audio → Recording → Escape cancels in Hold mode** to cancel with it too, including takes started from the dash or `mumblctl toggle`. On Wayland, Escape is seen only with [keyboard access](#enable-wayland-hold-to-talk). **Hold or tap** is the former **Tap to toggle** switch, and an older Mumbl still reads it. Older Mumbl versions treat the double-tap modes as **Hold**.
 5. The dash expands into a live volume waveform while recording and a small pulsing indicator while transcribing. Mumbl then copies the cleaned text and attempts automatic paste when the current desktop supports it. A recording stops by itself after 30 minutes, and what you said is still transcribed. Automatic transforms and voice prompts skip takes longer than about 1,000 words (or 1,000 characters in Chinese or Japanese) and insert them as dictated, because a local model could cut them short.
 
    To move the dash, choose **Dictation → Recording → Indicator**: **Bottom** (the default) or **Top**. Top needs an X display, which GNOME and KDE Wayland sessions provide through XWayland.
@@ -147,7 +149,7 @@ is missing, use **Insert last transcript**.
 
 ## Tray icon
 
-Where the panel shows tray icons (KDE Plasma, Ubuntu's GNOME with its AppIndicator extension, and most other desktops), Mumbl adds one. Click it to open Settings, or open its menu for **Open Settings**, **Paste last dictation**, a **Speech model** list of your installed models, **Launch at login** and **Quit Mumbl**. Choosing a model switches to it as `mumblctl model use` does. If an action fails, Settings opens to show why. **Quit Mumbl** is greyed out while you dictate, so a click can't throw away a take. **Launch at login** writes Mumbl's own entry, `io.mumbl.Mumbl.desktop`, in `~/.config/autostart`; turning it off marks that entry hidden, which also overrides the entry the .deb installs for every user, and reinstalling with `install-user.sh` keeps it off. On a desktop without a tray, such as plain GNOME, Mumbl runs as before without the icon.
+Where the panel shows tray icons (KDE Plasma, Ubuntu's GNOME with its AppIndicator extension, and most other desktops), Mumbl adds one. Click it to open Settings, or open its menu for **Open Settings**, **Paste last dictation**, **Pause shortcuts**, a **Speech model** list of your installed models, **Launch at login** and **Quit Mumbl**. Choosing a model switches to it as `mumblctl model use` does. If an action fails, Settings opens to show why. **Quit Mumbl** is greyed out while you dictate, so a click can't throw away a take. **Pause shortcuts** stops the dictation shortcuts from starting a take, for a game or a meeting where you press those keys for other things. A take you started with the shortcut before pausing still finishes with it as usual, and the dash, the GNOME toggle shortcut and `mumblctl` still start dictation. The item then reads **Resume shortcuts**, and the icon's name reads **Mumbl (shortcuts paused)** where the panel shows it on hover. Mumbl always starts listening again after a restart. **Launch at login** writes Mumbl's own entry, `io.mumbl.Mumbl.desktop`, in `~/.config/autostart`; turning it off marks that entry hidden, which also overrides the entry the .deb installs for every user, and reinstalling with `install-user.sh` keeps it off. On a desktop without a tray, such as plain GNOME, Mumbl runs as before without the icon.
 
 ## Local text transforms
 
@@ -177,7 +179,9 @@ text now, open Scratchpad, enter your text, and click **Prompt Engineer**. To
 transform each new dictation, enable **Auto-apply to dictation** in the menu.
 
 Auto-apply is off by default. When enabled, the selected transform runs after
-recognition and cleanup, before delivery. Cancellation prevents late output from
+recognition and cleanup, before delivery. Mumbl loads the Ollama model when you
+start recording, because Ollama unloads it after 5 idle minutes by default; no
+text is sent until you finish. Cancellation prevents late output from
 being pasted. If Ollama is unavailable or a transform fails, the original text
 remains in history and no automatic paste occurs. Original recognition text is
 retained separately from successful transformed output.
@@ -234,6 +238,28 @@ highlight after you click away, so highlight the text right before pressing
 paste. Terminals can't replace highlighted text, so there highlighted rewrites
 are copied for you to paste.
 
+## Change the shortcuts
+
+Open **Settings → Dictation** and click a shortcut. Press the new keys, which show as they go down, and let go to save them. If they can't be used, the row turns red, says why and waits for others. Escape, the cross or a click elsewhere keeps the current shortcut. **Reset** or **Clear** goes back to the default.
+
+- **Hold to dictate** (`dictation_hotkey`): Ctrl + Super by default. Every **Shortcut mode** works with it.
+- **Raw dictation** (`raw_dictation_hotkey`): not set by default. It works like the dictation shortcut, but that take skips cleanup, replacements and Transforms, as `mumblctl start --raw` does. History marks it **Raw**.
+- **Cancel recording** (`cancel_hotkey`): Escape by default. It also works while you hold the dictation keys, but not with other modifiers, so Alt + Escape is still the desktop's.
+
+A shortcut is two or more of Ctrl, Alt, Shift and Super, or one key with or without them. A key that types or moves the cursor needs Super, or Ctrl and Alt together: apps use nearly every other combination, such as Ctrl + `Z`. F4, F6 to F9, F13 to F24, Insert, Pause and Scroll Lock work alone; apps use the other function keys. Mumbl refuses a shortcut that overlaps another of its own, the Ctrl + `V`, Ctrl + Shift + `V`, Ctrl + `C` and Ctrl + `A` it presses for you, or, on GNOME, the four that [`mumblctl bind-gnome`](#add-the-gnome-shortcut) adds. It also refuses shortcuts desktops use by default, such as Alt + Tab, Alt + F4, Super + `L` and Print Screen, and on GNOME ones such as Super + `A` and Ctrl + Alt + `D`. It can't see shortcuts you added or changed in your desktop's settings, or unusual ones in your apps.
+
+On X11 the two thumb buttons of a mouse work too, as **Mouse 4** and **Mouse 5** (X11 itself calls them 8 and 9). While one is a Mumbl shortcut, other apps no longer get it, so a browser doesn't go Back when you dictate. They get it back while the shortcuts are paused, and a cancel button is Mumbl's only during a recording. X11 also holds back other clicks and scrolling while you keep the button down, so click the text field first, or use a hands-free **Shortcut mode**. Keyboard shortcuts still reach the app you are typing in, so pick one it doesn't use. On X11, letters follow the keyboard layout in use, also when you switch it, and other keys go by their place on a US keyboard. On Wayland all of them do, and only the left Alt key counts, since the right one is AltGr on many keyboards.
+
+From a terminal:
+
+```bash
+mumblctl settings set dictation_hotkey "Mouse 4"
+mumblctl settings set raw_dictation_hotkey Shift+F9
+mumblctl settings set raw_dictation_hotkey null      # no raw shortcut
+```
+
+An older Mumbl ignores these settings and listens for Ctrl + Super.
+
 ## Add the GNOME shortcut
 
 Run this once after installing the package:
@@ -242,11 +268,11 @@ Run this once after installing the package:
 mumblctl bind-gnome
 ```
 
-This optional command adds four shortcuts: Windows-logo key + `T` starts and stops hands-free dictation (`mumblctl toggle`), Windows-logo key + `R` transforms the highlighted text with the selected mode (`mumblctl transform`), Windows-logo key + Shift + `R` cleans and transforms the entire focused field (`mumblctl transform-field`), and `Ctrl` + `Alt` + `V` pastes the last dictation again into the focused field (`mumblctl paste-last`). It refuses a key GNOME already uses and names the setting that has it; if only `Ctrl` + `Alt` + `V` is taken, it adds the other three and skips that one. Running it again keeps your other custom shortcuts. Super + Ctrl hold-to-talk does not require this command. The GNOME toggle is a separate shortcut. Mumbl must already be running.
+This optional command adds four shortcuts: Windows-logo key + `T` starts and stops hands-free dictation (`mumblctl toggle`), Windows-logo key + `R` transforms the highlighted text with the selected mode (`mumblctl transform`), Windows-logo key + Shift + `R` cleans and transforms the entire focused field (`mumblctl transform-field`), and `Ctrl` + `Alt` + `V` pastes the last dictation again into the focused field (`mumblctl paste-last`). It refuses a key GNOME already uses and names the setting that has it; if only `Ctrl` + `Alt` + `V` is taken, it adds the other three and skips that one. Running it again keeps your other custom shortcuts. Hold-to-talk, whatever its shortcut, does not require this command. The GNOME toggle is a separate shortcut. Mumbl must already be running.
 
 ## Enable Wayland hold-to-talk
 
-On Wayland, Mumbl needs read access to keyboard event devices to detect when Super or Ctrl is released while another app has focus. This opt-in system rule gives the active desktop user access to **all raw keyboard events**, including typed keys. Enable it only if you accept that access for processes running as your user.
+On Wayland, Mumbl needs read access to keyboard event devices to detect when the shortcut is pressed and released while another app has focus. This opt-in system rule gives the active desktop user access to **all raw keyboard events**, including typed keys. Enable it only if you accept that access for processes running as your user.
 
 For a Debian package installation, run:
 
@@ -337,7 +363,7 @@ Phrase replacements run last, in the order listed. Their output is not interpret
 
 ## Phrase replacements
 
-Enter the phrase your speech model commonly produces on the left and the desired literal text on the right, then press **Add**. Replacements run in order. Mumbl keeps the unmodified raw transcript for recovery.
+Enter the phrase your speech model commonly produces on the left and the desired literal text on the right, then press **Add**. Replacements run in order. With **Smart punctuation** on, a **Whole words only** replacement that starts a sentence and has no capitals is capitalized, so `gonna` → `going to` gives "Going to be fine." These stay exactly as typed: text with its own capitals, such as `iPhone`; addresses, paths and calls, such as `me@example.com`, `src/` or `len()`; and a rule that changes only the case, such as `NPM` → `npm`. A replacement that opens with a plain lowercase word, such as `kubectl`, `git commit` or `dbg!`, does get the capital; use the **Raw** app style where you dictate commands. Mumbl keeps the unmodified raw transcript for recovery.
 
 ## Vocabulary
 
@@ -377,7 +403,7 @@ mumblctl transcribe interview.mp3 --model large-v3-turbo-q5_0 --language de --js
 
 Mumbl reads WAV, MP3, M4A, MP4 and MOV (AAC audio), FLAC, Ogg Vorbis, MKV and WebM (Vorbis audio, not Opus), AIFF and CAF files, and uses the audio track of a video. It transcribes with your current speech model, language and vocabulary unless you pass `--model` or `--language`, and prints the recognised text without cleanup. `--json` prints `{"text": …, "model": …, "language": …}` instead. The model must be installed; Mumbl itself doesn't need to be running. Nothing is pasted, copied or saved to History, and the converted audio has no file name on disk, so nothing is left behind even if you press Ctrl+C. Long recordings are sent to the model 30 seconds at a time, so a word spoken exactly at a 30-second mark can be split. If the recording contains no speech, the command prints a message and exits with status 4.
 
-You can also drag recordings from your file manager onto any Mumbl Settings page except first-run setup and the model comparison. Mumbl transcribes each one in the background the same way and writes the text to a new file beside it, `meeting.txt` for `meeting.m4a`. It never overwrites a file: if `meeting.txt` exists it writes `meeting (2).txt`. A line at the top of the page says when the file is written, or why it failed. While one drop is transcribing, Mumbl ignores further drops until it finishes. Dropping needs an X11 session or XWayland, which GNOME and KDE Wayland sessions provide. The file is transcribed by a second copy of the speech model, so it briefly uses extra memory if your model is already loaded.
+You can also drag recordings from your file manager onto any Mumbl Settings page except first-run setup and the model comparison. Mumbl transcribes each one in the background the same way and writes the text to a new file beside it, `meeting.txt` for `meeting.m4a`. It never overwrites a file: if `meeting.txt` exists it writes `meeting (2).txt`. A line at the bottom of the window says when the file is written, or why it failed. If it is too long to fit, scroll it with the mouse or Page Up and Page Down. While one drop is transcribing, Mumbl ignores further drops until it finishes. Dropping needs an X11 session or XWayland, which GNOME and KDE Wayland sessions provide. The file is transcribed by a second copy of the speech model, so it briefly uses extra memory if your model is already loaded.
 
 ## Diagnostics and recovery
 

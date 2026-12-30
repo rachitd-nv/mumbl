@@ -154,6 +154,8 @@ pub(crate) struct SettingsCache {
     frozen: bool,
     pub(super) focus: Option<Destination>,
     pub(super) more_models: bool,
+    /// The shortcut just changed, to confirm it in its row.
+    pub(super) hotkey_saved: Option<(crate::input::HotkeySlot, Instant)>,
     pub(super) history_epoch: u64,
     pub(super) retry_clear: bool,
     pub(super) pending_copy: Option<Receiver<Copied>>,

@@ -407,9 +407,15 @@ fn set_setting(shared: &Arc<Shared>, key: &str, value: &str) -> Result<String> {
         "shortcut_mode" => shared.update_config(|c| c.set_shortcut_mode(next.shortcut_mode()))?,
         _ => {
             let mut failed = None;
-            shared.update_config(|c| match c.with_setting(key, value) {
-                Ok(changed) => *c = changed,
-                Err(error) => failed = Some(error),
+            shared.update_config(|c| {
+                let checked = c.with_setting(key, value).and_then(|next| {
+                    crate::input::check_hotkeys(&next, c, crate::input::is_x11())?;
+                    Ok(next)
+                });
+                match checked {
+                    Ok(changed) => *c = changed,
+                    Err(error) => failed = Some(error),
+                }
             })?;
             if let Some(error) = failed {
                 bail!(error)
@@ -895,6 +901,11 @@ mod tests {
         assert!(set("shortcut_mode", "tap").ok);
         assert!(lock(&shared.config).tap_to_toggle);
 
+        assert!(set("dictation_hotkey", "alt+ctrl+j").ok);
+        assert!(set("raw_dictation_hotkey", "Shift+F9").ok);
+        let hotkey = lock(&shared.config).dictation_hotkey;
+        assert_eq!(hotkey.to_string(), "Ctrl+Alt+J");
+
         assert!(set("language", "de").ok);
         assert!(set("language", "null").ok);
         assert_eq!(lock(&shared.config).language, None);
@@ -911,6 +922,9 @@ mod tests {
             ("nope", "1", "Unknown setting"),
             ("indicator_position", "sideways", "Invalid value"),
             ("vocabulary", "[]", "several values"),
+            ("dictation_hotkey", "d", "needs Super or Ctrl + Alt"),
+            ("dictation_hotkey", "Shift+F9", "used for"),
+            ("cancel_hotkey", "Shift+F9", "used for"),
         ] {
             let refused = set(key, value);
             assert!(

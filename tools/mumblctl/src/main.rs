@@ -1,5 +1,8 @@
 use anyhow::{Context, Result, bail};
-use mumbl_core::{ControlCommand, ControlResponse};
+use mumbl_core::{
+    ControlCommand, ControlResponse,
+    hotkey::{GNOME_PASTE_LAST, GNOME_TOGGLE, GNOME_TRANSFORM, GNOME_TRANSFORM_FIELD},
+};
 use std::{
     io::{BufRead, BufReader, Write},
     os::unix::net::UnixStream,
@@ -310,7 +313,7 @@ fn bind_gnome() -> Result<()> {
             binding.trim()
         ));
     }
-    for binding in ["<Super>t", "<Super>r", "<Shift><Super>r"] {
+    for binding in [GNOME_TOGGLE, GNOME_TRANSFORM, GNOME_TRANSFORM_FIELD] {
         if let Some(owner) = binding_owner(&settings, binding) {
             bail!(
                 "{binding} is already used by {owner}. Free it in GNOME Settings → Keyboard, or add a Mumbl shortcut by hand."
@@ -321,19 +324,19 @@ fn bind_gnome() -> Result<()> {
         "mumbl",
         "Mumbl: toggle dictation",
         &format!("{} toggle", shell_quote(&mumblctl)),
-        "<Super>t",
+        GNOME_TOGGLE,
     )?;
     bind_gnome_shortcut(
         "mumbl-transform",
         "Mumbl: transform highlighted text",
         &format!("{} transform", shell_quote(&mumblctl)),
-        "<Super>r",
+        GNOME_TRANSFORM,
     )?;
     bind_gnome_shortcut(
         "mumbl-transform-field",
         "Mumbl: transform whole field",
         &format!("{} transform-field", shell_quote(&mumblctl)),
-        "<Shift><Super>r",
+        GNOME_TRANSFORM_FIELD,
     )?;
     // Optional: a taken Ctrl+Alt+V must not cost the three main shortcuts.
     // GNOME may spell Ctrl as <Primary> or <Ctrl>, in either order.
@@ -352,7 +355,7 @@ fn bind_gnome() -> Result<()> {
                 "mumbl-paste-last",
                 "Mumbl: paste last dictation",
                 &format!("{} paste-last", shell_quote(&mumblctl)),
-                "<Control><Alt>v",
+                GNOME_PASTE_LAST,
             )?;
             "  Ctrl+Alt+V           paste the last dictation again\n".to_owned()
         }

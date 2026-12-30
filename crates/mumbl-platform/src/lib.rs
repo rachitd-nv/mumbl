@@ -984,7 +984,13 @@ fn copy_with_command(command: &str, text: &str) -> Result<()> {
     if command == "xclip" {
         copy_with_args(command, &["-selection", "clipboard"], text.as_bytes())
     } else {
-        copy_with_args(command, &[], text.as_bytes())
+        // Without a type wl-copy sniffs the content: "From ..." becomes
+        // application/mbox and editors find no plain text to paste.
+        copy_with_args(
+            command,
+            &["--type", "text/plain;charset=utf-8"],
+            text.as_bytes(),
+        )
     }
 }
 
@@ -2125,6 +2131,30 @@ mod tests {
             .find(|error| !error.to_string().contains("Text file busy"))
             .unwrap();
         assert!(error.to_string().contains("clipboard-denied"), "{error}");
+    }
+
+    #[test]
+    fn wayland_text_copy_names_the_text_type() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("fake-wl-copy");
+        let out = dir.path().join("out");
+        fs::write(
+            &helper,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"${0%/*}/out.args\"\ncat > \"${0%/*}/out\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let text = "From here, café\n\n";
+        // Another test's fork can briefly hold the just-written script open (ETXTBSY).
+        (0..50)
+            .map(|_| copy_with_command(helper.to_str().unwrap(), text))
+            .find(|result| !matches!(result, Err(e) if e.to_string().contains("Text file busy")))
+            .unwrap()
+            .unwrap();
+        let args = fs::read_to_string(out.with_extension("args")).unwrap();
+        assert_eq!(args, "--type\ntext/plain;charset=utf-8\n");
+        assert_eq!(fs::read_to_string(&out).unwrap(), text);
     }
 
     #[test]
