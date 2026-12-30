@@ -795,8 +795,9 @@ fn term(
         .split_whitespace()
         .find(|t| t.eq_ignore_ascii_case(word))?;
     let spoken = spoken.to_lowercase();
-    let mentions =
-        |text: &str, word: &str| replace_whole_words("", text, word, "\0", false) != text;
+    let mentions = |text: &str, word: &str| {
+        replace_whole_words(text, word, "\0", &mut Vec::new(), false) != text
+    };
     if replacements.iter().any(|r| {
         let from = r.from.trim().to_lowercase();
         !from.is_empty()
@@ -980,7 +981,7 @@ fn clean_tokens(
     if !substantive && !explicit_command && originally_substantive {
         return String::new();
     }
-    let (output, protected_ranges) = format_tokens(&ts, options.smart_punctuation);
+    let (output, protected_ranges, starts) = format_tokens(&ts, options.smart_punctuation);
     // Sounds-like spellings run last and never suppress built-in term casing.
     let user_rules = replacements.len();
     let replacements: Vec<Replacement> = replacements
@@ -988,34 +989,35 @@ fn clean_tokens(
         .chain(&options.sounds_like)
         .cloned()
         .collect();
-    let capitalize = if options.smart_punctuation {
-        user_rules
-    } else {
-        0
-    };
-    apply_replacements_preserving(&output, &protected_ranges, &replacements, capitalize)
+    let rules = (&replacements[..], user_rules);
+    apply_replacements_preserving(&output, &protected_ranges, &starts, rules)
 }
 
 /// Applies ordered phrase replacements only outside `protected_ranges` so
 /// spliced clipboard literals are never mutated by replacement rules. The first
-/// `capitalize` whole-word rules keep the capital of a sentence start they replace.
+/// `capitalize` rules keep the capital of a sentence start in `starts` they replace.
 fn apply_replacements_preserving(
     text: &str,
     protected_ranges: &[(usize, usize)],
-    replacements: &[Replacement],
-    capitalize: usize,
+    starts: &[usize],
+    (replacements, capitalize): (&[Replacement], usize),
 ) -> String {
     if replacements.is_empty() {
         return text.to_owned();
     }
     let apply = |start: usize, end: usize| {
         let mut out = text[start..end].to_owned();
+        let mut starts: Vec<usize> = starts
+            .iter()
+            .filter(|&&s| (start..end).contains(&s))
+            .map(|s| s - start)
+            .collect();
         for (n, replacement) in replacements.iter().enumerate() {
             if replacement.whole_word {
                 let from = replacement.from.trim();
                 if !from.is_empty() {
-                    let to = &replacement.to;
-                    out = replace_whole_words(&text[..start], &out, from, to, n < capitalize);
+                    let cap = n < capitalize;
+                    out = replace_whole_words(&out, from, &replacement.to, &mut starts, cap);
                 }
             } else if !replacement.from.is_empty() {
                 out = out.replace(&replacement.from, &replacement.to);
@@ -1054,37 +1056,31 @@ fn match_len(hay: &str, needle: &str) -> Option<usize> {
     }
     Some(chars.next().map_or(hay.len(), |(i, _)| i))
 }
-/// True when the next word starts a sentence after `head`, as `format_tokens` capitalizes it.
-fn sentence_start(head: &str) -> bool {
-    head.trim().is_empty()
-        || head.ends_with('\n')
-        || (head.ends_with(char::is_whitespace)
-            && crate::ends_sentence(head)
-            && head.trim_end().strip_suffix('.').is_none_or(|h| {
-                let word = h
-                    .rsplit(|c: char| !c.is_alphanumeric())
-                    .next()
-                    .unwrap_or("");
-                !abbreviation(&word.to_ascii_lowercase())
-            }))
-}
-/// `before` is the text preceding `text`, used only to tell a sentence start.
-fn replace_whole_words(before: &str, text: &str, from: &str, to: &str, capitalize: bool) -> String {
+/// `starts` holds the sentence starts `format_tokens` capitalized; they are moved
+/// to their new offsets. With `capitalize`, a lowercase `to` replacing one keeps
+/// the capital; targets with their own capitals, such as "iPhone", stay as typed.
+fn replace_whole_words(
+    text: &str,
+    from: &str,
+    to: &str,
+    starts: &mut Vec<usize>,
+    capitalize: bool,
+) -> String {
     let word = |c: char| c.is_alphanumeric() || c == '_';
     let mut out = String::with_capacity(text.len());
+    let mut moved = Vec::with_capacity(starts.len());
     let mut i = 0;
     while i < text.len() {
         let rest = &text[i..];
+        let sentence_start = starts.binary_search(&i).is_ok();
+        if sentence_start {
+            moved.push(out.len());
+        }
         if text[..i].chars().next_back().is_none_or(|c| !word(c))
             && let Some(len) = match_len(rest, from)
             && rest[len..].chars().next().is_none_or(|c| !word(c))
         {
-            // Keep the capital a sentence start already had; leave cased targets like "iPhone".
-            if capitalize
-                && rest.starts_with(char::is_uppercase)
-                && !to.chars().any(char::is_uppercase)
-                && sentence_start(&[before, &text[..i]].concat())
-            {
+            if capitalize && sentence_start && !to.chars().any(char::is_uppercase) {
                 let mut chars = to.chars();
                 out.extend(chars.next().into_iter().flat_map(char::to_uppercase));
                 out.push_str(chars.as_str());
@@ -1098,12 +1094,16 @@ fn replace_whole_words(before: &str, text: &str, from: &str, to: &str, capitaliz
         out.push(c);
         i += c.len_utf8();
     }
+    *starts = moved;
     out
 }
 
-fn format_tokens(ts: &[Token], smart: bool) -> (String, Vec<(usize, usize)>) {
+/// Returns the text, the spliced clipboard ranges, and the byte offsets of the
+/// sentence starts it capitalized.
+fn format_tokens(ts: &[Token], smart: bool) -> (String, Vec<(usize, usize)>, Vec<usize>) {
     let mut out = String::new();
     let mut protected_ranges = Vec::new();
+    let mut starts = Vec::new();
     let mut pending_space = false;
     let mut capitalize = true;
     let mut after_sentence_period = false;
@@ -1174,6 +1174,7 @@ fn format_tokens(ts: &[Token], smart: bool) -> (String, Vec<(usize, usize)>) {
             if let Some(c) = word.chars().next().filter(|c| c.is_alphabetic()) {
                 word.replace_range(..c.len_utf8(), &c.to_uppercase().to_string());
             }
+            starts.push(out.len());
             out.push_str(&word);
             capitalize = false;
         } else {
@@ -1204,28 +1205,7 @@ fn format_tokens(ts: &[Token], smart: bool) -> (String, Vec<(usize, usize)>) {
     if smart {
         finish_paragraph(&mut out, last_was_spliced, paragraph_has_non_spliced);
     }
-    (out, protected_ranges)
-}
-/// A word whose following period doesn't end a sentence: "Dr.", "5.", "e.g".
-fn abbreviation(word: &str) -> bool {
-    word.chars().count() <= 1
-        || word.chars().all(|c| c.is_ascii_digit())
-        || matches!(
-            word,
-            "mr" | "mrs"
-                | "ms"
-                | "dr"
-                | "prof"
-                | "sr"
-                | "jr"
-                | "st"
-                | "vs"
-                | "etc"
-                | "eg"
-                | "ie"
-                | "approx"
-                | "no"
-        )
+    (out, protected_ranges, starts)
 }
 fn sentence_period(ts: &[Token], i: usize) -> bool {
     if ts[i].text != "." {
@@ -1243,7 +1223,26 @@ fn sentence_period(ts: &[Token], i: usize) -> bool {
     if previous.kind != Kind::Word {
         return false;
     }
-    if abbreviation(&previous.text.to_ascii_lowercase()) {
+    let word = previous.text.to_ascii_lowercase();
+    if word.chars().count() <= 1
+        || word.chars().all(|c| c.is_ascii_digit())
+        || matches!(
+            word.as_str(),
+            "mr" | "mrs"
+                | "ms"
+                | "dr"
+                | "prof"
+                | "sr"
+                | "jr"
+                | "st"
+                | "vs"
+                | "etc"
+                | "eg"
+                | "ie"
+                | "approx"
+                | "no"
+        )
+    {
         return false;
     }
     // Adjacent periods belong to an ellipsis, not separate sentence endings.
@@ -2144,17 +2143,35 @@ mod tests {
             clean_text("cat concatenate Cat.", &[rule("cat", "dog")]),
             "Dog concatenate dog."
         );
-        assert_eq!(
-            clean_text("gonna be fine", &[rule("gonna", "going to")]),
-            "Going to be fine."
-        );
-        assert_eq!(
-            clean_text(
-                "mumble is great. mumble rocks, Mumble too",
-                &[rule("mumble", "mumbl")]
+        // A replacement keeps the capital of a sentence start, and only there.
+        let gonna = [rule("gonna", "going to")];
+        for (input, expected) in [
+            ("gonna be fine", "Going to be fine."),
+            (
+                "we meet at five period gonna be late",
+                "We meet at 5. Going to be late.",
             ),
-            "Mumbl is great. Mumbl rocks, mumbl too."
-        );
+            (
+                "first, gonna buy milk, second, gonna call mom",
+                "1. Going to buy milk\n2. Going to call mom",
+            ),
+        ] {
+            assert_eq!(clean_text(input, &gonna), expected, "{input}");
+        }
+        let mumble = [rule("mumble", "mumbl")];
+        for (input, expected) in [
+            (
+                "mumble is great. mumble rocks, Mumble too",
+                "Mumbl is great. Mumbl rocks, mumbl too.",
+            ),
+            ("ask Dr. Mumble about it", "Ask Dr. mumbl about it."),
+            (
+                "ask Dr. new line Mumble for help",
+                "Ask Dr.\nmumbl for help.",
+            ),
+        ] {
+            assert_eq!(clean_text(input, &mumble), expected, "{input}");
+        }
         assert_eq!(
             clean_text("js is fun", &[rule("js", "JavaScript")]),
             "JavaScript is fun."
@@ -2163,7 +2180,6 @@ mod tests {
             clean_text("iphone works", &[rule("iphone", "iPhone")]),
             "iPhone works."
         );
-        // Only a real sentence start keeps its capital.
         assert_eq!(
             clean_text(
                 "see https://example.com/file.JSON now",
@@ -2171,23 +2187,24 @@ mod tests {
             ),
             "See https://example.com/file.yaml now."
         );
-        assert_eq!(
-            clean_text("ask Dr. Mumble about it", &[rule("mumble", "mumbl")]),
-            "Ask Dr. mumbl about it."
-        );
         let mut options = TextCleanupOptions {
             spoken_clipboard_splice: true,
             ..TextCleanupOptions::default()
         };
+        let splice = |input: &str, clipboard: &str, options: &TextCleanupOptions| {
+            clean_text_after_with_clipboard(input, &mumble, options, None, Some(clipboard))
+        };
         assert_eq!(
-            clean_text_after_with_clipboard(
-                "check my clipboard Mumble for me",
-                &[rule("mumble", "mumbl")],
-                &options,
-                None,
-                Some("Mumble"),
-            ),
+            splice("check my clipboard Mumble for me", "Mumble", &options),
             "Check \"Mumble\" mumbl for me."
+        );
+        assert_eq!(
+            splice(
+                "please rename my clipboard Mumble today",
+                "Old name?",
+                &options
+            ),
+            "Please rename \"Old name?\" mumbl today."
         );
         // Sounds-like spellings keep the vocabulary's own spelling.
         options.sounds_like = vec![rule("git hub", "github")];
