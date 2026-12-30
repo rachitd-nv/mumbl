@@ -1054,7 +1054,22 @@ fn replace_whole_words(text: &str, from: &str, to: &str) -> String {
             && let Some(len) = match_len(rest, from)
             && rest[len..].chars().next().is_none_or(|c| !word(c))
         {
-            out.push_str(to);
+            // Keep the capital a sentence start already had; leave cased targets like "iPhone".
+            let sentence_start = text[..i]
+                .trim_end()
+                .chars()
+                .next_back()
+                .is_none_or(|c| matches!(c, '.' | '!' | '?'));
+            if sentence_start
+                && rest.starts_with(char::is_uppercase)
+                && !to.chars().any(char::is_uppercase)
+            {
+                let mut chars = to.chars();
+                out.extend(chars.next().into_iter().flat_map(char::to_uppercase));
+                out.push_str(chars.as_str());
+            } else {
+                out.push_str(to);
+            }
             i += len;
             continue;
         }
@@ -2104,7 +2119,26 @@ mod tests {
         };
         assert_eq!(
             clean_text("cat concatenate Cat.", &[rule("cat", "dog")]),
-            "dog concatenate dog."
+            "Dog concatenate dog."
+        );
+        assert_eq!(
+            clean_text("gonna be fine", &[rule("gonna", "going to")]),
+            "Going to be fine."
+        );
+        assert_eq!(
+            clean_text(
+                "mumble is great. mumble rocks, Mumble too",
+                &[rule("mumble", "mumbl")]
+            ),
+            "Mumbl is great. Mumbl rocks, mumbl too."
+        );
+        assert_eq!(
+            clean_text("js is fun", &[rule("js", "JavaScript")]),
+            "JavaScript is fun."
+        );
+        assert_eq!(
+            clean_text("iphone works", &[rule("iphone", "iPhone")]),
+            "iPhone works."
         );
         assert_eq!(
             clean_text("ask jira about it", &[rule("jira", "JIRA")]),
