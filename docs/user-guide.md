@@ -17,7 +17,7 @@ mumblctl install-model
 
 This also downloads the small Silero voice activity model (under 1 MB). It trims silence before recognition, speeds up short dictations, and stops silent recordings from producing phantom words. If that download fails, the speech model still works. Run `mumblctl install-model silero-vad` and restart Mumbl to add silence detection.
 
-New profiles start with Parakeet Unified English. Upgrading preserves your saved model and language. For multilingual dictation, open **Settings → Dictation → Speech model**, choose **Whisper Turbo Q5**, then choose a language or leave detection on **Automatic**. The **In use** label marks your current model.
+New profiles start with Parakeet Unified English. Upgrading preserves your saved model and language. For multilingual dictation, open **Settings → Dictation → Speech model**, choose **Whisper Turbo Q5**, then choose a language or leave detection on **Automatic**. The **In use** label marks your current model. If Chinese, Japanese or Korean transcripts show as boxes in Mumbl, install a font for them, such as `fonts-noto-cjk` on Ubuntu, and restart Mumbl.
 
 | Model | Download | Best for | CLI name |
 | --- | --- | --- | --- |
