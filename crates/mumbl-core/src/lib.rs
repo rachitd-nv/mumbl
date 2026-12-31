@@ -255,7 +255,10 @@ impl AppStyle {
     }
 
     pub fn finish(self, mut text: String) -> String {
-        if self == Self::Chat && text.ends_with('.') && !text.ends_with("..") {
+        if self == Self::Chat
+            && (text.ends_with('.') && !text.ends_with("..")
+                || text.ends_with('。') && !text.ends_with("。。"))
+        {
             text.pop();
         }
         text
@@ -922,8 +925,41 @@ pub fn ends_sentence(text: &str) -> bool {
     text.trim_end()
         .chars()
         .rev()
-        .find(|c| !matches!(c, '"' | '\'' | '”' | '’' | ')' | ']'))
-        .is_some_and(|c| matches!(c, '.' | '!' | '?' | '…'))
+        .find(|c| {
+            !matches!(
+                c,
+                '"' | '\'' | '”' | '’' | ')' | ']' | '」' | '』' | '）' | '】' | '》'
+            )
+        })
+        .is_some_and(|c| matches!(c, '.' | '!' | '?' | '…' | '。' | '！' | '？' | '｡'))
+}
+
+// Use the text itself: a chunk can switch languages even within one recording.
+fn is_cjk(c: char) -> bool {
+    matches!(c,
+        '\u{3001}'..='\u{303f}'  // CJK punctuation and iteration marks
+        | '\u{3040}'..='\u{30ff}' | '\u{31f0}'..='\u{31ff}' // kana
+        | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' // Han
+        | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{2fa1f}' | '\u{30000}'..='\u{323af}'
+        | '\u{ff61}'..='\u{ff9f}' // halfwidth kana and punctuation
+        | '，' | '！' | '？' | '：' | '；' | '（' | '）'
+    )
+}
+
+/// Whether to add a space between speech fragments. Never remove spaces
+/// already present in the recogniser's text.
+pub fn needs_word_space(left: &str, right: &str) -> bool {
+    // Quotes are shared by languages with different spacing conventions.
+    !left.is_empty()
+        && !right.is_empty()
+        && !left.ends_with(char::is_whitespace)
+        && !right.starts_with(char::is_whitespace)
+        && !left
+            .trim_end_matches(['”', '’', '"', '\''])
+            .ends_with(is_cjk)
+        && !right
+            .trim_start_matches(['“', '‘', '"', '\''])
+            .starts_with(is_cjk)
 }
 
 /// A piece of recognised speech with its position in the recording.
@@ -934,9 +970,9 @@ pub struct SpokenPiece {
     pub text: String,
 }
 
-/// Joins pieces in order with single spaces. A paragraph break is inserted only
-/// when the silence between two pieces reaches [`PARAGRAPH_GAP_MS`] *and* the
-/// earlier piece ends a sentence. Internal whitespace is normalised so the
+/// Joins pieces in order, omitting spaces at Chinese and Japanese boundaries.
+/// A paragraph break requires both a pause of at least [`PARAGRAPH_GAP_MS`]
+/// and a sentence ending. Internal whitespace is normalised so the
 /// result never contains doubled spaces or stray newlines from the recogniser.
 /// Empty pieces are skipped without affecting the gap computation.
 pub fn join_pieces(pieces: &[SpokenPiece]) -> String {
@@ -952,7 +988,7 @@ pub fn join_pieces(pieces: &[SpokenPiece]) -> String {
                 previous_end.is_some_and(|end| piece.start_ms - end >= PARAGRAPH_GAP_MS);
             if long_pause && ends_sentence(&text) {
                 text.push_str("\n\n");
-            } else {
+            } else if needs_word_space(&text, &normalised) {
                 text.push(' ');
             }
         }
@@ -1429,6 +1465,8 @@ mod tests {
         );
         assert_eq!(AppStyle::Chat.finish("Really?".into()), "Really?");
         assert_eq!(AppStyle::Chat.finish("Wait...".into()), "Wait...");
+        assert_eq!(AppStyle::Chat.finish("你好。".into()), "你好");
+        assert_eq!(AppStyle::Chat.finish("真的？".into()), "真的？");
         let raw = AppStyle::Raw.options(&TextCleanupOptions::default());
         assert_eq!(
             clean_text_with_options("git status", &[], &raw),
@@ -1780,6 +1818,30 @@ mod tests {
             piece(2100, 2500, " third "),
         ];
         assert_eq!(join_pieces(&pieces), "first second part third");
+    }
+
+    #[test]
+    fn cjk_pieces_join_without_inserting_spaces() {
+        let pieces = [
+            piece(0, 900, "今天天气很好"),
+            piece(1100, 1200, " "),
+            piece(1300, 1900, " 我们去公园吧 "),
+        ];
+        assert_eq!(join_pieces(&pieces), "今天天气很好我们去公园吧");
+        let quotes = [piece(0, 400, "“你好”"), piece(500, 900, "“世界”")];
+        assert_eq!(join_pieces(&quotes), "“你好”“世界”");
+        let english = [piece(0, 400, "“Hello”"), piece(500, 900, "“world”")];
+        assert_eq!(join_pieces(&english), "“Hello” “world”");
+        let pieces = [
+            piece(0, 900, "「東京"),
+            piece(1000, 1200, "に行きます。」"),
+            piece(3700, 4000, "次は"),
+            piece(7000, 7500, "カフェです！"),
+        ];
+        assert_eq!(
+            join_pieces(&pieces),
+            "「東京に行きます。」\n\n次はカフェです！"
+        );
     }
 
     #[test]

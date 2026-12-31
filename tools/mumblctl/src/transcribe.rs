@@ -189,7 +189,8 @@ fn transcribe_chunks(
     mut transcribe: impl FnMut(&WorkerRequest) -> Result<String>,
 ) -> Result<String> {
     let length = std::fs::metadata(audio)?.len();
-    let mut pieces: Vec<String> = Vec::new();
+    let mut transcript = String::new();
+    let mut previous = None;
     for (index, offset) in (0..length).step_by(CHUNK_BYTES as usize).enumerate() {
         let mut request =
             WorkerRequest::whole_file(1, audio.to_owned(), language.map(str::to_owned));
@@ -198,13 +199,18 @@ fn transcribe_chunks(
         request.byte_length = Some(CHUNK_BYTES.min(length - offset));
         request.vocabulary = vocabulary.to_vec();
         // Whisper keeps casing and punctuation consistent across pieces.
-        request.initial_prompt = pieces.last().cloned();
+        request.initial_prompt = previous.clone();
         let text = transcribe(&request)?;
-        if !text.trim().is_empty() {
-            pieces.push(text.trim().to_owned());
+        let piece = text.trim();
+        if !piece.is_empty() {
+            if mumbl_core::needs_word_space(&transcript, piece) {
+                transcript.push(' ');
+            }
+            transcript.push_str(piece);
+            previous = Some(piece.to_owned());
         }
     }
-    Ok(pieces.join(" "))
+    Ok(transcript)
 }
 
 /// Decodes any supported audio or video file into 16 kHz mono s16le,
@@ -572,5 +578,15 @@ mod tests {
         );
         let silent = transcribe_chunks(&raw, None, &[], |_| Ok(String::new())).unwrap();
         assert!(silent.is_empty());
+
+        let chinese = transcribe_chunks(&raw, Some("zh"), &[], |request| {
+            Ok(match request.chunk {
+                Some(0) => "你好，".into(),
+                Some(1) => String::new(),
+                _ => " 世界。 ".into(),
+            })
+        })
+        .unwrap();
+        assert_eq!(chinese, "你好，世界。");
     }
 }

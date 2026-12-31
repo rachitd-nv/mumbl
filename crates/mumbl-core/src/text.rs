@@ -1,5 +1,5 @@
 //! Local text transformations. Recognition output is never modified in place.
-use crate::{Replacement, ends_sentence};
+use crate::{Replacement, ends_sentence, is_cjk, needs_word_space};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -908,7 +908,7 @@ fn trailing_item(text: &str) -> Option<u32> {
 }
 /// Cleans a dictation that will be inserted right after `previous`, the text
 /// delivered to the same place moments ago: a list it ended with continues
-/// ("seventh, ..." becomes "7."), and prose is separated by a space.
+/// ("seventh, ..." becomes "7."), and prose gets a space where needed.
 pub fn clean_text_after(
     input: &str,
     replacements: &[Replacement],
@@ -935,8 +935,7 @@ pub fn clean_text_after_with_clipboard(
     let continues_list = open_list.is_some() && trailing_item(&format!("\n{output}")).is_some();
     if continues_list && !output.starts_with('\n') {
         output.insert(0, '\n');
-    } else if !previous.ends_with(char::is_whitespace)
-        && !output.starts_with(char::is_whitespace)
+    } else if needs_word_space(previous, &output)
         && !output.starts_with([',', '.', '?', '!', ';', ':', ')'])
     {
         output.insert(0, ' ');
@@ -1191,7 +1190,8 @@ fn format_tokens(ts: &[Token], smart: bool) -> (String, Vec<(usize, usize)>, Vec
             && t.text.chars().next().is_some_and(|c| c.is_ascii_digit())
             && !pending_space;
         if !(out.is_empty() || out.ends_with('\n') || smart && closing || hugs)
-            && (pending_space || (smart && separated && !numeric_separator))
+            && (pending_space
+                || (smart && separated && !numeric_separator && needs_word_space(&out, &t.text)))
             && !prior.is_some_and(|c| matches!(c, '(' | '[' | '{'))
         {
             out.push(' ');
@@ -1302,12 +1302,10 @@ fn finish_paragraph(out: &mut String, last_was_spliced: bool, paragraph_has_non_
         return;
     }
     let insertion = text.trim_end_matches(['"', '\'', '”', '’', ')', ']']).len();
-    if text[..insertion]
-        .chars()
-        .next_back()
-        .is_some_and(|c| c.is_alphanumeric() || c == '%')
+    if let Some(c) = text[..insertion].chars().next_back()
+        && (c.is_alphanumeric() || c == '%')
     {
-        out.insert(insertion, '.');
+        out.insert(insertion, if is_cjk(c) { '。' } else { '.' });
     }
 }
 
@@ -2350,6 +2348,38 @@ mod tests {
             "My Mumbl's name."
         );
     }
+    #[test]
+    fn cjk_smart_punctuation_respects_existing_text() {
+        for (input, expected) in [
+            ("你好世界", "你好世界。"),
+            ("東京に行きます", "東京に行きます。"),
+            ("你好,世界", "你好,世界。"),
+            ("どうですか？\n\nいいですね", "どうですか？\n\nいいですね。"),
+            ("你好，世界！", "你好，世界！"),
+            ("请使用 Rust 编程", "请使用 Rust 编程。"),
+        ] {
+            assert_eq!(clean_text(input, &[]), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn cjk_continuations_do_not_get_a_leading_space() {
+        let mut options = TextCleanupOptions::default();
+        assert_eq!(
+            clean_text_after("世界", &[], &options, Some("你好")),
+            "世界。"
+        );
+        options.smart_punctuation = false;
+        assert_eq!(
+            clean_text_after("続き", &[], &options, Some("はい。")),
+            "続き"
+        );
+        assert_eq!(
+            clean_text_after("again", &[], &options, Some("Hello")),
+            " again"
+        );
+    }
+
     #[test]
     fn dictation_continues_previous_delivery() {
         let options = TextCleanupOptions::default();
