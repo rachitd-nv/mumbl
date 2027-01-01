@@ -4,8 +4,9 @@ use anyhow::{Context, Result, bail};
 pub use runtime::{ensure_runtime_dir, runtime_dir, socket_path};
 use serde::{Deserialize, Serialize};
 use std::{
-    env,
+    env, fs,
     io::{Read, Seek, SeekFrom, Write},
+    os::fd::FromRawFd,
     path::PathBuf,
     process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
@@ -994,21 +995,36 @@ fn copy_with_command(command: &str, text: &str) -> Result<()> {
     }
 }
 
+/// Clipboard text is private, so it is not written to a filesystem.
+fn memory_file() -> Result<fs::File> {
+    // SAFETY: the name is NUL-terminated, and only a valid new descriptor is owned.
+    unsafe {
+        let fd = libc::memfd_create(c"mumbl-clipboard".as_ptr(), libc::MFD_CLOEXEC);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error()).context("create clipboard buffer");
+        }
+        Ok(fs::File::from_raw_fd(fd))
+    }
+}
+
 fn copy_with_args(command: &str, args: &[&str], data: &[u8]) -> Result<()> {
+    copy_within(command, args, data, Duration::from_secs(5))
+}
+
+fn copy_within(command: &str, args: &[&str], data: &[u8], timeout: Duration) -> Result<()> {
     // A clipboard owner may fork and retain stderr indefinitely. A temporary
     // file lets us inspect failures without waiting for inherited pipe EOF.
     let mut stderr_file = tempfile::tempfile()?;
+    // Not a pipe: writing to one blocks once a helper stops reading.
+    let mut stdin = memory_file()?;
+    stdin.write_all(data)?;
+    stdin.rewind()?;
     let mut child = Command::new(command)
         .args(args)
-        .stdin(Stdio::piped())
+        .stdin(Stdio::from(stdin))
         .stderr(Stdio::from(stderr_file.try_clone()?))
         .spawn()?;
-    child
-        .stdin
-        .take()
-        .context("clipboard stdin unavailable")?
-        .write_all(data)?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + timeout;
     loop {
         if let Some(status) = child.try_wait()? {
             let mut stderr = String::new();
@@ -1022,7 +1038,10 @@ fn copy_with_args(command: &str, args: &[&str], data: &[u8]) -> Result<()> {
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("{command} did not confirm clipboard ownership within 5 seconds");
+            bail!(
+                "{command} did not confirm clipboard ownership within {} seconds",
+                timeout.as_secs_f32()
+            );
         }
         thread::sleep(Duration::from_millis(10));
     }
@@ -2145,7 +2164,8 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
-        let text = "From here, café\n\n";
+        // More than a pipe holds.
+        let text = &"From here, café\n\n".repeat(60_000);
         // Another test's fork can briefly hold the just-written script open (ETXTBSY).
         (0..50)
             .map(|_| copy_with_command(helper.to_str().unwrap(), text))
@@ -2154,7 +2174,16 @@ mod tests {
             .unwrap();
         let args = fs::read_to_string(out.with_extension("args")).unwrap();
         assert_eq!(args, "--type\ntext/plain;charset=utf-8\n");
-        assert_eq!(fs::read_to_string(&out).unwrap(), text);
+        assert!(fs::read_to_string(&out).unwrap() == *text);
+    }
+
+    #[test]
+    fn a_clipboard_helper_that_never_reads_is_killed_at_the_deadline() {
+        let started = Instant::now();
+        let text = vec![b'a'; 1 << 20]; // More than a pipe holds.
+        let error = copy_within("sleep", &["10"], &text, Duration::from_millis(200)).unwrap_err();
+        assert!(error.to_string().contains("did not confirm"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
