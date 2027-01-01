@@ -181,8 +181,9 @@ recognition and cleanup, before delivery. Mumbl loads the Ollama model when you
 start recording, because Ollama unloads it after 5 idle minutes by default; no
 text is sent until you finish. Cancellation prevents late output from
 being pasted. If Ollama is unavailable or a transform fails, the original text
-remains in history and no automatic paste occurs. Original recognition text is
-retained separately from successful transformed output.
+is copied to the clipboard for you to paste, kept in history, and never pasted
+automatically. Choose a model before turning auto-apply on. Original recognition
+text is retained separately from successful transformed output.
 
 Enable **Inline voice prompt** under **Settings → Transforms** to pass a one-off
 rewrite instruction inside a dictation without enabling auto-apply globally. Say

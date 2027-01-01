@@ -553,12 +553,15 @@ impl MumblApp {
         {
             self.open_settings(ui.ctx());
         }
-        if response.hovered()
-            && !matches!(
-                self.overlay_mode,
-                OverlayMode::Processing | OverlayMode::Notice
-            )
-        {
+        let accepts_press = match self.overlay_mode {
+            OverlayMode::Processing => false,
+            // A failure can be retried straight away, as from the error pill.
+            OverlayMode::Notice => lock(&self.shared.selection_note)
+                .as_ref()
+                .is_some_and(|note| note.failed),
+            _ => true,
+        };
+        if response.hovered() && accepts_press {
             self.handle_mic_press(ui);
         }
         let painter = ui.painter();
@@ -1281,8 +1284,21 @@ mod tests {
         // Hold the worker slot so starting skips the background prewarm,
         // which cannot load the placeholder model.
         let worker = shared.hold_worker();
+        // One variant starts from a failure note, the others from the idle dash.
+        // The note does not stop the next take, which ends it.
+        if listener_ready {
+            *lock(&shared.selection_note) = Some(crate::session::SelectionNote {
+                text: "Transform failed; copied.".into(),
+                failed: true,
+                until: Instant::now() + Duration::from_secs(60),
+            });
+        }
+        draw(&mut app, vec![]);
         draw(&mut app, vec![button(true)]);
         assert!(app.mouse_recording);
+        let note = lock(&shared.selection_note).clone();
+        assert_eq!(note.is_some(), listener_ready);
+        assert!(note.is_none_or(|note| note.failed && note.until <= Instant::now()));
         assert!(!shared.mouse_release_pending.load(Ordering::SeqCst));
         draw(&mut app, vec![]);
         assert_eq!(lock(&shared.machine).phase(), SessionPhase::Recording);
