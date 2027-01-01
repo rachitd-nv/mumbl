@@ -398,6 +398,11 @@ fn transform_body_at(
     response_text(&ollama_request(url, &body, timeout_secs, &is_current)?)
 }
 
+/// Without a model every dictation would fail, so it can only be turned off.
+fn auto_apply_available(config: &TransformConfig) -> bool {
+    config.auto_apply || !config.model.trim().is_empty()
+}
+
 /// Loads the transform model while a take records, so the take doesn't wait
 /// for it afterwards: Ollama unloads a model after 5 idle minutes. Failures
 /// are left for the transform itself to report.
@@ -1114,12 +1119,14 @@ impl MumblApp {
             }
             rule(ui);
             ui.add_enabled_ui(config.enabled, |ui| {
-                switch_row(
-                    ui,
-                    "Auto-apply to dictation",
-                    "If a transform fails, the original stays in History and automatic paste is skipped.",
-                    &mut config.auto_apply,
-                );
+                ui.add_enabled_ui(auto_apply_available(&config), |ui| {
+                    switch_row(
+                        ui,
+                        "Auto-apply to dictation",
+                        "Needs a model. If a transform fails, the original is copied instead of pasted.",
+                        &mut config.auto_apply,
+                    );
+                });
                 rule(ui);
                 switch_row(
                     ui,
@@ -1432,13 +1439,21 @@ impl MumblApp {
                                 }
                             }
                             hairline(ui);
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("Auto-apply to dictation").size(14.5));
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| toggle(ui, &mut config.transforms.auto_apply),
-                                );
+                            let available = auto_apply_available(&config.transforms);
+                            let row = ui.add_enabled_ui(available, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Auto-apply to dictation").size(14.5),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| toggle(ui, &mut config.transforms.auto_apply),
+                                    );
+                                });
                             });
+                            row.response.on_disabled_hover_text(
+                                "Choose a model under More settings… first.",
+                            );
                             ui.add_space(4.0);
                             let action = ui.add_sized(
                                 [ui.available_width(), 36.0],

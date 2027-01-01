@@ -827,17 +827,7 @@ impl Shared {
                     lock(&self.machine).finish_transform(id)?;
                     transcript.cleaned = text;
                 }
-                Err(error) => {
-                    if lock(&self.machine).id() == id {
-                        self.remember(
-                            &transcript,
-                            app,
-                            Some(config.model.clone()),
-                            config.keep_history,
-                        );
-                    }
-                    return Err(error);
-                }
+                Err(error) => return self.copy_untransformed(id, &transcript, app, &config, error),
             }
         } else if transforms
             && config.transforms.auto_apply
@@ -858,17 +848,7 @@ impl Shared {
                     lock(&self.machine).finish_transform(id)?;
                     transcript.cleaned = text;
                 }
-                Err(error) => {
-                    if lock(&self.machine).id() == id {
-                        self.remember(
-                            &transcript,
-                            app,
-                            Some(config.model.clone()),
-                            config.keep_history,
-                        );
-                    }
-                    return Err(error);
-                }
+                Err(error) => return self.copy_untransformed(id, &transcript, app, &config, error),
             }
         }
         transcript.cleaned = mumbl_core::apply_dictation_signature(
@@ -946,6 +926,52 @@ impl Shared {
             self.notify("Transcript copied to the clipboard.");
             self.mark_dictated();
         }
+        Ok(())
+    }
+
+    /// A failed rewrite must not cost the user their words. They asked for the
+    /// rewritten text, so the original is copied, never pasted.
+    fn copy_untransformed(
+        &self,
+        id: u64,
+        transcript: &mumbl_core::Transcript,
+        app: Option<String>,
+        config: &UserConfig,
+        error: anyhow::Error,
+    ) -> Result<()> {
+        if lock(&self.machine).id() != id {
+            return Err(error);
+        }
+        self.remember(
+            transcript,
+            app,
+            Some(config.model.clone()),
+            config.keep_history,
+        );
+        let _delivery = self.begin_delivery();
+        if lock(&self.machine).id() != id {
+            return Err(error);
+        }
+        if let Err(copy) = mumbl_platform::copy_text(&transcript.cleaned) {
+            return Err(error.context(format!(
+                "Transform failed, and the original could not be copied ({copy:#}). Copy it from History"
+            )));
+        }
+        {
+            let mut machine = lock(&self.machine);
+            machine.finish_transform(id)?;
+            machine.transition(id, SessionPhase::Idle)?;
+        }
+        self.cue(crate::cues::Cue::Error);
+        *lock(&self.selection_note) = Some(SelectionNote {
+            // The dash pill fits 26 characters.
+            text: "Transform failed; copied.".into(),
+            failed: true,
+            until: Instant::now() + Duration::from_secs(5),
+        });
+        let message = format!("Transform failed; the original is on the clipboard. {error:#}");
+        self.set_error(message.clone());
+        self.set_status(message);
         Ok(())
     }
 
@@ -2528,6 +2554,23 @@ mod tests {
         fs::write(&clipboard, "unrelated").unwrap();
         shared.copy_last().unwrap();
         assert_eq!(copied(), "Sounds good");
+
+        // A failed auto-apply still hands over the words, without pasting them.
+        {
+            let mut config = lock(&shared.config);
+            config.transforms.enabled = true;
+            config.transforms.auto_apply = true;
+            config.transforms.model.clear();
+        }
+        dictate(&shared, &home, "see you soon", Some("Chat")).unwrap();
+        assert_eq!(copied(), "See you soon");
+        assert_eq!(lock(&shared.machine).phase(), SessionPhase::Idle);
+        assert_eq!(lock(&shared.history).len(), 2);
+        let status = lock(&shared.status).clone();
+        assert!(status.starts_with("Transform failed"), "{status}");
+        assert!(lock(&shared.error).is_some());
+        lock(&shared.config).transforms.auto_apply = false;
+        dictate(&shared, &home, "sounds good", Some("Chat")).unwrap();
 
         // A rejected filler-only take does not replace the last result.
         assert!(is_soft_failure(
