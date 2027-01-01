@@ -1451,9 +1451,11 @@ impl MumblApp {
                                     );
                                 });
                             });
-                            row.response.on_disabled_hover_text(
-                                "Choose a model under More settings… first.",
-                            );
+                            if config.transforms.enabled && !available {
+                                row.response.on_disabled_hover_text(
+                                    "Choose a model under More settings… first.",
+                                );
+                            }
                             ui.add_space(4.0);
                             let action = ui.add_sized(
                                 [ui.available_width(), 36.0],
@@ -1580,6 +1582,18 @@ mod tests {
         assert!(fits_auto_apply(&"word ".repeat(1_000)));
         assert!(!fits_auto_apply(&"word ".repeat(1_001)));
         assert!(!fits_auto_apply(&"今日は".repeat(400)));
+    }
+
+    #[test]
+    fn auto_apply_needs_a_model_to_turn_on_but_not_off() {
+        let config = |auto_apply, model: &str| TransformConfig {
+            auto_apply,
+            model: model.into(),
+            ..TransformConfig::default()
+        };
+        assert!(!auto_apply_available(&config(false, " ")));
+        assert!(auto_apply_available(&config(true, "")));
+        assert!(auto_apply_available(&config(false, "local-model")));
     }
 
     #[test]

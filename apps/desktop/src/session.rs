@@ -429,6 +429,8 @@ impl Shared {
         }
         *lock(&self.focus_target) = focus;
         *lock(&self.live_text) = None;
+        // An earlier take's note must not come back when this one ends.
+        *lock(&self.selection_note) = None;
         // Reload a model unloaded while idle during the recording, not after it.
         if self.worker.try_lock().is_ok_and(|slot| slot.is_none()) {
             self.prewarm_worker(false);
@@ -798,6 +800,7 @@ impl Shared {
             return Err(NoSpeechDetected.into());
         }
         let mut voice_prompt = None;
+        let mut failed = None;
         let transforms =
             config.transforms.enabled && !self.onboarding_active.load(Ordering::SeqCst);
         if transforms && config.transforms.voice_prompt {
@@ -827,7 +830,7 @@ impl Shared {
                     lock(&self.machine).finish_transform(id)?;
                     transcript.cleaned = text;
                 }
-                Err(error) => return self.copy_untransformed(id, &transcript, app, &config, error),
+                Err(error) => failed = Some(error),
             }
         } else if transforms
             && config.transforms.auto_apply
@@ -848,8 +851,12 @@ impl Shared {
                     lock(&self.machine).finish_transform(id)?;
                     transcript.cleaned = text;
                 }
-                Err(error) => return self.copy_untransformed(id, &transcript, app, &config, error),
+                Err(error) => failed = Some(error),
             }
+        }
+        // Cancelling stops a transform too; a cancelled take is not remembered.
+        if failed.is_some() && lock(&self.machine).id() != id {
+            bail!("session was cancelled");
         }
         transcript.cleaned = mumbl_core::apply_dictation_signature(
             &transcript.cleaned,
@@ -867,6 +874,9 @@ impl Shared {
         let is_current = || lock(&self.machine).id() == id;
         if !is_current() {
             bail!("session was cancelled");
+        }
+        if let Some(error) = failed {
+            return self.copy_untransformed(id, &transcript.cleaned, error);
         }
         if self.can_paste() {
             let target = lock(&self.focus_target).take();
@@ -930,29 +940,10 @@ impl Shared {
     }
 
     /// A failed rewrite must not cost the user their words. They asked for the
-    /// rewritten text, so the original is copied, never pasted.
-    fn copy_untransformed(
-        &self,
-        id: u64,
-        transcript: &mumbl_core::Transcript,
-        app: Option<String>,
-        config: &UserConfig,
-        error: anyhow::Error,
-    ) -> Result<()> {
-        if lock(&self.machine).id() != id {
-            return Err(error);
-        }
-        self.remember(
-            transcript,
-            app,
-            Some(config.model.clone()),
-            config.keep_history,
-        );
-        let _delivery = self.begin_delivery();
-        if lock(&self.machine).id() != id {
-            return Err(error);
-        }
-        if let Err(copy) = mumbl_platform::copy_text(&transcript.cleaned) {
+    /// rewritten text, so the original is copied, never pasted. The caller
+    /// holds the delivery guard.
+    fn copy_untransformed(&self, id: u64, text: &str, error: anyhow::Error) -> Result<()> {
+        if let Err(copy) = mumbl_platform::copy_text(text) {
             return Err(error.context(format!(
                 "Transform failed, and the original could not be copied ({copy:#}). Copy it from History"
             )));
@@ -2469,6 +2460,111 @@ mod tests {
         assert!(snippet.is_file());
     }
 
+    /// Delivers a take that was recognised as `text`.
+    fn dictate(shared: &Arc<Shared>, home: &Path, text: &str, app: Option<&str>) -> Result<()> {
+        let id = lock(&shared.machine).start().unwrap();
+        lock(&shared.machine)
+            .transition(id, SessionPhase::Finalizing)
+            .unwrap();
+        *lock(&shared.focus_target) = app.map(|app| mumbl_platform::FocusTarget {
+            window_id: "not-x11".into(),
+            app_name: Some(app.into()),
+        });
+        let buffer = Arc::new(mumbl_audio::CaptureBuffer::new_in(home).unwrap());
+        fs::write(buffer.path(), vec![0_u8; 6400]).unwrap();
+        let recording = mumbl_audio::Recording {
+            buffer,
+            duration: Duration::from_secs(1),
+            bytes: 6400,
+        };
+        let (text, config) = (text.to_owned(), lock(&shared.config).clone());
+        let pump = thread::spawn(move || {
+            let piece = SpokenPiece {
+                text,
+                start_ms: 0,
+                end_ms: 1000,
+            };
+            (Ok(vec![piece]), config)
+        });
+        let result = shared.finish_recording(id, Ok(recording), Some(pump));
+        if result.is_err() {
+            let _ = lock(&shared.machine).discard(id);
+        }
+        result
+    }
+
+    #[test]
+    fn a_failed_transform_copies_the_original_without_pasting() {
+        const CHILD_HOME: &str = "MUMBL_FAILED_TRANSFORM_TEST_HOME";
+        let Some(home) = std::env::var_os(CHILD_HOME).map(PathBuf::from) else {
+            // Fake wl-copy and wtype, so no test touches the real clipboard.
+            let dir = tempfile::tempdir().unwrap();
+            for (tool, body) in [
+                ("wl-copy", "cat > \"$(dirname \"$0\")/clipboard\""),
+                ("wtype", "echo \"$@\" > \"$(dirname \"$0\")/pasted\""),
+            ] {
+                let path = dir.path().join(tool);
+                fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "session::tests::a_failed_transform_copies_the_original_without_pasting",
+                ])
+                .env(CHILD_HOME, dir.path())
+                .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+                .env("XDG_SESSION_TYPE", "wayland")
+                .env("XDG_DATA_HOME", dir.path())
+                .env("XDG_CONFIG_HOME", dir.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+
+        let pasted = home.join("pasted");
+        let copied = || fs::read_to_string(home.join("clipboard")).unwrap();
+        let shared = isolated_shared(home.join("history.jsonl"));
+        {
+            let mut config = lock(&shared.config);
+            config.keep_on_clipboard = true;
+            config.dictation_signature = "— Voice".into();
+            // No model, so every transform fails before it contacts Ollama.
+            config.transforms.enabled = true;
+            config.transforms.auto_apply = true;
+            config.transforms.model.clear();
+        }
+        let failed = |speech: &str, original: &str| {
+            dictate(&shared, &home, speech, None).unwrap();
+            assert_eq!(copied(), original);
+            assert!(!pasted.exists(), "pasted the original");
+            assert_eq!(lock(&shared.machine).phase(), SessionPhase::Idle);
+            assert_eq!(lock(&shared.history).last().unwrap().text, original);
+            let status = lock(&shared.status).clone();
+            assert!(status.starts_with("Transform failed"), "{status}");
+            assert!(lock(&shared.selection_note).take().unwrap().failed);
+        };
+        failed("see you soon", "See you soon. — Voice");
+
+        lock(&shared.config).transforms.auto_apply = false;
+        lock(&shared.config).transforms.voice_prompt = true;
+        failed(
+            "rewrite this as a polite email. tell sarah I am late.",
+            "Rewrite this as a polite email. Tell sarah I am late. — Voice",
+        );
+
+        // The same setup does paste when nothing has to be transformed.
+        lock(&shared.config).transforms.voice_prompt = false;
+        dictate(&shared, &home, "see you soon", None).unwrap();
+        assert!(pasted.exists());
+    }
+
     #[test]
     fn copy_last_recovers_only_the_delivered_result_until_cleared() {
         const CHILD_HOME: &str = "MUMBL_COPY_LAST_TEST_HOME";
@@ -2505,38 +2601,6 @@ mod tests {
             return;
         }
 
-        fn dictate(shared: &Arc<Shared>, home: &Path, text: &str, app: Option<&str>) -> Result<()> {
-            let id = lock(&shared.machine).start().unwrap();
-            lock(&shared.machine)
-                .transition(id, SessionPhase::Finalizing)
-                .unwrap();
-            *lock(&shared.focus_target) = app.map(|app| mumbl_platform::FocusTarget {
-                window_id: "not-x11".into(),
-                app_name: Some(app.into()),
-            });
-            let buffer = Arc::new(mumbl_audio::CaptureBuffer::new_in(home).unwrap());
-            fs::write(buffer.path(), vec![0_u8; 6400]).unwrap();
-            let recording = mumbl_audio::Recording {
-                buffer,
-                duration: Duration::from_secs(1),
-                bytes: 6400,
-            };
-            let (text, config) = (text.to_owned(), lock(&shared.config).clone());
-            let pump = thread::spawn(move || {
-                let piece = SpokenPiece {
-                    text,
-                    start_ms: 0,
-                    end_ms: 1000,
-                };
-                (Ok(vec![piece]), config)
-            });
-            let result = shared.finish_recording(id, Ok(recording), Some(pump));
-            if result.is_err() {
-                let _ = lock(&shared.machine).discard(id);
-            }
-            result
-        }
-
         let home = PathBuf::from(std::env::var(CHILD_HOME).unwrap());
         let clipboard = home.join("clipboard");
         let path = home.join("history.jsonl");
@@ -2554,23 +2618,6 @@ mod tests {
         fs::write(&clipboard, "unrelated").unwrap();
         shared.copy_last().unwrap();
         assert_eq!(copied(), "Sounds good");
-
-        // A failed auto-apply still hands over the words, without pasting them.
-        {
-            let mut config = lock(&shared.config);
-            config.transforms.enabled = true;
-            config.transforms.auto_apply = true;
-            config.transforms.model.clear();
-        }
-        dictate(&shared, &home, "see you soon", Some("Chat")).unwrap();
-        assert_eq!(copied(), "See you soon");
-        assert_eq!(lock(&shared.machine).phase(), SessionPhase::Idle);
-        assert_eq!(lock(&shared.history).len(), 2);
-        let status = lock(&shared.status).clone();
-        assert!(status.starts_with("Transform failed"), "{status}");
-        assert!(lock(&shared.error).is_some());
-        lock(&shared.config).transforms.auto_apply = false;
-        dictate(&shared, &home, "sounds good", Some("Chat")).unwrap();
 
         // A rejected filler-only take does not replace the last result.
         assert!(is_soft_failure(
