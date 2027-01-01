@@ -429,8 +429,11 @@ impl Shared {
         }
         *lock(&self.focus_target) = focus;
         *lock(&self.live_text) = None;
-        // An earlier take's note must not come back when this one ends.
-        *lock(&self.selection_note) = None;
+        // An earlier take's note must not come back when this one ends. Expire
+        // it: mumblctl may still be about to read a transform's outcome.
+        if let Some(note) = lock(&self.selection_note).as_mut() {
+            note.until = Instant::now();
+        }
         // Reload a model unloaded while idle during the recording, not after it.
         if self.worker.try_lock().is_ok_and(|slot| slot.is_none()) {
             self.prewarm_worker(false);
@@ -876,7 +879,13 @@ impl Shared {
             bail!("session was cancelled");
         }
         if let Some(error) = failed {
-            return self.copy_untransformed(id, &transcript.cleaned, error);
+            // As for a paste: a trailing line break would run the line in a shell.
+            let text = if terminal {
+                transcript.cleaned.trim_end_matches(['\n', '\r'])
+            } else {
+                &transcript.cleaned
+            };
+            return self.copy_untransformed(id, text, error);
         }
         if self.can_paste() {
             let target = lock(&self.focus_target).take();
@@ -951,16 +960,18 @@ impl Shared {
         {
             let mut machine = lock(&self.machine);
             machine.finish_transform(id)?;
+            // Before Idle, which lets a new take start and expire this note.
+            *lock(&self.selection_note) = Some(SelectionNote {
+                // The dash pill fits 26 characters.
+                text: "Transform failed; copied.".into(),
+                failed: true,
+                until: Instant::now() + Duration::from_secs(5),
+            });
             machine.transition(id, SessionPhase::Idle)?;
         }
         self.cue(crate::cues::Cue::Error);
-        *lock(&self.selection_note) = Some(SelectionNote {
-            // The dash pill fits 26 characters.
-            text: "Transform failed; copied.".into(),
-            failed: true,
-            until: Instant::now() + Duration::from_secs(5),
-        });
-        let message = format!("Transform failed; the original is on the clipboard. {error:#}");
+        let message =
+            format!("Transform failed; the original was copied to the clipboard. {error:#}");
         self.set_error(message.clone());
         self.set_status(message);
         Ok(())
