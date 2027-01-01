@@ -995,7 +995,7 @@ fn copy_with_command(command: &str, text: &str) -> Result<()> {
     }
 }
 
-/// Clipboard text is private, so it stays off the disk, unlike a temporary file.
+/// Clipboard text is private, so it is not written to a filesystem.
 fn memory_file() -> Result<fs::File> {
     // SAFETY: the name is NUL-terminated, and only a valid new descriptor is owned.
     unsafe {
