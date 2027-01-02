@@ -517,8 +517,9 @@ impl eframe::App for MumblApp {
         self.scratchpad_job = None;
         self.history_rewrite_job = None;
         self.shared.cancel();
+        self.shared.stop_worker();
         // Synchronously, waiting for a restore cancel started: the process
-        // is about to exit.
+        // is about to exit. Last, as a take can still start during the wait above.
         self.shared.restore_playback(None);
     }
 

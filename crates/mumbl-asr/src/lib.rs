@@ -535,6 +535,10 @@ fn transcribe_timeout(request: &WorkerRequest) -> Duration {
     Duration::from_secs(120) + Duration::from_millis(bytes / 32)
 }
 
+/// How long a cancelled request may still run before its worker is stopped:
+/// about what hashing and loading a model again costs.
+pub const CANCEL_GRACE: Duration = Duration::from_secs(3);
+
 impl WorkerClient {
     pub fn spawn(worker: &Path, model: &Path) -> Result<Self> {
         let mut command = Command::new(worker);
@@ -596,6 +600,11 @@ impl WorkerClient {
         &self.backend
     }
 
+    /// False once a failed or hung request has stopped the worker.
+    pub fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
     pub fn spawn_preferred(model: &Path, device: ComputeDevice) -> Result<Self> {
         verify_model_path(model, 500_000)?;
         Self::spawn_from_candidates(model, sibling_workers_for(model, device)?, false)
@@ -631,6 +640,10 @@ impl WorkerClient {
         request: &WorkerRequest,
         is_current: impl Fn() -> bool,
     ) -> Result<String> {
+        // Cancelled while the worker started: there is nothing to wait for.
+        if !is_current() {
+            bail!("inference request was cancelled")
+        }
         serde_json::to_writer(&mut self.stdin, request)?;
         self.stdin.write_all(b"\n")?;
         self.stdin.flush()?;
@@ -659,23 +672,32 @@ impl WorkerClient {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
-        serde_json::from_str(&result?).context("invalid inference worker response")
+        let line = result?.context("inference request was cancelled")?;
+        serde_json::from_str(&line).context("invalid inference worker response")
     }
 }
 
+/// The worker's next line, or `None` if its request was cancelled meanwhile.
+/// Starting a worker again reloads the model, so a cancelled request may
+/// finish, unless that takes too long.
 fn read_response_line(
     reader: &mut impl ReadAndFd,
     timeout: Duration,
     is_current: impl Fn() -> bool,
-) -> Result<String> {
-    let deadline = Instant::now() + timeout;
+) -> Result<Option<String>> {
+    let mut deadline = Instant::now() + timeout;
+    let mut cancelled = false;
     let mut line = Vec::new();
     loop {
-        if !is_current() {
-            bail!("inference request was cancelled")
+        if !cancelled && !is_current() {
+            cancelled = true;
+            deadline = deadline.min(Instant::now() + CANCEL_GRACE);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
+            if cancelled {
+                bail!("inference request was cancelled")
+            }
             bail!(
                 "inference worker timed out after {} seconds",
                 timeout.as_secs()
@@ -707,7 +729,12 @@ fn read_response_line(
             bail!("inference worker response exceeded 1 MiB")
         }
         if byte[0] == b'\n' {
-            return String::from_utf8(line).context("inference worker response was not UTF-8");
+            if cancelled {
+                return Ok(None);
+            }
+            return String::from_utf8(line)
+                .map(Some)
+                .context("inference worker response was not UTF-8");
         }
     }
 }
@@ -900,9 +927,15 @@ mod tests {
 
     /// Answers one request with `response`, or just exits when it is empty.
     fn fake_worker(path: &Path, response: &str) {
-        let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' '{{\"id\":0,\"ok\":true,\"text\":\"ready:test\",\"error\":null}}'\nIFS= read -r request\n[ -z '{response}' ] || printf '%s\\n' '{response}'\n"
+        fake_worker_script(
+            path,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' '{{\"id\":0,\"ok\":true,\"text\":\"ready:test\",\"error\":null}}'\nIFS= read -r request\n[ -z '{response}' ] || printf '%s\\n' '{response}'\n"
+            ),
         );
+    }
+
+    fn fake_worker_script(path: &Path, script: &str) {
         fs::write(path, script).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
         // A test forking in parallel can briefly hold the new script open
@@ -1183,6 +1216,40 @@ mod tests {
             // A forced GPU never moves to the CPU.
             assert!(run("gpu", true).is_err());
         }
+    }
+
+    #[test]
+    fn a_cancelled_request_leaves_the_warm_worker_ready_for_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = dir.path().join("fake-worker");
+        let received = dir.path().join("received");
+        // Like `serve`: one answer per request, in order, tagged with its id.
+        let script = r#"#!/bin/sh
+echo '{"id":0,"ok":true,"text":"ready:test","error":null}'
+IFS= read -r request
+: >'RECEIVED'
+echo '{"id":1,"ok":true,"text":"cancelled words","error":null}'
+IFS= read -r request
+echo '{"id":3,"ok":true,"text":"next words","error":null}'
+"#;
+        fake_worker_script(
+            &worker,
+            &script.replace("RECEIVED", &received.to_string_lossy()),
+        );
+        // Written by the probe run that waits out ETXTBSY.
+        fs::remove_file(&received).unwrap();
+        let mut client = WorkerClient::spawn(&worker, &dir.path().join("unused-model")).unwrap();
+
+        let mut request = WorkerRequest::whole_file(1, dir.path().join("audio.raw"), None);
+        let error = client.transcribe_checked(&request, || !received.exists());
+        assert!(error.unwrap_err().to_string().contains("cancelled"));
+        assert!(client.is_running());
+        // Cancelled before it was sent, so the worker never answers it.
+        request.id = 2;
+        assert!(client.transcribe_checked(&request, || false).is_err());
+
+        request.id = 3;
+        assert_eq!(client.transcribe(&request).unwrap(), "next words");
     }
 
     #[test]
