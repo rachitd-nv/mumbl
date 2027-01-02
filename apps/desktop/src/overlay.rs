@@ -81,7 +81,8 @@ pub(crate) struct MumblApp {
     /// The window focused when the transform menu opened, which holds any
     /// highlighted text the menu is asked to transform.
     pub(crate) transform_menu_target: Option<mumbl_platform::FocusTarget>,
-    pub(crate) mouse_recording: bool,
+    /// The take started by holding the dash, until the button is released.
+    pub(crate) mouse_recording: Option<u64>,
     pub(crate) overlay_mode: OverlayMode,
     /// When `overlay_mode` last changed; drives its entrance animation.
     pub(crate) mode_since: Instant,
@@ -369,15 +370,11 @@ impl eframe::App for MumblApp {
                 self.settings_cache.onboarding = None;
             }
         }
-        if self.mouse_recording
-            && ctx.input(|input| input.pointer.button_released(egui::PointerButton::Primary))
+        if ctx.input(|input| input.pointer.button_released(egui::PointerButton::Primary))
+            && let Some(id) = self.mouse_recording.take()
+            && let Err(error) = self.shared.stop_recording_if_id(id)
         {
-            self.mouse_recording = false;
-            if lock(&self.shared.machine).phase() == SessionPhase::Recording
-                && let Err(error) = self.shared.stop_recording()
-            {
-                self.shared.set_error(format!("{error:#}"));
-            }
+            self.shared.set_error(format!("{error:#}"));
         }
         if lock(&self.shared.machine).phase() == SessionPhase::Recording {
             if lock(&self.shared.recorder).as_ref().is_some_and(|r| {
@@ -1204,8 +1201,14 @@ mod tests {
         fs::write(&capture, "#!/bin/sh\nexec /bin/sleep 5\n").unwrap();
         fs::set_permissions(&capture, fs::Permissions::from_mode(0o700)).unwrap();
         // On Wayland a working keyboard listener still leaves mouse release
-        // to the UI. X11 falls back to the UI when its listener is unavailable.
-        for (session, ready) in [("wayland", false), ("wayland", true), ("x11", false)] {
+        // to the UI. X11 falls back to the UI when its listener is unavailable
+        // or missed the release.
+        for (session, ready) in [
+            ("wayland", false),
+            ("wayland", true),
+            ("x11", false),
+            ("x11", true),
+        ] {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -1274,15 +1277,52 @@ mod tests {
             draw(&mut app, vec![]);
         }
         assert_eq!(lock(&shared.machine).phase(), SessionPhase::Idle);
-        assert!(!app.mouse_recording);
+        assert!(app.mouse_recording.is_none());
         assert!(!shared.mouse_release_pending.load(Ordering::SeqCst));
         assert!(lock(&shared.recorder).is_none());
+
+        if listener_ready && std::env::var("XDG_SESSION_TYPE").unwrap() == "x11" {
+            let idle = || {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while lock(&shared.machine).phase() != SessionPhase::Idle {
+                    assert!(Instant::now() < deadline, "take did not end");
+                    thread::sleep(Duration::from_millis(10));
+                }
+                assert!(lock(&shared.error).is_none());
+            };
+            let worker = shared.hold_worker();
+            // A quick release can reach the listener while the take is still
+            // starting, before it waits for one. Otherwise the listener stops
+            // the take first and the window's own release changes nothing.
+            for listener_missed_it in [true, false] {
+                draw(&mut app, vec![button(true)]);
+                assert!(shared.mouse_release_pending.load(Ordering::SeqCst));
+                assert!(lock(&shared.recorder).is_some());
+                if !listener_missed_it {
+                    shared.stop_recording().unwrap();
+                }
+                draw(&mut app, vec![button(false)]);
+                assert!(lock(&shared.recorder).is_none(), "still recording");
+                assert!(app.mouse_recording.is_none());
+                assert!(!shared.mouse_release_pending.load(Ordering::SeqCst));
+                idle();
+            }
+            // A release ends only the take its press started.
+            draw(&mut app, vec![button(true)]);
+            shared.cancel();
+            shared.start_recording().unwrap();
+            draw(&mut app, vec![button(false)]);
+            assert_eq!(lock(&shared.machine).phase(), SessionPhase::Recording);
+            shared.cancel();
+            drop(worker);
+            return;
+        }
 
         // Hold the worker slot so starting skips the background prewarm,
         // which cannot load the placeholder model.
         let worker = shared.hold_worker();
         draw(&mut app, vec![button(true)]);
-        assert!(app.mouse_recording);
+        assert!(app.mouse_recording.is_some());
         assert!(!shared.mouse_release_pending.load(Ordering::SeqCst));
         draw(&mut app, vec![]);
         assert_eq!(lock(&shared.machine).phase(), SessionPhase::Recording);
@@ -1293,7 +1333,7 @@ mod tests {
         );
         drop(worker);
         draw(&mut app, vec![button(false)]);
-        assert!(!app.mouse_recording);
+        assert!(app.mouse_recording.is_none());
         assert!(lock(&shared.recorder).is_none());
         // The silent fake recording is discarded asynchronously after stop.
         let deadline = Instant::now() + Duration::from_secs(2);

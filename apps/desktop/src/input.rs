@@ -889,13 +889,6 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
     shared.repaint();
 
     let deselected_at = |time: u32| shared.last_deselect_input.store(time, Ordering::SeqCst);
-    let stop_if_recording = |what: &str| {
-        if is_recording(&shared)
-            && let Err(error) = shared.stop_recording()
-        {
-            shared.set_error(format!("stop {what}: {error:#}"));
-        }
-    };
 
     let mut shortcuts = Shortcuts::new(shared.clone());
     let mut held = BTreeSet::new();
@@ -979,7 +972,11 @@ pub(crate) fn run_x11_input_events(shared: Arc<Shared>) -> Result<()> {
                 if button.detail == LEFT_BUTTON
                     && shared.mouse_release_pending.swap(false, Ordering::SeqCst) =>
             {
-                stop_if_recording("mouse hold-to-talk");
+                // The window may be stopping the same take for the same release.
+                let id = lock(&shared.machine).id();
+                if let Err(error) = shared.stop_recording_if_id(id) {
+                    shared.set_error(format!("stop mouse hold-to-talk: {error:#}"));
+                }
             }
             Event::XkbStateNotify(_) | Event::XkbMapNotify(_) | Event::XkbNewKeyboardNotify(_) => {
                 keys = X11Keys::read(&connection)?;
