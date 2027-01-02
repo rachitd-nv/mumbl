@@ -6,11 +6,15 @@ set -e
 
 rule="$DPKG_ROOT/etc/udev/rules.d/71-mumbl-keyboard.rules"
 if [ "$1" = remove ] && [ -f "$rule" ] && cmp -s "$rule" "$DPKG_ROOT/usr/share/mumbl/71-mumbl-keyboard.rules"; then
-    rm -f -- "$rule"
-    echo "Removed Mumbl's keyboard access rule. Sign out and back in to end access already granted."
-    if [ -z "$DPKG_ROOT" ] && command -v udevadm >/dev/null; then
-        udevadm control --reload-rules || true
-        # Without this, devices keep the uaccess tag and sign-in grants access again.
-        udevadm trigger --subsystem-match=input --sysname-match='event*' --action=add || true
+    # Never block the removal: a rule that cannot be deleted is only reported.
+    if rm -f -- "$rule"; then
+        echo "Removed Mumbl's keyboard access rule. Restart the computer to end access already granted."
+        if [ -z "$DPKG_ROOT" ] && command -v udevadm >/dev/null; then
+            udevadm control --reload-rules || true
+            # Devices keep the uaccess tag, and with it access, until processed again.
+            udevadm trigger --subsystem-match=input --sysname-match='event*' --action=add || true
+        fi
+    else
+        echo "Mumbl's keyboard access rule is still installed. Delete $rule yourself." >&2
     fi
 fi
