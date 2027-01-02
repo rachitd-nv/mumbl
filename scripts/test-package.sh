@@ -35,6 +35,18 @@ done
 test -f "$unpacked/usr/share/icons/hicolor/scalable/apps/io.mumbl.Mumbl.svg"
 test -f "$unpacked/usr/share/icons/hicolor/256x256/apps/io.mumbl.Mumbl.png"
 test -f "$unpacked/usr/share/mumbl/71-mumbl-keyboard.rules"
+# Removing the package withdraws keyboard access; upgrades and edited rules keep it.
+dpkg-deb --control "$package_path" "$unpacked/DEBIAN"
+rule="$unpacked/etc/udev/rules.d/71-mumbl-keyboard.rules"
+install -D -m 0644 "$unpacked/usr/share/mumbl/71-mumbl-keyboard.rules" "$rule"
+DPKG_ROOT="$unpacked" "$unpacked/DEBIAN/prerm" upgrade 99
+test -f "$rule"
+DPKG_ROOT="$unpacked" "$unpacked/DEBIAN/prerm" remove
+test ! -e "$rule"
+DPKG_ROOT="$unpacked" "$unpacked/DEBIAN/prerm" remove
+echo '# edited' > "$rule"
+DPKG_ROOT="$unpacked" "$unpacked/DEBIAN/prerm" remove
+test -f "$rule"
 test -f "$unpacked/usr/share/doc/mumbl/transcribe-cpp/LICENSE"
 test -f "$unpacked/usr/share/doc/mumbl/transcribe-cpp/THIRD-PARTY-LICENSES.md"
 test -x "$unpacked/usr/share/mumbl/enable-wayland-hold.sh"
