@@ -77,6 +77,10 @@ impl MumblApp {
         }
         match self.shared.start_recording() {
             Ok(()) => {
+                // The window sees its own release, which may already be waiting:
+                // a quick click can end while the take starts, before the X11
+                // listener is told to expect it.
+                self.mouse_recording = true;
                 // The X11 listener catches release even outside the overlay.
                 if std::env::var("XDG_SESSION_TYPE").ok().as_deref() != Some("wayland")
                     && self.shared.push_to_talk_ready.load(Ordering::SeqCst)
@@ -84,8 +88,6 @@ impl MumblApp {
                     self.shared
                         .mouse_release_pending
                         .store(true, Ordering::SeqCst);
-                } else {
-                    self.mouse_recording = true;
                 }
             }
             Err(error) => self.shared.set_error(format!("{error:#}")),
