@@ -520,6 +520,7 @@ impl eframe::App for MumblApp {
         // Synchronously, waiting for a restore cancel started: the process
         // is about to exit.
         self.shared.restore_playback(None);
+        self.shared.stop_worker();
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {

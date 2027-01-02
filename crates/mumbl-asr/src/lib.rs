@@ -537,7 +537,7 @@ fn transcribe_timeout(request: &WorkerRequest) -> Duration {
 
 /// How long a cancelled request may still run before its worker is stopped:
 /// about what hashing and loading a model again costs.
-const CANCEL_GRACE: Duration = Duration::from_secs(3);
+pub const CANCEL_GRACE: Duration = Duration::from_secs(3);
 
 impl WorkerClient {
     pub fn spawn(worker: &Path, model: &Path) -> Result<Self> {

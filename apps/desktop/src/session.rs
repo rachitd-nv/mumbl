@@ -1430,6 +1430,19 @@ impl Shared {
         });
     }
 
+    /// Stops the worker before the process exits. A cancelled request can hold
+    /// it a little longer, and a hung worker would otherwise outlive Mumbl.
+    pub(crate) fn stop_worker(&self) {
+        let limit = Instant::now() + mumbl_asr::CANCEL_GRACE + Duration::from_millis(500);
+        while Instant::now() < limit {
+            if let Ok(mut slot) = self.worker.try_lock() {
+                *slot = None;
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Frees the resident worker once it has been idle for
     /// `unload_idle_minutes`. The next dictation loads it again.
     pub(crate) fn unload_idle_worker(&self) -> bool {
@@ -1657,6 +1670,11 @@ mod tests {
                 }
                 lock(&shared.machine).cancel();
                 fs::write(&cancelled, "").unwrap();
+                if !kept {
+                    // Quitting now waits until the hung worker is gone.
+                    shared.stop_worker();
+                    assert!(shared.worker.try_lock().is_ok_and(|slot| slot.is_none()));
+                }
                 result.join().unwrap().unwrap_err()
             });
             // A retry would fail on the missing model file instead.
