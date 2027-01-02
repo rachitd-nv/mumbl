@@ -1,0 +1,16 @@
+#!/bin/sh
+# Removing Mumbl also withdraws the opt-in keyboard access that
+# enable-wayland-hold.sh granted. This cannot wait for postrm: dpkg has deleted
+# the packaged copy by then, and a rule the administrator edited must be kept.
+set -e
+
+rule="$DPKG_ROOT/etc/udev/rules.d/71-mumbl-keyboard.rules"
+if [ "$1" = remove ] && [ -f "$rule" ] && cmp -s "$rule" "$DPKG_ROOT/usr/share/mumbl/71-mumbl-keyboard.rules"; then
+    rm -f -- "$rule"
+    echo "Removed Mumbl's keyboard access rule. Sign out and back in to end access already granted."
+    if [ -z "$DPKG_ROOT" ] && command -v udevadm >/dev/null; then
+        udevadm control --reload-rules || true
+        # Without this, devices keep the uaccess tag and sign-in grants access again.
+        udevadm trigger --subsystem-match=input --sysname-match='event*' --action=add || true
+    fi
+fi

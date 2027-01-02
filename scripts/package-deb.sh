@@ -49,6 +49,7 @@ Description: Offline-first voice dictation for Linux
  Native desktop dictation with local Whisper and Parakeet recognition, recovery, and
  capability-aware text delivery for GNOME and KDE.
 EOF
+install -m 0755 "$project_dir/packaging/deb-prerm" "$package_root/DEBIAN/prerm"
 
 dpkg-deb --root-owner-group --build "$package_root" "$project_dir/target/package/mumbl_${version}_amd64.deb"
 printf '%s\n' "$project_dir/target/package/mumbl_${version}_amd64.deb"

@@ -284,7 +284,7 @@ For a user-local installation, run `sudo ~/.local/share/mumbl/setup/enable-wayla
 sudo ./scripts/enable-wayland-hold.sh
 ```
 
-Restart Mumbl afterward. The rule survives reboots and applies to newly connected keyboards. If Diagnostics still says keyboard access is not enabled, reconnect your keyboard or sign out and back in. To disable the rule, remove `/etc/udev/rules.d/71-mumbl-keyboard.rules`, reload udev rules, and sign out and back in.
+Restart Mumbl afterward. The rule survives reboots and applies to newly connected keyboards. If Diagnostics still says keyboard access is not enabled, reconnect your keyboard or sign out and back in. To disable the rule, remove `/etc/udev/rules.d/71-mumbl-keyboard.rules`, reload udev rules, and sign out and back in. Uninstalling the `.deb` package removes the rule for you, unless you edited it; sign out and back in afterwards.
 
 Normal shortcut workflow (after `mumblctl bind-gnome`, or your own shortcut running `mumblctl toggle`):
 
