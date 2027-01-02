@@ -620,6 +620,8 @@ impl Shared {
         };
         let result = match worker.transcribe_checked(request, is_current) {
             Ok(text) => Ok(text),
+            // Cancelled, and the worker is ready for the next take.
+            Err(first) if !is_current() && worker.is_running() => Err(first),
             Err(first) => {
                 *worker_guard = None;
                 if !is_current() {
@@ -1612,44 +1614,55 @@ mod tests {
     }
 
     #[test]
-    fn a_cancelled_request_is_not_retried_on_another_worker() {
+    fn a_cancelled_request_keeps_a_worker_that_still_answers() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let shared = isolated_shared(dir.path().join("history.jsonl"));
-        let worker = dir.path().join("fake-worker");
-        let received = dir.path().join("received");
-        fs::write(
-            &worker,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' '{{\"id\":0,\"ok\":true,\"text\":\"ready:test\",\"error\":null}}'\nIFS= read -r request\n: >'{}'\ncat >/dev/null\n",
-                received.display()
+        for (then, kept) in [
+            (
+                r#"echo '{"id":1,"ok":true,"text":"late","error":null}'; cat >/dev/null"#,
+                true,
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
-        let model = dir.path().join("model.bin");
-        // ETXTBSY, as in an_idle_worker_unloads_only_after_the_chosen_minutes.
-        let client = (0..50)
-            .find_map(|_| {
-                WorkerClient::spawn(&worker, &model)
-                    .inspect_err(|_| thread::sleep(Duration::from_millis(20)))
-                    .ok()
-            })
-            .expect("fake worker starts");
-        *lock(&shared.worker) = Some((model.clone(), client));
-        let id = lock(&shared.machine).start().unwrap();
-        let request = WorkerRequest::whole_file(id, dir.path().join("audio.raw"), None);
-        let error = thread::scope(|scope| {
-            let result = scope.spawn(|| shared.transcribe_with_worker(&model, &request));
-            while !received.exists() && !result.is_finished() {
-                thread::sleep(Duration::from_millis(5));
-            }
-            lock(&shared.machine).cancel();
-            result.join().unwrap().unwrap_err()
-        });
-        // A retry would fail on the missing model file instead.
-        assert_eq!(error.to_string(), "inference request was cancelled");
-        assert!(lock(&shared.worker).is_none());
+            // Hung: stopped, and not retried on another worker.
+            ("cat >/dev/null", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let shared = isolated_shared(dir.path().join("history.jsonl"));
+            let worker = dir.path().join("fake-worker");
+            let (received, cancelled) = (dir.path().join("received"), dir.path().join("cancelled"));
+            fs::write(
+                &worker,
+                format!(
+                    "#!/bin/sh\necho '{{\"id\":0,\"ok\":true,\"text\":\"ready:test\",\"error\":null}}'\nIFS= read -r request\n: >'{}'\nwhile [ ! -e '{}' ]; do sleep 0.01; done\n{then}\n",
+                    received.display(),
+                    cancelled.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+            let model = dir.path().join("model.bin");
+            // ETXTBSY, as in an_idle_worker_unloads_only_after_the_chosen_minutes.
+            let client = (0..50)
+                .find_map(|_| {
+                    WorkerClient::spawn(&worker, &model)
+                        .inspect_err(|_| thread::sleep(Duration::from_millis(20)))
+                        .ok()
+                })
+                .expect("fake worker starts");
+            *lock(&shared.worker) = Some((model.clone(), client));
+            let id = lock(&shared.machine).start().unwrap();
+            let request = WorkerRequest::whole_file(id, dir.path().join("audio.raw"), None);
+            let error = thread::scope(|scope| {
+                let result = scope.spawn(|| shared.transcribe_with_worker(&model, &request));
+                while !received.exists() && !result.is_finished() {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                lock(&shared.machine).cancel();
+                fs::write(&cancelled, "").unwrap();
+                result.join().unwrap().unwrap_err()
+            });
+            // A retry would fail on the missing model file instead.
+            assert_eq!(error.to_string(), "inference request was cancelled");
+            assert_eq!(lock(&shared.worker).is_some(), kept);
+        }
     }
 
     #[test]

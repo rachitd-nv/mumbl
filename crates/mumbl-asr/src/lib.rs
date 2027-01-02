@@ -535,6 +535,10 @@ fn transcribe_timeout(request: &WorkerRequest) -> Duration {
     Duration::from_secs(120) + Duration::from_millis(bytes / 32)
 }
 
+/// How long a cancelled request may still run before its worker is stopped:
+/// about what hashing and loading a model again costs.
+const CANCEL_GRACE: Duration = Duration::from_secs(3);
+
 impl WorkerClient {
     pub fn spawn(worker: &Path, model: &Path) -> Result<Self> {
         let mut command = Command::new(worker);
@@ -596,6 +600,11 @@ impl WorkerClient {
         &self.backend
     }
 
+    /// False once a failed or hung request has stopped the worker.
+    pub fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
     pub fn spawn_preferred(model: &Path, device: ComputeDevice) -> Result<Self> {
         verify_model_path(model, 500_000)?;
         Self::spawn_from_candidates(model, sibling_workers_for(model, device)?, false)
@@ -654,8 +663,12 @@ impl WorkerClient {
         timeout: Duration,
         is_current: impl Fn() -> bool,
     ) -> Result<WorkerResponse> {
-        let result = read_response_line(&mut self.stdout, timeout, is_current);
-        if result.is_err() {
+        let result = read_response_line(&mut self.stdout, timeout, &is_current);
+        // Starting a worker again reloads the model, so let a cancelled request
+        // finish and drop its answer, unless that takes too long.
+        let in_step = result.is_ok()
+            || !is_current() && read_response_line(&mut self.stdout, CANCEL_GRACE, || true).is_ok();
+        if !in_step {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
@@ -900,9 +913,15 @@ mod tests {
 
     /// Answers one request with `response`, or just exits when it is empty.
     fn fake_worker(path: &Path, response: &str) {
-        let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' '{{\"id\":0,\"ok\":true,\"text\":\"ready:test\",\"error\":null}}'\nIFS= read -r request\n[ -z '{response}' ] || printf '%s\\n' '{response}'\n"
+        fake_worker_script(
+            path,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' '{{\"id\":0,\"ok\":true,\"text\":\"ready:test\",\"error\":null}}'\nIFS= read -r request\n[ -z '{response}' ] || printf '%s\\n' '{response}'\n"
+            ),
         );
+    }
+
+    fn fake_worker_script(path: &Path, script: &str) {
         fs::write(path, script).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
         // A test forking in parallel can briefly hold the new script open
@@ -1183,6 +1202,35 @@ mod tests {
             // A forced GPU never moves to the CPU.
             assert!(run("gpu", true).is_err());
         }
+    }
+
+    #[test]
+    fn a_cancelled_request_leaves_the_warm_worker_ready_for_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = dir.path().join("fake-worker");
+        // Like `serve`: one answer per request, in order, tagged with its id.
+        fake_worker_script(
+            &worker,
+            r#"#!/bin/sh
+echo '{"id":0,"ok":true,"text":"ready:test","error":null}'
+IFS= read -r request
+sleep 0.3
+echo '{"id":1,"ok":true,"text":"cancelled words","error":null}'
+IFS= read -r request
+echo '{"id":2,"ok":true,"text":"next words","error":null}'
+"#,
+        );
+        let mut client = WorkerClient::spawn(&worker, &dir.path().join("unused-model")).unwrap();
+        let pid = client.child.id();
+
+        let mut request = WorkerRequest::whole_file(1, dir.path().join("audio.raw"), None);
+        let error = client.transcribe_checked(&request, || false).unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
+        assert!(client.is_running());
+
+        request.id = 2;
+        assert_eq!(client.transcribe(&request).unwrap(), "next words");
+        assert_eq!(client.child.id(), pid);
     }
 
     #[test]
