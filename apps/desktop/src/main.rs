@@ -162,7 +162,7 @@ impl MumblApp {
             transform_menu_open: false,
             transform_menu_focused: false,
             transform_menu_target: None,
-            mouse_recording: false,
+            mouse_recording: None,
             overlay_mode: OverlayMode::Idle,
             mode_since: std::time::Instant::now(),
             processing_exit: None,
